@@ -1,0 +1,486 @@
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { tmpdir, userInfo } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { ConfigurationError } from './errors.js';
+import { DEFAULT_RESOURCES } from './resources.js';
+import { parseConfigurationXml } from './xml.js';
+import type { ConfigurationIncludeResolver } from './xml.js';
+import type {
+  ConfigurationEntry,
+  ConfigurationLayer,
+  ConfigurationOptions,
+  ConfigurationResource,
+  ParsedConfigurationProperty,
+} from './types.js';
+
+interface LoadedResource {
+  readonly name: string;
+  readonly properties: readonly ParsedConfigurationProperty[];
+  readonly layer: ConfigurationLayer | undefined;
+}
+
+const maximumSubstitutions = 20;
+
+export class Configuration implements Iterable<ConfigurationEntry> {
+  private readonly layers: readonly ConfigurationLayer[];
+  private readonly environment: Readonly<Record<string, string | undefined>>;
+  private readonly systemProperties: Readonly<Record<string, string | undefined>>;
+  private readonly configurationDirectory: string | undefined;
+  private readonly loadedResources: LoadedResource[] = [];
+  private readonly overrides = new Map<string, ConfigurationEntry>();
+  private readonly finalProperties = new Set<string>();
+  private values = new Map<string, ConfigurationEntry>();
+
+  constructor(options: ConfigurationOptions = {}) {
+    this.layers = options.layers ?? ['core'];
+    this.environment = options.environment ?? process.env;
+    this.systemProperties = {
+      'user.name': currentUserName(),
+      'java.io.tmpdir': tmpdir(),
+      ...options.systemProperties,
+    };
+    this.configurationDirectory = options.confDir ?? this.environment.HADOOP_CONF_DIR;
+
+    if (options.loadDefaults !== false) {
+      this.loadDefaults(this.configurationDirectory);
+    }
+  }
+
+  clone(options: { additionalLayers?: readonly ConfigurationLayer[] } = {}): Configuration {
+    const additionalLayers = [...new Set(options.additionalLayers ?? [])]
+      .filter((layer) => !this.layers.includes(layer));
+    const clone = new Configuration({
+      loadDefaults: false,
+      layers: [...this.layers, ...additionalLayers],
+      environment: this.environment,
+      systemProperties: this.systemProperties,
+      ...(this.configurationDirectory === undefined ? {} : { confDir: this.configurationDirectory }),
+    });
+    const copyResource = (resource: LoadedResource): LoadedResource => ({
+      name: resource.name,
+      layer: resource.layer,
+      properties: resource.properties.map((property) => ({
+        ...property,
+        sources: [...property.sources],
+      })),
+    });
+    clone.loadedResources.push(...this.loadedResources
+      .filter((resource) => resource.layer !== undefined)
+      .map(copyResource));
+    if (additionalLayers.length > 0) {
+      clone.loadDefaults(this.configurationDirectory, additionalLayers);
+    }
+    clone.loadedResources.push(...this.loadedResources
+      .filter((resource) => resource.layer === undefined)
+      .map(copyResource));
+    for (const [name, entry] of this.overrides) {
+      clone.overrides.set(name, { ...entry, sources: [...entry.sources] });
+    }
+    clone.rebuild();
+    if (additionalLayers.length === 0) {
+      clone.values = new Map([...this.values].map(([name, entry]) => [
+        name,
+        { ...entry, sources: [...entry.sources] },
+      ]));
+    }
+    return clone;
+  }
+
+  addResource(resource: string | ConfigurationResource): this {
+    if (typeof resource === 'string') {
+      const path = resolve(resource);
+      this.loadResource({ kind: 'file', path, name: basename(path) });
+      return this;
+    }
+
+    this.loadResource(resource);
+    return this;
+  }
+
+  addResourceXml(xml: string, name = '<memory>'): this {
+    const path = name.startsWith('<') ? resolve(process.cwd(), 'memory.xml') : resolve(name);
+    this.loadedResources.push({
+      name,
+      layer: undefined,
+      properties: this.parseResource(xml, name, path),
+    });
+    this.rebuild();
+    return this;
+  }
+
+  get(name: string): string | undefined;
+  get(name: string, defaultValue: string): string;
+  get(name: string, defaultValue?: string): string | undefined {
+    const entry = this.lookup(name);
+    const raw = entry?.value ?? defaultValue;
+    return raw === undefined ? undefined : this.substituteVariables(raw);
+  }
+
+  getRaw(name: string): string | undefined {
+    return this.lookup(name)?.value;
+  }
+
+  getTrimmed(name: string): string | undefined;
+  getTrimmed(name: string, defaultValue: string): string;
+  getTrimmed(name: string, defaultValue?: string): string | undefined {
+    const value = defaultValue === undefined ? this.get(name) : this.get(name, defaultValue);
+    return value?.trim();
+  }
+
+  getBoolean(name: string, defaultValue: boolean): boolean {
+    const value = this.getTrimmed(name);
+    if (value === undefined || value.length === 0) return defaultValue;
+    if (value.toLowerCase() === 'true') return true;
+    if (value.toLowerCase() === 'false') return false;
+    return defaultValue;
+  }
+
+  getInt(name: string, defaultValue: number): number {
+    const value = this.getTrimmed(name);
+    if (value === undefined) return defaultValue;
+    const parsed = parseInteger(value, name);
+    if (parsed < -2_147_483_648n || parsed > 2_147_483_647n) {
+      throw new ConfigurationError(`Configuration value ${name} is outside the 32-bit integer range`);
+    }
+    return Number(parsed);
+  }
+
+  getLong(name: string, defaultValue: bigint): bigint {
+    const value = this.getTrimmed(name);
+    return value === undefined ? defaultValue : parseInteger(value, name, 64);
+  }
+
+  getLongBytes(name: string, defaultValue: bigint): bigint {
+    const value = this.getTrimmed(name);
+    return value === undefined ? defaultValue : parseLongBytes(value, name);
+  }
+
+  getFloat(name: string, defaultValue: number): number {
+    const value = this.getTrimmed(name);
+    if (value === undefined) return defaultValue;
+    return parseFloatingPoint(value, name, true);
+  }
+
+  getDouble(name: string, defaultValue: number): number {
+    const value = this.getTrimmed(name);
+    return value === undefined ? defaultValue : parseFloatingPoint(value, name, false);
+  }
+
+  getStrings(name: string): string[] | undefined {
+    const value = this.get(name);
+    if (value === undefined) return undefined;
+    const values = splitStringCollection(value);
+    return values.length === 0 ? undefined : values;
+  }
+
+  getTrimmedStrings(name: string): string[] {
+    const value = this.get(name);
+    if (value === undefined || value.trim().length === 0) return [];
+    const values = value.trim().split(/\s*[,\n]\s*/);
+    while (values.at(-1) === '') values.pop();
+    return values;
+  }
+
+  getInts(name: string): number[] {
+    return this.getTrimmedStrings(name).map((value) => {
+      const parsed = parseInteger(value, name);
+      if (parsed < -2_147_483_648n || parsed > 2_147_483_647n) {
+        throw new ConfigurationError(`Configuration value ${name} is outside the 32-bit integer range`);
+      }
+      return Number(parsed);
+    });
+  }
+
+  getClassName(name: string, defaultValue?: string): string | undefined {
+    return defaultValue === undefined
+      ? this.getTrimmed(name)
+      : this.getTrimmed(name, defaultValue);
+  }
+
+  set(name: string, value: string, source = 'programmatically'): this {
+    const key = normalizeName(name);
+    if (value === null || value === undefined) {
+      throw new ConfigurationError(`Configuration value for ${key} must not be null`);
+    }
+    const entry: ConfigurationEntry = {
+      name: key,
+      value,
+      final: this.finalProperties.has(key),
+      sources: [source],
+    };
+    this.overrides.set(key, entry);
+    this.values.set(key, entry);
+    return this;
+  }
+
+  setIfUnset(name: string, value: string, source?: string): this {
+    if (this.getRaw(name) === undefined) {
+      this.set(name, value, source);
+    }
+    return this;
+  }
+
+  setBoolean(name: string, value: boolean, source?: string): this {
+    return this.set(name, String(value), source);
+  }
+
+  setBooleanIfUnset(name: string, value: boolean, source?: string): this {
+    return this.setIfUnset(name, String(value), source);
+  }
+
+  setInt(name: string, value: number, source?: string): this {
+    if (!Number.isInteger(value) || value < -2_147_483_648 || value > 2_147_483_647) {
+      throw new ConfigurationError(`Configuration value for ${name} is outside the 32-bit integer range`);
+    }
+    return this.set(name, String(value), source);
+  }
+
+  setLong(name: string, value: bigint, source?: string): this {
+    if (value < -(1n << 63n) || value > (1n << 63n) - 1n) {
+      throw new ConfigurationError(`Configuration value for ${name} is outside the 64-bit integer range`);
+    }
+    return this.set(name, value.toString(), source);
+  }
+
+  setFloat(name: string, value: number, source?: string): this {
+    return this.set(name, String(Math.fround(value)), source);
+  }
+
+  setDouble(name: string, value: number, source?: string): this {
+    return this.set(name, String(value), source);
+  }
+
+  setStrings(name: string, ...values: string[]): this {
+    return this.set(name, values.join(','));
+  }
+
+  unset(name: string): this {
+    const key = normalizeName(name);
+    this.overrides.delete(key);
+    this.values.delete(key);
+    return this;
+  }
+
+  has(name: string): boolean {
+    return this.lookup(name) !== undefined;
+  }
+
+  getPropertySources(name: string): readonly string[] | undefined {
+    return this.lookup(name)?.sources;
+  }
+
+  toMap(): ReadonlyMap<string, string> {
+    return new Map([...this.values].map(([name, entry]) => [name, entry.value]));
+  }
+
+  [Symbol.iterator](): Iterator<ConfigurationEntry> {
+    return this.values.values();
+  }
+
+  private loadDefaults(
+    confDir: string | undefined,
+    layers: readonly ConfigurationLayer[] = this.layers,
+  ): void {
+    const directory = confDir === undefined ? undefined : resolve(confDir);
+    for (const layer of layers) {
+      for (const resourceName of DEFAULT_RESOURCES[layer]) {
+        if (resourceName.endsWith('-default.xml')) {
+          const url = new URL(`./resources/${resourceName}`, import.meta.url);
+          const path = fileURLToPath(url);
+          const xml = readFileSync(path, 'utf8');
+          this.loadedResources.push({
+            name: resourceName,
+            layer,
+            properties: this.parseResource(xml, resourceName, path),
+          });
+        } else if (directory !== undefined) {
+          const path = join(directory, resourceName);
+          if (existsSync(path)) {
+            this.loadResource({ kind: 'file', path, name: resourceName }, layer);
+          }
+        }
+      }
+    }
+    this.rebuild();
+  }
+
+  private loadResource(resource: ConfigurationResource, layer?: ConfigurationLayer): void {
+    const name = resource.name ?? (resource.kind === 'file' ? basename(resource.path) : '<memory>');
+    const xml = resource.kind === 'file' ? readFileSync(resource.path, 'utf8') : resource.xml;
+    const path = resource.kind === 'file'
+      ? resolve(resource.path)
+      : name.startsWith('<')
+        ? resolve(process.cwd(), 'memory.xml')
+        : resolve(name);
+    this.loadedResources.push({ name, layer, properties: this.parseResource(xml, name, path) });
+    this.rebuild();
+  }
+
+  private parseResource(xml: string, name: string, path: string): ParsedConfigurationProperty[] {
+    const resolveInclude: ConfigurationIncludeResolver = (href, resourcePath) => {
+      let includedPath: string;
+      try {
+        const url = new URL(href);
+        if (url.protocol !== 'file:') return undefined;
+        includedPath = fileURLToPath(url);
+      } catch {
+        const baseDirectory = isAbsolute(resourcePath)
+          ? dirname(resourcePath)
+          : process.cwd();
+        includedPath = isAbsolute(href)
+          ? href
+          : resolve(baseDirectory, href);
+      }
+      if (!existsSync(includedPath) || !statSync(includedPath).isFile()) return undefined;
+      return {
+        name: includedPath,
+        path: includedPath,
+        xml: readFileSync(includedPath, 'utf8'),
+      };
+    };
+    return parseConfigurationXml(xml, name, resolveInclude, path);
+  }
+
+  private rebuild(): void {
+    const values = new Map<string, ConfigurationEntry>();
+    const finals = new Set<string>();
+
+    for (const resource of this.loadedResources) {
+      for (const property of resource.properties) {
+        if (property.value === undefined) continue;
+        if (!finals.has(property.name)) {
+          values.set(property.name, {
+            name: property.name,
+            value: property.value,
+            final: property.final,
+            sources: property.sources,
+          });
+        }
+        if (property.final) finals.add(property.name);
+      }
+    }
+
+    this.finalProperties.clear();
+    for (const key of finals) this.finalProperties.add(key);
+    for (const [key, override] of this.overrides) {
+      values.set(key, {
+        ...override,
+        final: finals.has(key),
+      });
+    }
+    this.values = values;
+  }
+
+  private lookup(name: string): ConfigurationEntry | undefined {
+    return this.values.get(normalizeName(name));
+  }
+
+  private substituteVariables(expression: string): string {
+    let value = expression;
+    for (let substitutions = 0; substitutions < maximumSubstitutions; substitutions += 1) {
+      const match = /\$\{([^}]+)\}/.exec(value);
+      if (match === null) return value;
+
+      const variable = match[1];
+      if (variable === undefined) return value;
+      const replacement = this.resolveVariable(variable);
+      if (replacement === undefined) return value;
+      const reference = match[0];
+      if (replacement.includes(reference)) return expression;
+
+      value = value.slice(0, match.index) + replacement + value.slice(match.index + reference.length);
+    }
+    throw new ConfigurationError(
+      `Configuration value requires more than ${maximumSubstitutions} variable substitutions: ${expression}`,
+    );
+  }
+
+  private resolveVariable(name: string): string | undefined {
+    if (name.startsWith('env.') && name.length > 4) {
+      const variable = name.slice(4);
+      const fallbackIndex = variable.indexOf(':-');
+      if (fallbackIndex >= 0) {
+        const key = variable.slice(0, fallbackIndex);
+        const value = this.environment[key];
+        return value === undefined || value.length === 0
+          ? variable.slice(fallbackIndex + 2)
+          : value;
+      }
+      const defaultIndex = variable.indexOf('-');
+      if (defaultIndex >= 0) {
+        const key = variable.slice(0, defaultIndex);
+        const value = this.environment[key];
+        return value === undefined ? variable.slice(defaultIndex + 1) : value;
+      }
+      return this.environment[variable] ?? this.values.get(name)?.value;
+    }
+    return this.systemProperties[name] ?? this.values.get(name)?.value;
+  }
+}
+
+function currentUserName(): string | undefined {
+  try {
+    return userInfo().username;
+  } catch {
+    return process.env.USER ?? process.env.USERNAME;
+  }
+}
+
+function normalizeName(name: string): string {
+  if (name === null || name === undefined) {
+    throw new ConfigurationError('Configuration property name must not be null');
+  }
+  return name.trim();
+}
+
+function parseInteger(value: string, propertyName: string, bits?: 64): bigint {
+  const sign = value.startsWith('-') ? -1n : 1n;
+  const unsigned = value.replace(/^[+-]/, '');
+  let parsed: bigint | undefined;
+  try {
+    parsed = /^0[xX][\da-fA-F]+$/.test(unsigned)
+      ? BigInt(unsigned)
+      : /^\d+$/.test(unsigned)
+        ? BigInt(unsigned)
+        : undefined;
+  } catch {
+    parsed = undefined;
+  }
+  if (parsed === undefined) {
+    throw new ConfigurationError(`Configuration value ${propertyName} is not a valid integer`);
+  }
+  parsed *= sign;
+  if (bits === 64 && (parsed < -(1n << 63n) || parsed > (1n << 63n) - 1n)) {
+    throw new ConfigurationError(`Configuration value ${propertyName} is outside the 64-bit integer range`);
+  }
+  return parsed;
+}
+
+function parseLongBytes(value: string, propertyName: string): bigint {
+  const match = /^([+-]?\d+)([kKmMgGtTpPeE])?$/.exec(value);
+  if (match === null || match[1] === undefined) {
+    throw new ConfigurationError(`Configuration value ${propertyName} is not a valid byte count`);
+  }
+  const amount = BigInt(match[1]);
+  const suffix = match[2]?.toLowerCase();
+  const exponent = suffix === undefined ? 0 : 'kmgtpe'.indexOf(suffix) + 1;
+  const result = amount * (1n << BigInt(exponent * 10));
+  if (result < -(1n << 63n) || result > (1n << 63n) - 1n) {
+    throw new ConfigurationError(`Configuration value ${propertyName} is outside the 64-bit integer range`);
+  }
+  return result;
+}
+
+function parseFloatingPoint(value: string, propertyName: string, singlePrecision: boolean): number {
+  if (!/^(?:NaN|[+-]?Infinity|[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)$/.test(value)) {
+    throw new ConfigurationError(`Configuration value ${propertyName} is not a valid floating-point number`);
+  }
+  const parsed = Number(value);
+  return singlePrecision ? Math.fround(parsed) : parsed;
+}
+
+function splitStringCollection(value: string): string[] {
+  return value.split(',').filter((item) => item.length > 0);
+}
+

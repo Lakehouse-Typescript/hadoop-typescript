@@ -1,0 +1,72 @@
+{
+  "name": "hadoop-typescript",
+  "version": "0.1.0",
+  "description": "Apache Hadoop implemented in TypeScript.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.15"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "ROADMAP.md",
+    "LICENSE",
+    "NOTICE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./common/config": {
+      "types": "./dist/common/config/index.d.ts",
+      "import": "./dist/common/config/index.js"
+    },
+    "./common/security": {
+      "types": "./dist/common/security/index.d.ts",
+      "import": "./dist/common/security/index.js"
+    },
+    "./common/fs": {
+      "types": "./dist/common/fs/index.d.ts",
+      "import": "./dist/common/fs/index.js"
+    },
+    "./common/io": {
+      "types": "./dist/common/io/index.d.ts",
+      "import": "./dist/common/io/index.js"
+    },
+    "./common/ipc": {
+      "types": "./dist/common/ipc/index.d.ts",
+      "import": "./dist/common/ipc/index.js"
+    },
+    "./hdfs": {
+      "types": "./dist/hdfs/index.d.ts",
+      "import": "./dist/hdfs/index.js"
+    },
+    "./yarn": {
+      "types": "./dist/yarn/index.d.ts",
+      "import": "./dist/yarn/index.js"
+    },
+    "./mapreduce": {
+      "types": "./dist/mapreduce/index.d.ts",
+      "import": "./dist/mapreduce/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-resources.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "compress-utils": "0.12.4",
+    "saxes": "6.0.0",
+    "tar": "8.1.8",
+    "yauzl": "3.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/yauzl": "3.4.0",
+    "typescript": "^5.9.3"
+  }
+}
