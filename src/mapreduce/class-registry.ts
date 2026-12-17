@@ -7,6 +7,7 @@ import {
   KEY_VALUE_TEXT_INPUT_FORMAT_CLASS_NAME,
 } from './input/key-value-text-input-format.js';
 import { TextInputFormat, TEXT_INPUT_FORMAT_CLASS_NAME } from './input/text-input-format.js';
+import { FileSplit, FILE_SPLIT_CLASS_NAME } from './input/file-split.js';
 import {
   HASH_PARTITIONER_CLASS_NAME,
   HashPartitioner,
@@ -59,6 +60,7 @@ export class MapReduceClassRegistry {
     this.register(TEXT_OUTPUT_FORMAT_CLASS_NAME, 'outputFormat', TextOutputFormat);
     this.register(PARTITIONER_CLASS_NAME, 'partitioner', Partitioner);
     this.register(HASH_PARTITIONER_CLASS_NAME, 'partitioner', HashPartitioner);
+    this.register(FILE_SPLIT_CLASS_NAME, 'writable', FileSplit);
     for (const [className, valueClass] of DEFAULT_WRITABLE_CLASS_REGISTRY.entries()) {
       this.register(className, 'writable', valueClass);
     }

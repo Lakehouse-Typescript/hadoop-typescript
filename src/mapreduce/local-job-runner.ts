@@ -44,7 +44,8 @@ import {
 } from './counters.js';
 import { MRJobConfig } from './job-config.js';
 import { FileInputFormat } from './input/file-input-format.js';
-import type { FileSplit } from './input/file-split.js';
+import { FileSplit } from './input/file-split.js';
+import type { HadoopInputSplit } from './split/job-split-writer.js';
 import { FileOutputFormat } from './output/file-output-format.js';
 import { FileOutputCommitter } from './output/file-output-committer.js';
 import {
@@ -82,11 +83,13 @@ export class LocalJobRunner {
     }
 
     const inputPaths = FileInputFormat.getInputPaths(configuration);
-    if (inputPaths.length === 0) throw new HadoopIOException('No MapReduce input paths were provided');
     const { fileSystem: outputFileSystem, outputPath } = await FileOutputFormat.checkOutputSpecs(configuration);
     const inputFileSystem = FileSystem.get(configuration);
     const inputFormatClass = job.getInputFormatClass();
     const inputFormat = instantiate<InputFormat>(inputFormatClass, [{ configuration }]);
+    if (inputFormat instanceof FileInputFormat && inputPaths.length === 0) {
+      throw new HadoopIOException('No MapReduce input paths were provided');
+    }
     const outputFormatClass = job.getOutputFormatClass();
     const outputFormat = instantiate<OutputFormat>(outputFormatClass);
     await outputFormat.checkOutputSpecs(outputFileSystem, outputPath, configuration);
@@ -169,7 +172,7 @@ export class LocalJobRunner {
 
       for (let splitIndex = 0; splitIndex < splits.length; splitIndex += 1) {
         const split = splits[splitIndex]!;
-        const fileSystem = FileSystem.get(split.getPath(), configuration);
+        const fileSystem = split instanceof FileSplit ? FileSystem.get(split.getPath(), configuration) : inputFileSystem;
         const taskSegments = await runTaskAttempts(
           shuffleWorkspace,
           jobId,
@@ -457,7 +460,7 @@ export class LocalJobRunner {
   }
 }
 
-class LocalJobCommitContext implements OutputCommitterJobContext {
+export class LocalJobCommitContext implements OutputCommitterJobContext {
   constructor(
     private readonly configuration: Configuration,
     private readonly jobId: JobID,
@@ -472,7 +475,7 @@ class LocalJobCommitContext implements OutputCommitterJobContext {
   }
 }
 
-class LocalTaskAttemptContext implements TaskAttemptContext {
+export class LocalTaskAttemptContext implements TaskAttemptContext {
   constructor(
     private readonly configuration: Configuration,
     private readonly taskAttemptID: TaskAttemptID,
@@ -491,7 +494,7 @@ class LocalTaskAttemptContext implements TaskAttemptContext {
   }
 }
 
-class LocalMapperContext implements MapperContext<unknown, unknown, unknown, unknown> {
+export class LocalMapperContext implements MapperContext<unknown, unknown, unknown, unknown> {
   constructor(
     private readonly reader: RecordReader,
     private readonly configuration: Configuration,
@@ -534,13 +537,17 @@ class LocalMapperContext implements MapperContext<unknown, unknown, unknown, unk
     return this.reader.getCurrentValue();
   }
 
+  getProgress(): number {
+    return this.reader.getProgress();
+  }
+
   write(key: unknown, value: unknown): void {
     this.counters.getCounter(TASK_COUNTER_GROUP, TaskCounter.MAP_OUTPUT_RECORDS).increment();
     this.output(key, value);
   }
 }
 
-class LocalReducerContext implements ReducerContext<unknown, unknown, unknown, unknown> {
+export class LocalReducerContext implements ReducerContext<unknown, unknown, unknown, unknown> {
   #currentKey: Writable | null = null;
   #groupKeyBytes: Buffer | undefined;
   #firstValueRecord: LocalShuffleRecord | undefined;
@@ -600,6 +607,10 @@ class LocalReducerContext implements ReducerContext<unknown, unknown, unknown, u
 
   getCurrentKey(): unknown {
     return this.#currentKey;
+  }
+
+  getProgress(): number {
+    return this.source.getProgress();
   }
 
   getValues(): Iterable<unknown> {
@@ -667,7 +678,7 @@ class LocalReducerContext implements ReducerContext<unknown, unknown, unknown, u
   }
 }
 
-async function combineMapOutputSegments(
+export async function combineMapOutputSegments(
   combinerClass: Function,
   segments: readonly LocalShuffleSegment[],
   workspace: LocalShuffleWorkspace,
@@ -720,7 +731,7 @@ async function combineMapOutputSegments(
   return output.finish();
 }
 
-async function writeSpool(
+export async function writeSpool(
   outputFormatClass: Function,
   fileSystem: FileSystem,
   outputPath: Path,
@@ -830,7 +841,7 @@ const fileSystemCounterByField: Record<keyof FileSystemStatisticsSnapshot, FileS
   bytesReadErasureCoded: FileSystemCounter.BYTES_READ_EC,
 };
 
-async function withFileSystemCounters<T>(counters: Counters, operation: () => Promise<T>): Promise<T> {
+export async function withFileSystemCounters<T>(counters: Counters, operation: () => Promise<T>): Promise<T> {
   const { result, statistics } = await collectFileSystemStatistics(operation);
   updateFileSystemCounters(counters, statistics);
   return result;
@@ -849,7 +860,7 @@ function updateFileSystemCounters(
   }
 }
 
-function getSplitRawBytes(split: FileSplit): number {
+export function getSplitRawBytes(split: HadoopInputSplit): number {
   const output = new DataOutputBuffer();
   WritableUtils.writeString(output, split.className);
   split.write(output);
@@ -860,12 +871,12 @@ function getTaskAttemptOutputDirectory(stagingPath: Path, taskAttemptID: TaskAtt
   return new Path(new Path(stagingPath, '_temporary'), taskAttemptID.toString());
 }
 
-function taskFileName(configuration: Configuration, taskType: 'm' | 'r', taskNumber: number): string {
+export function taskFileName(configuration: Configuration, taskType: 'm' | 'r', taskNumber: number): string {
   const baseName = configuration.getTrimmed('mapreduce.output.basename', 'part') || 'part';
   return `${baseName}-${taskType}-${String(taskNumber).padStart(5, '0')}`;
 }
 
-function getMapOutputCompressionCodec(configuration: Configuration): CompressionCodec {
+export function getMapOutputCompressionCodec(configuration: Configuration): CompressionCodec {
   const className = configuration.getTrimmed(
     MRJobConfig.MAP_OUTPUT_COMPRESS_CODEC,
     'org.apache.hadoop.io.compress.DefaultCodec',
@@ -877,6 +888,6 @@ function getMapOutputCompressionCodec(configuration: Configuration): Compression
   return codec;
 }
 
-function instantiate<T>(valueClass: Function, argumentsList: readonly unknown[] = []): T {
+export function instantiate<T>(valueClass: Function, argumentsList: readonly unknown[] = []): T {
   return Reflect.construct(valueClass, [...argumentsList]) as T;
 }

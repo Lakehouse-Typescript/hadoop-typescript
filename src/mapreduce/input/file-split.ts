@@ -14,9 +14,9 @@ export class FileSplit implements HadoopInputSplit {
   #locations: string[];
 
   constructor(
-    path: Path | string,
-    start: number | bigint,
-    length: number | bigint,
+    path: Path | string = '/',
+    start: number | bigint = 0n,
+    length: number | bigint = 0n,
     locations: readonly string[] = [],
   ) {
     this.#path = path instanceof Path ? path : new Path(path);

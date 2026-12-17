@@ -1,4 +1,4 @@
-import { cpSync, mkdirSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -8,3 +8,8 @@ const destination = resolve(projectRoot, 'dist/common/config/resources');
 
 mkdirSync(dirname(destination), { recursive: true });
 cpSync(source, destination, { recursive: true });
+const historyDestination = resolve(projectRoot, 'dist/mapreduce/history');
+mkdirSync(historyDestination, { recursive: true });
+cpSync(resolve(projectRoot, 'src/mapreduce/history/Events.avpr'), resolve(historyDestination, 'Events.avpr'));
+chmodSync(resolve(projectRoot, 'dist/shell/cli.js'), 0o755);
+chmodSync(resolve(projectRoot, 'dist/mapreduce/yarn-cli.js'), 0o755);

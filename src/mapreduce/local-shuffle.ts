@@ -52,6 +52,7 @@ export interface LocalShuffleSegment {
 
 export interface LocalRecordSource {
   next(): LocalShuffleRecord | undefined;
+  getProgress(): number;
   close(): void;
 }
 
@@ -283,7 +284,11 @@ export function compactSortedRuns(
   workspace: LocalShuffleWorkspace,
   classes: LocalShuffleClasses,
   comparator: RawComparator<unknown>,
-  options: { readonly preserveInputs?: boolean; readonly onMergedRecords?: (recordCount: number) => void } = {},
+  options: {
+    readonly preserveInputs?: boolean;
+    readonly mergeToSingle?: boolean;
+    readonly onMergedRecords?: (recordCount: number) => void;
+  } = {},
 ): LocalShuffleSegment[] {
   if (!Number.isInteger(fanIn) || fanIn < 2) {
     throw new IllegalArgumentException(`mapreduce.task.io.sort.factor must be at least 2: ${fanIn}`);
@@ -291,7 +296,8 @@ export function compactSortedRuns(
   let runs = [...initialSegments];
   const originalSegments = new Set(initialSegments);
   const preserveInputs = options.preserveInputs ?? false;
-  while (runs.length > fanIn) {
+  const targetRunCount = options.mergeToSingle ? 1 : fanIn;
+  while (runs.length > targetRunCount) {
     const next: LocalShuffleSegment[] = [];
     for (let offset = 0; offset < runs.length; offset += fanIn) {
       const group = runs.slice(offset, offset + fanIn);
@@ -426,6 +432,7 @@ class LocalRecordCursor implements LocalRecordSource {
   readonly #streams: {
     readonly index: number;
     readonly reader: IFileSegmentReader;
+    readonly length: number;
     current: LocalShuffleRecord | undefined;
   }[];
   #closed = false;
@@ -438,6 +445,7 @@ class LocalRecordCursor implements LocalRecordSource {
     this.#streams = segments.map((segment, index) => ({
       index,
       reader: new IFileSegmentReader(segment, classes),
+      length: segment.length,
       current: undefined,
     }));
   }
@@ -474,6 +482,16 @@ class LocalRecordCursor implements LocalRecordSource {
     if (this.#closed) return;
     this.#closed = true;
     for (const stream of this.#streams) stream.reader.close();
+  }
+
+  getProgress(): number {
+    let length = 0;
+    let consumed = 0;
+    for (const stream of this.#streams) {
+      length += stream.length;
+      consumed += stream.length * stream.reader.getProgress();
+    }
+    return length === 0 ? 1 : Math.min(1, consumed / length);
   }
 }
 
@@ -576,6 +594,11 @@ class IFileSegmentReader {
     if (this.#closed) return;
     this.#closed = true;
     closeSync(this.#descriptor);
+  }
+
+  getProgress(): number {
+    if (this.#verified) return 1;
+    return this.segment.length === 0 ? 1 : Math.min(1, (this.#position - this.segment.offset) / this.segment.length);
   }
 
   #readVInt(): number {
@@ -689,6 +712,10 @@ class SingleSegmentCursor implements LocalRecordSource {
     if (this.#closed) return;
     this.#closed = true;
     this.#reader.close();
+  }
+
+  getProgress(): number {
+    return this.#reader.getProgress();
   }
 }
 

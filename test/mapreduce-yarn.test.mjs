@@ -1,0 +1,103 @@
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir, userInfo } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { expect, it } from 'vitest';
+import { YarnConfiguration } from '../src/common/config/index.js';
+import { FileSystem, Path } from '../src/common/fs/index.js';
+import { FileInputFormat, FileOutputFormat, Job, YarnMapReduceRunner, readHadoopJobHistory } from '../src/mapreduce/index.js';
+import { runYarnMapReduceApplication } from '../src/mapreduce/yarn-application-master.js';
+import { runYarnMapReduceTask } from '../src/mapreduce/yarn-task-runtime.js';
+import { readJobManifest } from '../src/mapreduce/yarn-job-artifacts.js';
+import { YarnFinalApplicationStatus, YarnNodeManagerServer, YarnResourceManagerServer } from '../src/yarn/index.js';
+import { decodeYarnAMRMTokenIdentifier, getYarnAMRMTokenFromCredentials } from '../src/yarn/protocol/amrm-token.js';
+
+it('runs map-only and shuffled jobs through a YARN application master', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'yarn-mapreduce-'));
+  const config = new YarnConfiguration();
+  for (const [key, value] of Object.entries({
+    'user.name': userInfo().username,
+    'yarn.nodemanager.local-dirs': join(root, 'nm'),
+    'yarn.resourcemanager.nodemanagers.heartbeat-interval-ms': '100',
+    'yarn.app.mapreduce.am.scheduler.heartbeat.interval-ms': '100',
+    'mapreduce.jobhistory.intermediate-done-dir': pathToFileURL(join(root, 'history')).href,
+    'mapreduce.map.speculative': 'false', 'mapreduce.reduce.speculative': 'false',
+  })) config.set(key, value);
+  const rmServer = new YarnResourceManagerServer({ host: '127.0.0.1', port: 0,
+    resourceTrackerPort: 0, schedulerPort: 0, adminPort: 0, webappPort: 0, configuration: config });
+  let nm;
+  const launches = [];
+  let failedAttempt = false;
+  try {
+    await rmServer.listen();
+    config.set('yarn.resourcemanager.address', '127.0.0.1:' + rmServer.getAddress().port);
+    config.set('yarn.resourcemanager.scheduler.address', '127.0.0.1:' + rmServer.getApplicationMasterAddress().port);
+    config.set('yarn.resourcemanager.resource-tracker.address', '127.0.0.1:' + rmServer.getResourceTrackerAddress().port);
+    nm = new YarnNodeManagerServer({ host: '127.0.0.1', port: 0, nodeHost: '127.0.0.1', configuration: config,
+      resource: { memory: 8192n, virtualCores: 8 },
+      containerExecutor: {
+        startContainer(input) {
+          const args = [...input.launchContextSpec.commands[0].matchAll(/'([^']*)'/g)].map(match => match[1]);
+          const [, kind, directory, ...task] = args;
+          launches.push(kind + (task[0] ?? ''));
+          const controller = new AbortController();
+          const completion = FileSystem.withFileSystemScope(async () => {
+            const dir = new Path(directory);
+            const fs = FileSystem.get(dir, config);
+            const manifest = await readJobManifest(fs, dir);
+            if (kind === 'master') {
+              const token = getYarnAMRMTokenFromCredentials(input.launchContextSpec.tokens);
+              const attempt = decodeYarnAMRMTokenIdentifier(token.identifier).applicationAttemptId;
+              const result = await runYarnMapReduceApplication(manifest, dir, attempt, token, undefined, controller.signal);
+              return { exitStatus: result.finalStatus === YarnFinalApplicationStatus.SUCCEEDED ? 0 : 1, diagnostics: result.diagnostics };
+            }
+            if (!failedAttempt && task[0] === 'm' && Number(task[2]) === 1) {
+              failedAttempt = true;
+              return { exitStatus: 1, diagnostics: 'Simulated task failure' };
+            }
+            await runYarnMapReduceTask(manifest, dir, task[0], Number(task[1]), Number(task[2]), Number(task[3]));
+            return { exitStatus: 0 };
+          }).catch(error => ({ exitStatus: 1, diagnostics: error.stack ?? String(error) }));
+          return { completion, stop() { controller.abort(); } };
+        },
+      },
+    });
+    await nm.listen();
+    const input = join(root, 'input');
+    await mkdir(input);
+    await writeFile(join(input, 'one'), 'pear\napple\n');
+    await writeFile(join(input, 'two'), 'plum\n');
+    for (const reducers of [0, 1]) {
+      if (reducers === 1) config.set('mapreduce.jobhistory.jhist.format', 'json');
+      const output = join(root, 'out' + reducers);
+      const job = Job.getInstance(config, 'yarn-test-' + reducers).setNumReduceTasks(reducers);
+      FileInputFormat.setInputPaths(job, pathToFileURL(input).href);
+      FileOutputFormat.setOutputPath(job, pathToFileURL(output).href);
+      const handle = await new YarnMapReduceRunner().submit(job, { command: ['fixture'],
+        stagingDirectory: pathToFileURL(join(root, 'staging')).href, keepStagingFiles: true, pollIntervalMs: 100 });
+      const report = await handle.waitForCompletion();
+      expect(report.finalStatus, report.diagnostics).toBe(YarnFinalApplicationStatus.SUCCEEDED);
+      const files = await readdir(output);
+      expect(files).toContain('_SUCCESS');
+      const parts = await Promise.all(files.filter(name => name.startsWith('part-')).map(name => readFile(join(output, name), 'utf8')));
+      expect(parts.join('')).toContain('pear');
+      expect(parts.join('')).toContain('apple');
+      expect(parts.join('')).toContain('plum');
+      expect((await handle.getCounters()).countCounters()).toBeGreaterThan(0);
+      const historyPath = await handle.getHistoryPath();
+      expect(historyPath).toBeDefined();
+      const events = [];
+      const historyFs = FileSystem.get(historyPath, config);
+      for await (const event of readHadoopJobHistory(historyFs, historyPath)) events.push(event.type);
+      expect(events).toContain('JOB_FINISHED');
+      await handle.cleanup();
+    }
+    expect(launches.some(value => value.startsWith('taskm'))).toBe(true);
+    expect(launches.some(value => value.startsWith('taskr'))).toBe(true);
+    expect(failedAttempt).toBe(true);
+  } finally {
+    await nm?.close();
+    await rmServer.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 120_000);

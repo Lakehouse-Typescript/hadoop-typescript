@@ -9,11 +9,16 @@ import { JobID } from './ids.js';
 import { Counters } from './counters.js';
 import { JobContext } from './job-context.js';
 import { MRJobConfig } from './job-config.js';
-import { LocalJobRunner } from './local-job-runner.js';
+import { LOCAL_FRAMEWORK_NAME, LocalJobRunner, MAPREDUCE_FRAMEWORK_NAME } from './local-job-runner.js';
+import type { YarnMapReduceJobHandle, YarnMapReduceOptions } from './yarn-job-runner.js';
 
 /** The job submitter's mutable view of a MapReduce job definition. */
 export class Job extends JobContext {
   readonly #counters: Counters;
+  #yarnOptions: YarnMapReduceOptions | undefined;
+  #yarnHandle: YarnMapReduceJobHandle | undefined;
+  #yarnSubmission: Promise<YarnMapReduceJobHandle> | undefined;
+  #yarnCountersApplied = false;
 
   constructor(
     configuration: Configuration = new Configuration(),
@@ -38,8 +43,39 @@ export class Job extends JobContext {
   }
 
   async waitForCompletion(_verbose = false): Promise<boolean> {
+    const framework = this.getConfiguration().getTrimmed(MAPREDUCE_FRAMEWORK_NAME, LOCAL_FRAMEWORK_NAME);
+    if (framework === 'yarn') {
+      if (this.#yarnOptions === undefined) throw new Error('YARN execution options are required');
+      const { YarnMapReduceRunner } = await import('./yarn-job-runner.js');
+      const { YarnFinalApplicationStatus } = await import('../yarn/protocol/application-client-protocol.js');
+      if (this.#yarnSubmission === undefined) {
+        this.#counters.clear();
+        this.#yarnSubmission = new YarnMapReduceRunner().submit(this, this.#yarnOptions);
+      }
+      const handle = await this.#yarnSubmission;
+      this.#yarnHandle = handle;
+      const report = await handle.waitForCompletion();
+      if (report.finalStatus !== YarnFinalApplicationStatus.SUCCEEDED) return false;
+      const counters = await handle.getCounters();
+      if (!this.#yarnCountersApplied) {
+        this.#counters.incrAllCounters(counters);
+        this.#yarnCountersApplied = true;
+      }
+      return true;
+    }
     await this.runLocal();
     return true;
+  }
+
+  setYarnExecution(options: YarnMapReduceOptions): this {
+    if (this.#yarnSubmission !== undefined) throw new Error('The YARN job has already been submitted');
+    this.#yarnOptions = options;
+    this.getConfiguration().set(MAPREDUCE_FRAMEWORK_NAME, 'yarn');
+    return this;
+  }
+
+  getYarnJobHandle(): YarnMapReduceJobHandle | undefined {
+    return this.#yarnHandle;
   }
 
   registerClass<T>(className: string, role: MapReduceClassRole, valueClass: MapReduceClass<T>): this {

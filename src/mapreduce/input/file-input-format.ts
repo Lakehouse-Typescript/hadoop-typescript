@@ -2,6 +2,8 @@ import { Configuration } from '../../common/config/configuration.js';
 import { Path } from '../../common/fs/path.js';
 import type { JobContext } from '../job-context.js';
 import { InputFormat } from '../classes.js';
+import type { FileSplit } from './file-split.js';
+import type { HadoopInputSplit } from '../split/job-split-writer.js';
 
 export const FILE_INPUT_FORMAT_CLASS_NAME = 'org.apache.hadoop.mapreduce.lib.input.FileInputFormat';
 export const FILE_INPUT_DIR = 'mapreduce.input.fileinputformat.inputdir';
@@ -9,7 +11,7 @@ export const FILE_INPUT_DIR = 'mapreduce.input.fileinputformat.inputdir';
 type ConfigurationSource = Configuration | Pick<JobContext, 'getConfiguration'>;
 
 /** Common input path configuration for file-backed input formats. */
-export abstract class FileInputFormat extends InputFormat {
+export abstract class FileInputFormat<SPLIT extends HadoopInputSplit = FileSplit> extends InputFormat<SPLIT> {
   static readonly INPUT_DIR = FILE_INPUT_DIR;
 
   static setInputPaths(source: ConfigurationSource, ...inputPaths: (Path | string)[]): void {

@@ -52,6 +52,27 @@ export class TextInputFormat extends FileInputFormat {
     ),
   ): Promise<FileSplit[]> {
     const configuration = this.#configuration ?? fileSystem.getConf();
+    const filesystems = new Map<string, FileSystem>();
+    const defaultUri = FileSystem.getDefaultUri(configuration);
+    const getFileSystem = (path: Path): FileSystem => {
+      const uri = path.toUri();
+      const scheme = uri.scheme ?? defaultUri.scheme;
+      const authority = uri.scheme === undefined ? uri.authority ?? defaultUri.authority : uri.authority;
+      const key = (scheme ?? '') + '://' + (authority ?? '');
+      let result = filesystems.get(key);
+      if (result === undefined) {
+        result = FileSystem.get(path, configuration);
+        filesystems.set(key, result);
+      }
+      return result;
+    };
+    return FileSystem.withFileSystemScope(() => this.getSplitsFromFileSystems(configuration, inputPaths, getFileSystem));
+  }
+
+  private async getSplitsFromFileSystems(
+    configuration: Configuration, inputPaths: string | readonly (Path | string)[],
+    getFileSystem: (path: Path) => FileSystem,
+  ): Promise<FileSplit[]> {
     const recursive = configuration.getBoolean(FILEINPUTFORMAT_INPUT_DIR_RECURSIVE, false);
     const ignoreSubdirectories = !recursive
       && configuration.getBoolean(FILEINPUTFORMAT_NONRECURSIVE_IGNORE_SUBDIRS, false);
@@ -70,7 +91,7 @@ export class TextInputFormat extends FileInputFormat {
       && (this.#pathFilter?.(path) ?? true);
 
     for (const inputPath of paths) {
-      const inputFileSystem = FileSystem.get(inputPath, configuration);
+      const inputFileSystem = getFileSystem(inputPath);
       const matches = await inputFileSystem.globStatus(inputPath, pathFilter);
       if (matches === null) throw new HadoopIOException(`Input path does not exist: ${inputPath}`);
       if (matches.length === 0) throw new HadoopIOException(`Input pattern ${inputPath} matches 0 files`);
@@ -99,7 +120,7 @@ export class TextInputFormat extends FileInputFormat {
         continue;
       }
 
-      const fileSystemForPath = FileSystem.get(path, configuration);
+      const fileSystemForPath = getFileSystem(path);
       const blockLocations = await fileSystemForPath.getFileBlockLocations(path, 0n, length);
       if (blockLocations.length === 0) {
         throw new HadoopIOException(`No block locations returned for input file ${path} with length ${length}`);

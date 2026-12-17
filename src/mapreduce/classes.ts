@@ -4,10 +4,10 @@ import type { FileSystem } from '../common/fs/file-system.js';
 import type { Path } from '../common/fs/path.js';
 import type { TaskAttemptID } from './ids.js';
 import type { Counter, CounterKey } from './counters.js';
-import type { FileSplit } from './input/file-split.js';
+import type { HadoopInputSplit } from './split/job-split-writer.js';
 
-export interface RecordReader<KEY = unknown, VALUE = unknown> {
-  initialize(fileSystem: FileSystem, split: FileSplit): Promise<void>;
+export interface RecordReader<KEY = unknown, VALUE = unknown, SPLIT extends HadoopInputSplit = HadoopInputSplit> {
+  initialize(fileSystem: FileSystem, split: SPLIT): Promise<void>;
   nextKeyValue(): Promise<boolean>;
   getCurrentKey(): KEY | null;
   getCurrentValue(): VALUE | null;
@@ -71,13 +71,13 @@ export const TEXT_OUTPUT_FORMAT_CLASS_NAME = 'org.apache.hadoop.mapreduce.lib.ou
 export const PARTITIONER_CLASS_NAME = 'org.apache.hadoop.mapreduce.Partitioner';
 export const HASH_PARTITIONER_CLASS_NAME = 'org.apache.hadoop.mapreduce.lib.partition.HashPartitioner';
 
-export abstract class InputFormat {
-  abstract createRecordReader(): RecordReader;
+export abstract class InputFormat<SPLIT extends HadoopInputSplit = HadoopInputSplit> {
+  abstract createRecordReader(): RecordReader<unknown, unknown, SPLIT>;
 
   abstract getSplits(
     fileSystem: FileSystem,
     inputPaths: string | readonly (Path | string)[],
-  ): Promise<FileSplit[]>;
+  ): Promise<SPLIT[]>;
 }
 
 export interface MapperContext<KEYIN, VALUEIN, KEYOUT, VALUEOUT> extends TaskAttemptContext {
@@ -86,6 +86,7 @@ export interface MapperContext<KEYIN, VALUEIN, KEYOUT, VALUEOUT> extends TaskAtt
   nextKeyValue(): Promise<boolean>;
   getCurrentKey(): KEYIN | null;
   getCurrentValue(): VALUEIN | null;
+  getProgress(): number;
   write(key: KEYOUT, value: VALUEOUT): void;
 }
 
@@ -120,6 +121,7 @@ export interface ReducerContext<KEYIN, VALUEIN, KEYOUT, VALUEOUT> extends TaskAt
   nextKey(): boolean;
   getCurrentKey(): KEYIN | null;
   getValues(): Iterable<VALUEIN>;
+  getProgress(): number;
   write(key: KEYOUT, value: VALUEOUT): void;
 }
 

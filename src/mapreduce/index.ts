@@ -77,6 +77,10 @@ export { Job } from './job.js';
 export { JobContext } from './job-context.js';
 export { MRJobConfig } from './job-config.js';
 export { LocalJobRunner, LOCAL_FRAMEWORK_NAME, MAPREDUCE_FRAMEWORK_NAME } from './local-job-runner.js';
+export { YarnMapReduceRunner, YarnMapReduceJobHandle } from './yarn-job-runner.js';
+export type { YarnMapReduceOptions, YarnMapReduceSubmission, YarnMapReduceJobFactory } from './yarn-job-runner.js';
+export { readHadoopJobHistory, writeHadoopJobHistory } from './history/hadoop-history-format.js';
+export type { HadoopHistoryFormat, HadoopJobHistoryEvent } from './history/hadoop-history-format.js';
 export {
   LineRecordReader,
   LINE_RECORD_READER_MAX_LINE_LENGTH,

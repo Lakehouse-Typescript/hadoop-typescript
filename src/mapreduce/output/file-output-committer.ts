@@ -64,8 +64,10 @@ export class FileOutputCommitter extends OutputCommitter {
     return this.#algorithmVersion;
   }
 
-  getTaskAttemptPath(context: TaskAttemptContext): Path {
-    return new Path(new Path(this.getJobAttemptPath(context), temporaryDirectoryName), context.getTaskAttemptID().toString());
+  getTaskAttemptPath(context: TaskAttemptContext, applicationAttempt?: number): Path {
+    const jobPath = applicationAttempt === undefined
+      ? this.getJobAttemptPath(context) : this.getJobAttemptPathForAttempt(applicationAttempt);
+    return new Path(new Path(jobPath, temporaryDirectoryName), context.getTaskAttemptID().toString());
   }
 
   override getWorkPath(context: TaskAttemptContext): Path {
@@ -219,14 +221,20 @@ export class FileOutputCommitter extends OutputCommitter {
 
   getJobAttemptPath(_context: OutputCommitterJobContext): Path {
     const attemptId = this.#configuration.getInt(FILE_OUTPUT_COMMITTER_APPLICATION_ATTEMPT_ID, 0);
+    return this.getJobAttemptPathForAttempt(attemptId);
+  }
+
+  private getJobAttemptPathForAttempt(attemptId: number): Path {
     if (!Number.isSafeInteger(attemptId) || attemptId < 0) {
       throw new IllegalArgumentException(`Invalid MapReduce application attempt ID: ${attemptId}`);
     }
     return new Path(new Path(this.#outputPath, temporaryDirectoryName), String(attemptId));
   }
 
-  getCommittedTaskPath(context: TaskAttemptContext): Path {
-    return new Path(this.getJobAttemptPath(context), context.getTaskAttemptID().getTaskID().toString());
+  getCommittedTaskPath(context: TaskAttemptContext, applicationAttempt?: number): Path {
+    const jobPath = applicationAttempt === undefined
+      ? this.getJobAttemptPath(context) : this.getJobAttemptPathForAttempt(applicationAttempt);
+    return new Path(jobPath, context.getTaskAttemptID().getTaskID().toString());
   }
 
   private getCommittedTaskPathForAttempt(attemptId: number, context: TaskAttemptContext): Path {
