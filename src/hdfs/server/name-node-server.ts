@@ -1,4 +1,4 @@
-import { randomInt, randomUUID } from 'node:crypto';
+import { randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { link, open, readFile, rm } from 'node:fs/promises';
 import { dirname, posix, resolve } from 'node:path';
@@ -10,24 +10,48 @@ import {
   FileNotFoundException,
   IllegalArgumentException,
   ParentNotDirectoryException,
+  SafeModeException,
   UnsupportedOperationException,
 } from '../../common/fs/errors.js';
-import { Path } from '../../common/fs/path.js';
-import { isFsAction } from '../../common/fs/fs-permission.js';
+import { HadoopUri, Path } from '../../common/fs/path.js';
+import { FsAction, isFsAction } from '../../common/fs/fs-permission.js';
 import type { AclEntry } from '../../common/fs/acl.js';
 import { XAttrSetFlag, type XAttrName } from '../../common/fs/xattr.js';
 import { HadoopGroups, type UserGroupResolver } from '../../common/security/index.js';
-import { ChecksumType, DataChecksum, IOException, ProtobufReader, ProtobufWriter } from '../../common/io/index.js';
+import { ChecksumException, ChecksumType, IOException, ProtobufReader, ProtobufWriter } from '../../common/io/index.js';
 import type { CompressionCodec } from '../../common/io/compression-codec.js';
 import {
-  HadoopRpcServer,
+  HadoopRpcServer, isHadoopRpcSecurityEnabled, getHadoopRpcKerberosServerOptions,
+  createHadoopRpcSecurityPolicy, parseHadoopRpcQop,
   type HadoopRpcCallContext,
+  type HadoopRpcMethodHandler,
+  type HadoopRpcProtocol,
+  type HadoopRpcKerberosServerOptions,
   type HadoopRpcServerOptions,
 } from '../../common/ipc/index.js';
-import { CLIENT_NAMENODE_PROTOCOL_NAME, CLIENT_NAMENODE_PROTOCOL_VERSION } from '../client/name-node-client.js';
-import { HdfsStorageType, decodeDatanodeInfo, type HdfsLocatedBlock } from '../protocol/block-locations.js';
-import { readDataNodeBlock } from '../client/data-node-reader.js';
-import { HdfsDataNodeBlockWriter } from '../client/data-node-writer.js';
+import {
+  decodeHdfsDelegationToken, encodeHdfsDelegationToken, type HdfsDelegationToken,
+} from '../protocol/delegation-token.js';
+import {
+  decodeHdfsCacheDirectiveListRequest, decodeHdfsCacheDirectiveRequest, decodeHdfsCachePoolRequest,
+  encodeHdfsCacheDirectivePage, encodeHdfsCachePoolPage,
+} from '../protocol/cache-directives.js';
+import { CLIENT_NAMENODE_PROTOCOL_NAME, CLIENT_NAMENODE_PROTOCOL_VERSION, HdfsNameNodeClient } from '../client/name-node-client.js';
+import { HdfsFileSystem } from '../client/hdfs-file-system.js';
+import { HdfsWebHdfsServer, type HdfsWebHdfsAddresses, type HdfsWebHdfsServerOptions } from './webhdfs-server.js';
+import type { HdfsWebHdfsIdentity } from './webhdfs-authentication.js';
+import {
+  encodeHaServiceStatus, HA_SERVICE_PROTOCOL_NAME, HA_SERVICE_PROTOCOL_VERSION,
+  NAMENODE_PROTOCOL_NAME, NAMENODE_PROTOCOL_VERSION,
+} from '../protocol/ha-service-protocol.js';
+import { HdfsStorageType, decodeDatanodeInfo, decodeLocatedBlock, encodeBlockToken, type HdfsLocatedBlock } from '../protocol/block-locations.js';
+import {
+  HdfsBlockAccessMode, HdfsBlockTokenManager, encodeHdfsDataTransferEncryptionKey, encodeHdfsExportedBlockKeys,
+} from '../protocol/block-token.js';
+import {
+  decodeDataNodeReportRequest, encodeDataNodeReports, encodeDataNodeStorageReports,
+  HdfsDataNodeAdminState, HdfsDataNodeReportType, type HdfsDataNodeStorageReportInfo,
+} from '../protocol/data-node-report.js';
 import {
   chooseHdfsExcessStorageTypes,
   chooseHdfsStorageTypes,
@@ -40,12 +64,23 @@ import type { HdfsDataNodeInfo } from '../protocol/block-locations.js';
 import {
   DATA_NODE_PROTOCOL_NAME,
   DATA_NODE_PROTOCOL_VERSION,
+  DATA_NODE_LIFELINE_PROTOCOL_NAME,
+  DATA_NODE_LIFELINE_PROTOCOL_VERSION,
   HDFS_NAMENODE_LAYOUT_VERSION,
   HDFS_SOFTWARE_VERSION,
   type HdfsDataNodeBlockTransfer,
+  type HdfsDataNodeErasureCodingReconstruction,
   type HdfsDataNodeTransferBlock,
+  type HdfsDataNodeFullBlockReport,
+  type HdfsDataNodeStorageBlockReport,
   HdfsDataNodeReplicaState,
+  HdfsDataNodeErrorCode,
+  HdfsReceivedDeletedBlockStatus,
+  HdfsDataNodeStorageState,
   decodeBlockReportRequest,
+  decodeBlockReceivedAndDeletedRequest,
+  decodeDataNodeCacheReportRequest,
+  decodeDataNodeErrorReportRequest,
   decodeRegisterDatanodeRequest,
   decodeSendHeartbeatRequest,
   encodeBlockReportResponse,
@@ -53,12 +88,18 @@ import {
   encodeSendHeartbeatResponse,
   encodeVersionResponse,
   type HdfsDataNodeBlockReport,
+  type HdfsDataNodeCacheCommand,
+  type HdfsDataNodeHeartbeat,
   type HdfsDataNodeStorageReport,
   type HdfsNamespaceInfo,
   type HdfsStorageInfo,
 } from '../protocol/data-node-protocol.js';
 import { HdfsDataNodeServer } from './data-node-server.js';
+import { getHdfsCacheCommands, planHdfsCachePlacement, type HdfsCachePlacementNode } from './cache-placement.js';
+import type { HdfsCacheBlockRequirement } from './cache-manager.js';
+import { HdfsRpcRetryCache, isHdfsRetryableMutation } from './rpc-retry-cache.js';
 import { HdfsRackResolver } from './rack-resolver.js';
+import { decodeBatchedListingKey, encodeBatchedListingKey, getBatchedListingException } from '../protocol/batched-listing.js';
 import type { HdfsRecoveringBlock } from '../protocol/inter-datanode-protocol.js';
 import { SafeModeAction, isSafeModeAction } from '../protocol/safe-mode.js';
 import {
@@ -68,15 +109,29 @@ import {
 import { decodeXAttrProtoReader, encodeXAttrProto } from '../protocol/xattr.js';
 import { encodeContentSummaryProto } from '../protocol/content-summary.js';
 import { encodeQuotaUsageProto } from '../protocol/quota-usage.js';
+import { encodeHdfsEncryptionZoneProto, type HdfsEncryptionZone } from '../protocol/encryption-zone.js';
+import { encodeHdfsFileEncryptionInfo, type HdfsFileEncryptionInfo } from '../protocol/file-encryption-info.js';
 import {
+  generateHdfsEncryptedKey, getHdfsKmsCipherSuite, HdfsKmsUnavailableException, reencryptHdfsEncryptedKey,
+} from '../kms-client.js';
+import { encodeHdfsZoneReencryptionStatus, HdfsReencryptAction } from '../protocol/reencryption.js';
+import {
+  decodeSnapshotDiffCursor, encodeSnapshotDiffListing, encodeSnapshotDiffReport,
+  type HdfsSnapshotDiffCursor,
+} from '../protocol/snapshot-diff.js';
+import {
+  decodeHdfsErasureCodingPolicyProto,
   encodeHdfsErasureCodingPolicyProto,
   getHdfsErasureCodingPolicyById,
+  HdfsErasureCodingPolicyState,
+  type HdfsAddErasureCodingPolicyResult,
   type HdfsErasureCodingPolicy,
 } from '../protocol/erasure-coding-policy.js';
 import {
+  HDFS_ERASURE_CODING_CODERS,
+  getHdfsErasureCodingReconstructionXmits,
   getHdfsStripedInternalBlockId,
   getHdfsStripedInternalBlockLength,
-  reconstructHdfsErasureCodingShards,
 } from '../protocol/erasure-coding-codec.js';
 import {
   HdfsNamespace,
@@ -85,6 +140,7 @@ import {
   type HdfsNamespaceErasureCodingBlockRecoveryRequirement,
   type HdfsNamespaceEntry,
   type HdfsNamespacePathLookup,
+  type HdfsNamespaceReencryptionUpdate,
   type HdfsNamespaceSnapshotStatus,
   type HdfsNamespaceSnapshottableDirectoryStatus,
   type HdfsNamespaceSymlinkResolution,
@@ -117,7 +173,6 @@ interface PendingNameNodeReplicaTransfer {
   readonly sourceDatanodeUuid: string;
   readonly targets: Map<string, PendingNameNodeReplicaTransferTarget>;
   readonly block: HdfsDataNodeBlockReport;
-  readonly highestPriority: boolean;
   commandDelivered: boolean;
   readonly expiresAt: number;
 }
@@ -133,6 +188,10 @@ interface PendingNameNodeErasureCodingRepair {
   readonly internalBlockIndex: number;
   readonly numBytes: bigint;
   readonly target: DataNodeCandidate;
+  readonly reconstruction: HdfsDataNodeErasureCodingReconstruction;
+  readonly expiresAt: number;
+  commandDelivered: boolean;
+  localRunning: boolean;
 }
 
 type HdfsBlockPlacementStrategy =
@@ -162,11 +221,19 @@ export interface HdfsDataNodeStatus extends HdfsDataNodeInfo {
   readonly storageUuid?: string;
   readonly registeredAt: number;
   readonly lastHeartbeatAt: number;
+  readonly lastHeartbeatMonotonic: number;
   readonly live: boolean;
+  readonly adminState: HdfsDataNodeAdminState;
+  readonly xceiverCount: number;
+  readonly xmitsInProgress: number;
+  readonly cacheCapacity: bigint;
+  readonly cacheUsed: bigint;
   readonly softwareVersion: string;
   readonly storageReports: readonly HdfsDataNodeStorageReport[];
   readonly blocks: readonly HdfsDataNodeBlockReport[];
   readonly lastBlockReportAt?: number;
+  readonly lastBlockReportMonotonic?: number;
+  readonly lastIncrementalBlockReportAt?: number;
 }
 
 export interface HdfsNameNodeServerOptions {
@@ -183,15 +250,21 @@ export interface HdfsNameNodeServerOptions {
   readonly dataNodeHeartbeatExpirationMs?: number;
   /** Resolves groups for users absent from static mappings, with the primary group first. */
   readonly resolveUserGroups?: UserGroupResolver;
+  readonly kerberos?: HadoopRpcKerberosServerOptions;
+  /** Enables the WebHDFS HTTP service using the configured HTTP policy. */
+  readonly web?: HdfsWebHdfsServerOptions;
 }
 
 /** Serves HDFS client and DataNode protocols for a durable NameNode namespace. */
 export class HdfsNameNodeServer {
   readonly #namespace: HdfsNamespace;
+  readonly #rpcRetryCache: HdfsRpcRetryCache;
   readonly #namespaceInfoPath: string;
   readonly #dataNodes: readonly HdfsDataNodeServer[];
   readonly #blockPoolId: string;
   readonly #configuration: HdfsConfiguration;
+  readonly #blockTokens: HdfsBlockTokenManager;
+  readonly #pendingBlockKeyUpdates = new Set<string>();
   readonly #rackResolver: HdfsRackResolver;
   readonly #nodeGroupAware: boolean;
   readonly #upgradeDomainFactor: number;
@@ -200,7 +273,11 @@ export class HdfsNameNodeServer {
   readonly #erasureCodingPlacementStrategy: HdfsBlockPlacementStrategy;
   readonly #preferLocalWriterNode: boolean;
   readonly #rpc: HadoopRpcServer;
+  readonly #clientMethods: Readonly<Record<string, HadoopRpcMethodHandler>>;
+  readonly #web: HdfsWebHdfsServer | undefined;
+  readonly #lifelineRpc: HadoopRpcServer | undefined;
   readonly #maximumListingEntries: number;
+  readonly #maximumBatchedListingPaths: number;
   readonly #filesystemOwner: string;
   readonly #superuserGroup: string;
   readonly #permissionsEnabled: boolean;
@@ -208,9 +285,13 @@ export class HdfsNameNodeServer {
   readonly #dataNodeHeartbeatExpirationMs: number;
   readonly #maximumReplicationStreams: number;
   readonly #maximumReplicationStreamsHardLimit: number;
+  readonly #erasureCodingXmitWeight: number;
   readonly #replicationWorkMultiplierPerIteration: number;
   readonly #replicationWorkIterationIntervalMs: number;
   readonly #pendingReconstructionTimeoutMs: number;
+  readonly #reencryptionBatchSize: number;
+  readonly #reencryptionThreads: number;
+  readonly #reencryptionIntervalMs: number;
   readonly #safeModeThreshold: number;
   readonly #safeModeMinimumDataNodes: number;
   readonly #safeModeMinimumReplication: number;
@@ -219,8 +300,29 @@ export class HdfsNameNodeServer {
   readonly #leaseRecoveryRecheckIntervalMs: number;
   readonly #registeredDataNodes = new Map<string, HdfsDataNodeStatus>();
   readonly #dataNodeBlocksByStorage = new Map<string, Map<string, readonly HdfsDataNodeBlockReport[]>>();
+  readonly #cacheReports = new Map<string, ReadonlySet<bigint>>();
+  readonly #pendingCacheCommands = new Map<string, Map<bigint, { readonly action: 'CACHE' | 'UNCACHE'; readonly sentAt: number }>>();
+  readonly #cachingEnabled: boolean;
+  readonly #cacheCommandRetryIntervalMs: number;
+  #cachePlan: {
+    readonly requirements: ReadonlyMap<bigint, HdfsCacheBlockRequirement>;
+    readonly at: number;
+    readonly placement: ReadonlyMap<string, ReadonlySet<bigint>>;
+  } | undefined;
+  #localCacheMonitor: NodeJS.Timeout | undefined;
+  #localCacheWork: Promise<void> | undefined;
+  readonly #blockReportOperations = new Map<string, Promise<void>>();
   readonly #pendingInvalidations = new Map<string, Map<bigint, HdfsDataNodeBlockReport>>();
+  readonly #preferredReplicaDeletions = new Map<bigint, {
+    readonly generationStamp: bigint; readonly source: string; readonly target: string; readonly expiresAt: number;
+  }>();
+  readonly #corruptReplicas = new Map<bigint, Map<string, {
+    readonly storageUuid: string;
+    readonly block: HdfsDataNodeBlockReport;
+  }>>();
   readonly #pendingReplicaTransfers = new Map<string, PendingNameNodeReplicaTransfer>();
+  readonly #localReplicaTransferTasks = new Map<string, Promise<void>>();
+  readonly #localReplicaTransferFailures = new Map<string, { readonly attempts: number; readonly retryAt: number }>();
   #nextReplicaTransferTaskId = 0n;
   readonly #pendingErasureCodingRepairs = new Map<string, PendingNameNodeErasureCodingRepair>();
   readonly #erasureCodingRepairRetryAfter = new Map<string, number>();
@@ -234,22 +336,33 @@ export class HdfsNameNodeServer {
   #namespaceInfo: HdfsNamespaceInfo | undefined;
   #namespaceInfoPromise: Promise<void> | undefined;
   #listening = false;
+  #localDataNodesReady = false;
   #closed = false;
   #reconstructionWorkScheduling = false;
   #reconstructionWorkScheduledAgain = false;
-  #replicationWorkIterationStartedAt = Date.now();
+  #replicationWorkIterationStartedAt = performance.now();
   #replicationWorkScheduledInIteration = 0;
   #manualSafeMode = false;
   #startupSafeMode = false;
   #safeModeExtensionStartedAt: number | undefined;
   #safeModeRequirements: readonly HdfsNamespaceBlockReplicationRequirement[] | undefined;
+  #safeModeErasureCodingRequirements: readonly HdfsNamespaceErasureCodingBlockRecoveryRequirement[] | undefined;
   #safeModeMonitor: NodeJS.Timeout | undefined;
   #safeModeCheck = Promise.resolve();
   #leaseRecoveryMonitor: NodeJS.Timeout | undefined;
+  #reconstructionMonitor: NodeJS.Timeout | undefined;
+  #delegationTokenMonitor: NodeJS.Timeout | undefined;
+  #delegationTokenMaintenance: Promise<void> | undefined;
   #leaseRecoveryCheck = Promise.resolve();
+  readonly #reencryptionController = new AbortController();
+  #reencryptionMonitor: NodeJS.Timeout | undefined;
+  #reencryptionWork: Promise<void> | undefined;
+  #reencryptionPending = false;
+  #lastReencryptionWarning = 0;
 
   constructor(options: HdfsNameNodeServerOptions) {
-    const listingLimit = options.maximumListingEntries ?? maximumListingEntries;
+    const listingLimit = options.maximumListingEntries
+      ?? options.configuration?.getInt('dfs.ls.limit', maximumListingEntries) ?? maximumListingEntries;
     if (!Number.isSafeInteger(listingLimit) || listingLimit < 1 || listingLimit > 0x7fffffff) {
       throw new RangeError(`Invalid HDFS directory listing limit: ${listingLimit}`);
     }
@@ -270,6 +383,38 @@ export class HdfsNameNodeServer {
     this.#dataNodes = [...dataNodes];
     this.#blockPoolId = blockPoolId;
     this.#configuration = options.configuration ?? new HdfsConfiguration();
+    this.#groups = new HadoopGroups(this.#configuration, options.resolveUserGroups);
+    const configuredRpcAddress = getNameNodeRpcAddress(this.#configuration);
+    const bindHost = this.#configuration.getTrimmed('dfs.namenode.rpc-bind-host', '');
+    const rpcHost = options.host ?? (bindHost || configuredRpcAddress?.host || '127.0.0.1');
+    const principalHost = configuredRpcAddress?.host ?? rpcHost;
+    const kerberos = options.kerberos ?? getHadoopRpcKerberosServerOptions(
+      this.#configuration, 'dfs.namenode.kerberos.principal', 'dfs.namenode.keytab.file', principalHost,
+    );
+    const rpcSecurityPolicy = createHadoopRpcSecurityPolicy(this.#configuration, kerberos, this.#groups);
+    this.#blockTokens = new HdfsBlockTokenManager(this.#configuration, blockPoolId, true);
+    if (this.#configuration.getBoolean('dfs.encrypt.data.transfer', false) && !this.#blockTokens.enabled) {
+      throw new RangeError('HDFS data transfer encryption requires block access tokens');
+    }
+    this.#erasureCodingXmitWeight = this.#configuration.getFloat('dfs.datanode.ec.reconstruction.xmits.weight', 0.5);
+    if (!Number.isFinite(this.#erasureCodingXmitWeight) || this.#erasureCodingXmitWeight < 0) {
+      throw new RangeError('Invalid HDFS erasure coding transfer weight');
+    }
+    this.#maximumBatchedListingPaths = this.#configuration.getInt('dfs.batched.ls.limit', 100);
+    if (!Number.isSafeInteger(this.#maximumBatchedListingPaths) || this.#maximumBatchedListingPaths < 1) {
+      throw new RangeError(`Invalid HDFS batched listing path limit: ${this.#maximumBatchedListingPaths}`);
+    }
+    this.#reencryptionBatchSize = this.#configuration.getInt('dfs.namenode.reencrypt.batch.size', 1000);
+    this.#reencryptionThreads = this.#configuration.getInt('dfs.namenode.reencrypt.edek.threads', 10);
+    this.#reencryptionIntervalMs = parseDurationMs(
+      this.#configuration.getTrimmed('dfs.namenode.reencrypt.sleep.interval', '1m'),
+      'dfs.namenode.reencrypt.sleep.interval',
+    );
+    if (!Number.isSafeInteger(this.#reencryptionBatchSize) || this.#reencryptionBatchSize < 1
+      || !Number.isSafeInteger(this.#reencryptionThreads) || this.#reencryptionThreads < 1
+      || this.#reencryptionIntervalMs < 1 || this.#reencryptionIntervalMs > 2_147_483_647) {
+      throw new RangeError('HDFS re-encryption batch size, thread count, and interval must be positive');
+    }
     this.#rackResolver = new HdfsRackResolver(this.#configuration);
     this.#upgradeDomainFactor = this.#configuration.getInt(
       'dfs.namenode.upgrade.domain.factor',
@@ -309,10 +454,12 @@ export class HdfsNameNodeServer {
     this.#filesystemOwner = currentNameNodeUser();
     this.#superuserGroup = this.#configuration.getTrimmed('dfs.permissions.superusergroup', 'supergroup');
     this.#permissionsEnabled = this.#configuration.getBoolean('dfs.permissions.enabled', true);
+    this.#rpcRetryCache = new HdfsRpcRetryCache(this.#configuration);
     this.#namespace = new HdfsNamespace(options.namespaceDirectory, {
       filesystemOwner: this.#filesystemOwner,
       superuserGroup: this.#superuserGroup,
       configuration: this.#configuration,
+      mapUserName: rpcSecurityPolicy.mapUserName,
       ...(options.compressionCodecs === undefined ? {} : { compressionCodecs: options.compressionCodecs }),
       aclsEnabled: this.#configuration.getBoolean('dfs.namenode.acls.enabled', true),
       posixAclInheritanceEnabled: this.#configuration.getBoolean('dfs.namenode.posix.acl.inheritance.enabled', true),
@@ -325,6 +472,11 @@ export class HdfsNameNodeServer {
       throw new RangeError(`Invalid DataNode heartbeat expiration: ${heartbeatExpirationMs}`);
     }
     this.#dataNodeHeartbeatExpirationMs = heartbeatExpirationMs;
+    this.#cachingEnabled = this.#configuration.getBoolean('dfs.namenode.caching.enabled', true);
+    this.#cacheCommandRetryIntervalMs = Number(this.#configuration.getLong('dfs.namenode.path.based.cache.retry.interval.ms', 30_000n));
+    if (!Number.isSafeInteger(this.#cacheCommandRetryIntervalMs) || this.#cacheCommandRetryIntervalMs < 0) {
+      throw new RangeError('Invalid HDFS cache command retry interval');
+    }
     const safeModeThresholdValue = this.#configuration.getTrimmed(
       'dfs.namenode.safemode.threshold-pct',
       String(defaultSafeModeThreshold),
@@ -406,29 +558,74 @@ export class HdfsNameNodeServer {
         `Invalid pending HDFS reconstruction timeout: ${pendingReconstructionTimeoutSeconds} seconds`,
       );
     }
-    this.#groups = new HadoopGroups(this.#configuration, options.resolveUserGroups);
+    const secureRpc = isHadoopRpcSecurityEnabled(this.#configuration);
+    const delegationTokensEnabled = secureRpc
+      || this.#configuration.getBoolean('dfs.namenode.delegation.token.always-use', false);
     const rpcOptions: HadoopRpcServerOptions = {
-      host: options.host ?? '127.0.0.1',
-      port: options.port ?? 0,
+      host: rpcHost,
+      port: options.port ?? configuredRpcAddress?.port ?? 0,
       ...(options.maximumRequestLength === undefined ? {} : { maximumRequestLength: options.maximumRequestLength }),
+      requireSaslAuthentication: secureRpc,
+      protection: parseHadoopRpcQop(this.#configuration.getTrimmed('hadoop.rpc.protection', 'authentication')),
+      ...rpcSecurityPolicy,
+      ...(kerberos === undefined ? {} : { kerberos }),
+      ...(delegationTokensEnabled ? { tokenResolver: (identifier: Buffer) => this.#namespace.resolveDelegationToken(identifier) } : {}),
     };
     this.#rpc = new HadoopRpcServer(rpcOptions);
-    this.#rpc.registerProtocol({
+    const lifelineOptions = getLifelineRpcOptions(this.#configuration, options.maximumRequestLength);
+    this.#lifelineRpc = lifelineOptions === undefined ? undefined : new HadoopRpcServer({
+      ...lifelineOptions,
+      requireSaslAuthentication: secureRpc,
+      ...(rpcOptions.kerberos === undefined ? {} : { kerberos: rpcOptions.kerberos }),
+      ...(rpcOptions.protection === undefined ? {} : { protection: rpcOptions.protection }),
+      ...(rpcOptions.authorizeProxyUser === undefined ? {} : { authorizeProxyUser: rpcOptions.authorizeProxyUser }),
+      ...(rpcOptions.authorizeConnection === undefined ? {} : { authorizeConnection: rpcOptions.authorizeConnection }),
+      ...(rpcOptions.mapUserName === undefined ? {} : { mapUserName: rpcOptions.mapUserName }),
+      ...(rpcOptions.tokenResolver === undefined ? {} : { tokenResolver: rpcOptions.tokenResolver }),
+    });
+    const clientProtocol: HadoopRpcProtocol = {
       protocolName: CLIENT_NAMENODE_PROTOCOL_NAME,
       protocolVersion: CLIENT_NAMENODE_PROTOCOL_VERSION,
       methods: {
+        getDelegationToken: (request, context) => this.getDelegationToken(request, context),
+        renewDelegationToken: (request, context) => this.renewDelegationToken(request, context),
+        cancelDelegationToken: (request, context) => this.cancelDelegationToken(request, context),
         getFileInfo: (request, context) => this.getFileInfo(request, context),
+        getLocatedFileInfo: (request, context) => this.getLocatedFileInfo(request, context),
+        getPreferredBlockSize: (request, context) => this.getPreferredBlockSize(request, context),
+        getEnclosingRoot: (request, context) => this.getEnclosingRoot(request, context),
+        getCurrentEditLogTxid: async (_request, context) => new ProtobufWriter()
+          .writeInt64(1, await this.#namespace.getCurrentEditLogTxid(await this.getNamespaceUser(context))).toBuffer(),
+        msync: async () => { await this.#namespace.sync(); return Buffer.alloc(0); },
+        getHAServiceState: () => encodeHaServiceStatus('active'),
+        getFsStats: () => this.getFsStats(),
+        getDataEncryptionKey: () => this.getDataTransferEncryptionKey(),
+        getDatanodeReport: (request, context) => this.getDatanodeReport(request, context, false),
+        getDatanodeStorageReport: (request, context) => this.getDatanodeReport(request, context, true),
+        reportBadBlocks: (request) => this.reportBadBlocks(request),
+        getEZForPath: (request, context) => this.getEZForPath(request, context),
+        createEncryptionZone: (request, context) => this.createEncryptionZone(request, context),
+        reencryptEncryptionZone: (request, context) => this.reencryptEncryptionZone(request, context),
+        listReencryptionStatus: (request, context) => this.listReencryptionStatus(request, context),
+        listEncryptionZones: (request, context) => this.listEncryptionZones(request, context),
         getContentSummary: (request, context) => this.getContentSummary(request, context),
         getQuotaUsage: (request, context) => this.getQuotaUsage(request, context),
         setQuota: (request, context) => this.setQuota(request, context),
         setStoragePolicy: (request, context) => this.setStoragePolicy(request, context),
         unsetStoragePolicy: (request, context) => this.unsetStoragePolicy(request, context),
+        satisfyStoragePolicy: (request, context) => this.satisfyStoragePolicy(request, context),
         getStoragePolicy: (request, context) => this.getStoragePolicy(request, context),
         getStoragePolicies: () => this.getStoragePolicies(),
         setErasureCodingPolicy: (request, context) => this.setErasureCodingPolicy(request, context),
         unsetErasureCodingPolicy: (request, context) => this.unsetErasureCodingPolicy(request, context),
         getErasureCodingPolicy: (request, context) => this.getErasureCodingPolicy(request, context),
         getErasureCodingPolicies: () => this.getErasureCodingPolicies(),
+        getErasureCodingCodecs: () => this.getErasureCodingCodecs(),
+        addErasureCodingPolicies: (request) => this.addErasureCodingPolicies(request),
+        enableErasureCodingPolicy: (request) => this.updateErasureCodingPolicy(request, 'enable'),
+        disableErasureCodingPolicy: (request) => this.updateErasureCodingPolicy(request, 'disable'),
+        removeErasureCodingPolicy: (request) => this.updateErasureCodingPolicy(request, 'remove'),
+        getECTopologyResultForPolicies: (request, context) => this.getECTopologyResultForPolicies(request, context),
         isFileClosed: (request, context) => this.isFileClosed(request, context),
         recoverLease: (request, context) => this.recoverLease(request, context),
         renewLease: (request) => this.renewLease(request),
@@ -440,12 +637,17 @@ export class HdfsNameNodeServer {
         getServerDefaults: () => encodeGetServerDefaultsResponse(this.#configuration),
         getBlockLocations: (request, context) => this.getBlockLocations(request, context),
         getListing: (request, context) => this.getListing(request, context),
+        getBatchedListing: (request, context) => this.getBatchedListing(request, context),
         mkdirs: (request, context) => this.mkdirs(request, context),
         createSymlink: (request, context) => this.createSymlink(request, context),
         create: (request, context) => this.create(request, context),
         append: (request, context) => this.append(request, context),
+        updateBlockForPipeline: (request, context) => this.updateBlockForPipeline(request, context),
+        getAdditionalDatanode: (request, context) => this.getAdditionalDatanode(request, context),
+        updatePipeline: (request, context) => this.updatePipeline(request, context),
         addBlock: (request, context) => this.addBlock(request, context),
         abandonBlock: (request, context) => this.abandonBlock(request, context),
+        fsync: (request, context) => this.fsync(request, context),
         complete: (request, context) => this.complete(request, context),
         delete: (request, context) => this.delete(request, context),
         rename2: (request, context) => this.rename2(request, context),
@@ -455,12 +657,22 @@ export class HdfsNameNodeServer {
         disallowSnapshot: (request, context) => this.disallowSnapshot(request, context),
         getSnapshottableDirListing: (_request, context) => this.getSnapshottableDirListing(context),
         getSnapshotListing: (request, context) => this.getSnapshotListing(request, context),
+        getSnapshotDiffReport: (request, context) => this.getSnapshotDiffReport(request, context, false),
+        getSnapshotDiffReportListing: (request, context) => this.getSnapshotDiffReport(request, context, true),
         deleteSnapshot: (request, context) => this.deleteSnapshot(request, context),
         rename: (request, context) => this.rename(request, context),
         concat: (request, context) => this.concat(request, context),
         truncate: (request, context) => this.truncate(request, context),
         setReplication: (request, context) => this.setReplication(request, context),
         setPermission: (request, context) => this.setPermission(request, context),
+        addCacheDirective: (request, context) => this.addCacheDirective(request, context),
+        modifyCacheDirective: (request, context) => this.modifyCacheDirective(request, context),
+        removeCacheDirective: (request, context) => this.removeCacheDirective(request, context),
+        listCacheDirectives: (request, context) => this.listCacheDirectives(request, context),
+        addCachePool: (request, context) => this.addCachePool(request, context),
+        modifyCachePool: (request, context) => this.modifyCachePool(request, context),
+        removeCachePool: (request, context) => this.removeCachePool(request, context),
+        listCachePools: (request, context) => this.listCachePools(request, context),
         modifyAclEntries: (request, context) => this.modifyAclEntries(request, context),
         removeAclEntries: (request, context) => this.removeAclEntries(request, context),
         removeDefaultAcl: (request, context) => this.removeDefaultAcl(request, context),
@@ -474,7 +686,22 @@ export class HdfsNameNodeServer {
         setOwner: (request, context) => this.setOwner(request, context),
         setTimes: (request, context) => this.setTimes(request, context),
       },
-    });
+    };
+    const clientMethods: Record<string, HadoopRpcMethodHandler> = {};
+    for (const [method, handler] of Object.entries(clientProtocol.methods)) {
+      clientMethods[method] = !isHdfsRetryableMutation(method) ? handler : async (request, context) => {
+        const user = await this.getNamespaceUser(context);
+        if ((method === 'addErasureCodingPolicies' || method === 'enableErasureCodingPolicy'
+          || method === 'disableErasureCodingPolicy' || method === 'removeErasureCodingPolicy') && !user.isSuperuser) {
+          throw new AccessControlException('Managing erasure coding policies requires a superuser');
+        }
+        return this.#rpcRetryCache.execute(context, method, (rpc) => this.#namespace.withRpcRetry(rpc, method, async () => (
+          Buffer.from(await handler(request, context))
+        )), request);
+      };
+    }
+    this.#clientMethods = clientMethods;
+    this.#rpc.registerProtocol({ ...clientProtocol, methods: clientMethods });
     this.#rpc.registerProtocol({
       protocolName: DATA_NODE_PROTOCOL_NAME,
       protocolVersion: DATA_NODE_PROTOCOL_VERSION,
@@ -482,10 +709,58 @@ export class HdfsNameNodeServer {
         versionRequest: () => this.versionRequest(),
         registerDatanode: (request) => this.registerDatanode(request),
         sendHeartbeat: (request) => this.sendHeartbeat(request),
+        errorReport: (request) => this.errorReport(request),
         blockReport: (request) => this.blockReport(request),
+        cacheReport: (request) => this.cacheReport(request),
+        blockReceivedAndDeleted: (request) => this.blockReceivedAndDeleted(request),
+        reportBadBlocks: (request) => this.reportBadBlocks(request),
         commitBlockSynchronization: (request) => this.commitBlockSynchronization(request),
       },
     });
+    (this.#lifelineRpc ?? this.#rpc).registerProtocol({
+      protocolName: DATA_NODE_LIFELINE_PROTOCOL_NAME,
+      protocolVersion: DATA_NODE_LIFELINE_PROTOCOL_VERSION,
+      methods: { sendLifeline: (request) => this.sendLifeline(request) },
+    });
+    this.#rpc.registerProtocol({
+      protocolName: NAMENODE_PROTOCOL_NAME,
+      protocolVersion: NAMENODE_PROTOCOL_VERSION,
+      methods: {
+        versionRequest: () => this.versionRequest(),
+        getBlockKeys: async (_request, context) => {
+          if (!(await this.getNamespaceUser(context)).isSuperuser) {
+            throw new AccessControlException('Fetching HDFS block keys requires a superuser');
+          }
+          return new ProtobufWriter().writeMessage(1, encodeHdfsExportedBlockKeys(this.#blockTokens.exportKeys())).toBuffer();
+        },
+        getNextSPSPath: async (_request, context) => {
+          const id = await this.#namespace.getNextSPSPath(await this.getNamespaceUser(context));
+          return id === undefined ? Buffer.alloc(0) : new ProtobufWriter().writeUInt64(1, id).toBuffer();
+        },
+      },
+    });
+    // This NameNode runs as a standalone active service.
+    this.#rpc.registerProtocol({
+      protocolName: HA_SERVICE_PROTOCOL_NAME,
+      protocolVersion: HA_SERVICE_PROTOCOL_VERSION,
+      methods: {
+        getServiceStatus: () => encodeHaServiceStatus('active'),
+        monitorHealth: () => Buffer.alloc(0),
+      },
+    });
+    if (options.web === undefined) this.#web = undefined;
+    else {
+      const webConfiguration = new HdfsConfiguration({ loadDefaults: false });
+      for (const entry of this.#configuration) webConfiguration.set(entry.name, entry.value, entry.sources.join(', '));
+      webConfiguration.set('fs.permissions.umask-mode', '000', 'WebHDFS request permissions');
+      const clientHost = rpcHost === '0.0.0.0' || rpcHost === '::' ? '127.0.0.1' : rpcHost;
+      this.#web = new HdfsWebHdfsServer(
+        this.#configuration, rpcSecurityPolicy, (identifier) => this.#namespace.resolveDelegationToken(identifier),
+        (identity, remoteAddress, readEncryptedDataAsIs) => this.createWebFileSystem(
+          identity, remoteAddress, webConfiguration, clientHost, readEncryptedDataAsIs,
+        ), options.web,
+      );
+    }
   }
 
   async listen(): Promise<void> {
@@ -493,20 +768,72 @@ export class HdfsNameNodeServer {
     if (this.#listening) return;
     await this.loadUpgradeDomainHostConfiguration();
     await this.#namespace.initialize();
+    for (const entry of this.#namespace.takeRecoveredRpcEntries()) {
+      if ('policiesBefore' in entry) {
+        this.#rpcRetryCache.restore(entry.id, entry.method, async (_context, request) => encodeAddErasureCodingPoliciesResponse(
+          this.#namespace.previewErasureCodingPolicies(decodeAddErasureCodingPoliciesRequest(request), entry.policiesBefore),
+        ));
+        continue;
+      }
+      if ('newBlock' in entry) {
+        this.#rpcRetryCache.restore(entry.id, entry.method, async (context) => {
+          const response = new ProtobufWriter();
+          const last = entry.status.blocks.at(-1);
+          if (last !== undefined && (entry.newBlock || !last.complete)) {
+            response.writeMessage(1, await this.encodeLocatedBlock(
+              last, last.fileOffset, effectiveUser(context), entry.newBlock ? [] : undefined, undefined, HdfsBlockAccessMode.WRITE,
+            ));
+          }
+          return response.writeMessage(2, encodeFileStatus(entry.status, undefined, entry.encryption)).toBuffer();
+        });
+        continue;
+      }
+      const response = 'status' in entry
+        ? new ProtobufWriter().writeMessage(1, encodeFileStatus(entry.status, undefined, entry.encryption)).toBuffer()
+        : entry.response;
+      this.#rpcRetryCache.restore(entry.id, entry.method, response);
+    }
     await this.initializeNamespaceInfo();
     this.#startupSafeMode = true;
     this.syncNamespaceSafeMode();
     await this.checkStartupSafeMode();
     try {
+      for (const dataNode of this.#dataNodes) dataNode.updateBlockTokenKeys(this.#blockTokens.exportKeys());
       await Promise.all(this.#dataNodes.map((dataNode) => dataNode.listen()));
-      await this.#rpc.listen();
+      this.#localDataNodesReady = true;
+      await this.checkStartupSafeMode();
+      await Promise.all([this.#rpc.listen(), this.#lifelineRpc?.listen()]);
+      await this.#web?.listen();
     } catch (error) {
-      await Promise.allSettled(this.#dataNodes.map((dataNode) => dataNode.close()));
+      this.#localDataNodesReady = false;
+      await Promise.allSettled([
+        this.#rpc.close(), this.#lifelineRpc?.close(), this.#web?.close(), ...this.#dataNodes.map((dataNode) => dataNode.close()),
+      ]);
       throw error;
     }
     this.#listening = true;
     this.startSafeModeMonitor();
     this.startLeaseRecoveryMonitor();
+    this.startLocalCacheMonitor();
+    if (this.#dataNodes.length > 0) {
+      this.#reconstructionMonitor = setInterval(() => this.scheduleErasureCodingRecovery(), this.#replicationWorkIterationIntervalMs);
+      this.#reconstructionMonitor.unref();
+      this.scheduleErasureCodingRecovery();
+    }
+    this.startReencryptionMonitor();
+    const tokenMaintenanceInterval = this.#namespace.getDelegationTokenMaintenanceInterval();
+    if (tokenMaintenanceInterval !== undefined) {
+      this.#delegationTokenMonitor = setInterval(() => {
+        if (this.#closed || this.#delegationTokenMaintenance !== undefined) return;
+        const work = this.#namespace.maintainDelegationTokens().catch((error: unknown) => {
+          console.warn('HDFS delegation token maintenance failed', error);
+        }).finally(() => {
+          if (this.#delegationTokenMaintenance === work) this.#delegationTokenMaintenance = undefined;
+        });
+        this.#delegationTokenMaintenance = work;
+      }, tokenMaintenanceInterval);
+      this.#delegationTokenMonitor.unref();
+    }
   }
 
   private async loadUpgradeDomainHostConfiguration(): Promise<void> {
@@ -570,6 +897,51 @@ export class HdfsNameNodeServer {
     return this.#rpc.getAddress();
   }
 
+  getLifelineAddress(): ReturnType<HadoopRpcServer['getAddress']> | undefined {
+    return this.#lifelineRpc?.getAddress();
+  }
+
+  getWebAddresses(): HdfsWebHdfsAddresses | undefined {
+    return this.#web?.getAddresses();
+  }
+
+  private createWebFileSystem(
+    identity: HdfsWebHdfsIdentity, remoteAddress: string | undefined, configuration: HdfsConfiguration, host: string,
+    readEncryptedDataAsIs: boolean,
+  ): HdfsFileSystem {
+    const port = this.#rpc.getAddress().port;
+    const clientId = randomBytes(16);
+    let callId = 0;
+    const context: Omit<HadoopRpcCallContext, 'callId'> = {
+      protocolName: CLIENT_NAMENODE_PROTOCOL_NAME,
+      userInfo: { effectiveUser: identity.effectiveUser, ...(identity.realUser === undefined ? {} : { realUser: identity.realUser }) },
+      clientId, retryCount: -1, remoteAddress, authenticatedUser: identity.effectiveUser,
+      shortUserName: identity.shortUserName,
+      ...(identity.shortRealUserName === undefined ? {} : { shortRealUserName: identity.shortRealUserName }),
+      ...(identity.tokenIdentifier === undefined ? {} : { authenticatedTokenIdentifier: identity.tokenIdentifier }),
+    };
+    const client = HdfsNameNodeClient.fromTransport({
+      configuration, effectiveUser: identity.shortUserName, tokenEndpoint: { host, port },
+      transport: {
+        callProtobuf: async (header, request) => {
+          if (header.declaringClassProtocolName !== CLIENT_NAMENODE_PROTOCOL_NAME
+            || BigInt(header.clientProtocolVersion) !== CLIENT_NAMENODE_PROTOCOL_VERSION
+            || !Object.hasOwn(this.#clientMethods, header.methodName)) {
+            throw new UnsupportedOperationException(`Unknown HDFS operation: ${header.methodName}`);
+          }
+          const handler = this.#clientMethods[header.methodName]!;
+          const payload = await handler(Buffer.from(request), { ...context, callId: callId++ });
+          return { payload: Buffer.from(payload) };
+        },
+        close: () => {},
+      },
+    });
+    const authority = `${host.includes(':') ? `[${host}]` : host}:${port}`;
+    return new HdfsFileSystem(configuration, new HadoopUri('hdfs', authority, '/'), {
+      client, allowCrossFileSystemLinks: false, readEncryptedDataAsIs,
+    });
+  }
+
   getDataNodeInfo(): HdfsDataNodeInfo {
     const infos = this.getDataNodeInfos();
     if (infos.length === 0) throw new IOException('No HDFS DataNodes are available');
@@ -589,11 +961,15 @@ export class HdfsNameNodeServer {
   }
 
   getDataNodeStatuses(): readonly HdfsDataNodeStatus[] {
-    const now = Date.now();
+    const now = performance.now();
     return [...this.#registeredDataNodes.values()].map((dataNode) => ({
       ...dataNode,
-      live: now - dataNode.lastHeartbeatAt <= this.#dataNodeHeartbeatExpirationMs,
+      live: this.isDataNodeLive(dataNode, now),
     }));
+  }
+
+  private isDataNodeLive(dataNode: HdfsDataNodeStatus, now = performance.now()): boolean {
+    return dataNode.live && now - dataNode.lastHeartbeatMonotonic <= this.#dataNodeHeartbeatExpirationMs;
   }
 
   private withConfiguredUpgradeDomain(info: HdfsDataNodeInfo): HdfsDataNodeInfo {
@@ -617,61 +993,78 @@ export class HdfsNameNodeServer {
     this.#closed = true;
     this.stopSafeModeMonitor();
     this.stopLeaseRecoveryMonitor();
+    if (this.#localCacheMonitor !== undefined) clearInterval(this.#localCacheMonitor);
+    this.#localCacheMonitor = undefined;
+    await this.#localCacheWork?.catch(() => undefined);
+    if (this.#reconstructionMonitor !== undefined) clearInterval(this.#reconstructionMonitor);
+    this.#reconstructionMonitor = undefined;
+    if (this.#delegationTokenMonitor !== undefined) clearInterval(this.#delegationTokenMonitor);
+    this.#delegationTokenMonitor = undefined;
+    await this.#delegationTokenMaintenance;
+    if (this.#reencryptionMonitor !== undefined) clearInterval(this.#reencryptionMonitor);
+    this.#reencryptionMonitor = undefined;
+    this.#reencryptionController.abort();
+    await this.#reencryptionWork?.catch(() => undefined);
     await this.#leaseRecoveryCheck.catch(() => undefined);
-    const results = await Promise.allSettled([this.#rpc.close(), ...this.#dataNodes.map((dataNode) => dataNode.close())]);
+    const webResults = await Promise.allSettled([this.#web?.close()]);
+    const results = [...webResults, ...await Promise.allSettled([
+      this.#rpc.close(), this.#lifelineRpc?.close(), ...this.#dataNodes.map((dataNode) => dataNode.close()),
+    ])];
+    await Promise.allSettled(this.#localReplicaTransferTasks.values());
     const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
     if (failure !== undefined) throw failure.reason;
     this.#listening = false;
   }
 
   private async registerDatanode(request: Buffer): Promise<Buffer> {
+    this.refreshBlockKeys();
     const registration = decodeRegisterDatanodeRequest(request);
     validateRegisteredDataNodeInfo(registration.info);
     this.validateDataNodeStorageInfo(registration.storageInfo);
     const info = this.withConfiguredUpgradeDomain(registration.info);
-    const now = Date.now();
-    const previous = this.#registeredDataNodes.get(info.datanodeUuid);
-    this.#dataNodeBlocksByStorage.delete(info.datanodeUuid);
-    this.#registeredDataNodes.set(info.datanodeUuid, {
-      ...info,
-      registeredAt: previous?.registeredAt ?? now,
-      lastHeartbeatAt: now,
-      live: true,
-      softwareVersion: registration.softwareVersion,
-      storageReports: [],
-      blocks: [],
+    await this.runBlockReportOperation(info.datanodeUuid, async () => {
+      const now = Date.now();
+      const previous = this.#registeredDataNodes.get(info.datanodeUuid);
+      this.#cacheReports.delete(info.datanodeUuid);
+      this.#pendingCacheCommands.delete(info.datanodeUuid);
+      await this.#namespace.forgetCachedDataNode(info.datanodeUuid);
+      this.#dataNodeBlocksByStorage.delete(info.datanodeUuid);
+      this.#registeredDataNodes.set(info.datanodeUuid, {
+        ...info,
+        registeredAt: previous?.registeredAt ?? now,
+        lastHeartbeatAt: now,
+        lastHeartbeatMonotonic: performance.now(),
+        live: true,
+        adminState: previous?.adminState ?? HdfsDataNodeAdminState.NORMAL,
+        xceiverCount: 0,
+        xmitsInProgress: 0,
+        cacheCapacity: 0n,
+        cacheUsed: 0n,
+        softwareVersion: registration.softwareVersion,
+        storageReports: [],
+        blocks: [],
+      });
     });
     await this.checkStartupSafeMode();
-    return encodeRegisterDatanodeResponse(request);
+    this.#pendingBlockKeyUpdates.delete(info.datanodeUuid);
+    return encodeRegisterDatanodeResponse(request, this.#blockTokens.exportKeys());
   }
 
   private async sendHeartbeat(request: Buffer): Promise<Buffer> {
+    this.refreshBlockKeys();
     const heartbeat = decodeSendHeartbeatRequest(request);
     const previous = this.#registeredDataNodes.get(heartbeat.info.datanodeUuid);
-    if (previous === undefined) {
-      throw new IOException(`DataNode ${heartbeat.info.datanodeUuid} must register before sending heartbeats`);
-    }
     validateRegisteredDataNodeInfo(heartbeat.info);
     this.validateDataNodeStorageInfo(heartbeat.storageInfo);
-    const info = this.withConfiguredUpgradeDomain({
-      ...heartbeat.info,
-      ...(previous.upgradeDomain === undefined ? {} : { upgradeDomain: previous.upgradeDomain }),
-    });
-    const now = Date.now();
-    this.#registeredDataNodes.set(info.datanodeUuid, {
-      ...info,
-      registeredAt: previous.registeredAt,
-      lastHeartbeatAt: now,
-      live: true,
-      softwareVersion: previous.softwareVersion,
-      storageReports: heartbeat.reports,
-      blocks: previous.blocks,
-      ...(previous.lastBlockReportAt === undefined ? {} : { lastBlockReportAt: previous.lastBlockReportAt }),
-    });
+    if (previous === undefined || !this.isDataNodeLive(previous)) {
+      return encodeSendHeartbeatResponse([], [], [], true);
+    }
+    this.updateDataNodeHeartbeat(heartbeat, previous);
     await this.checkStartupSafeMode();
     await this.processPendingTruncationRecoveries();
     const safeMode = this.isInSafeMode();
-    const transfers = safeMode ? [] : await this.scheduleBlockTransfers(heartbeat.info.datanodeUuid);
+    const transferLoad = { count: heartbeat.xmitsInProgress };
+    const transfers = safeMode ? [] : await this.scheduleBlockTransfers(heartbeat.info.datanodeUuid, transferLoad);
     const pendingBlocks = this.#pendingInvalidations.get(heartbeat.info.datanodeUuid);
     const invalidations = safeMode || pendingBlocks === undefined || pendingBlocks.size === 0
       ? []
@@ -682,18 +1075,381 @@ export class HdfsNameNodeServer {
     const recoveries = safeMode ? [] : [...this.#pendingBlockRecoveries.values()]
       .filter((pending) => pending.primaryDatanodeUuid === heartbeat.info.datanodeUuid)
       .map((pending) => pending.recovery);
-    return encodeSendHeartbeatResponse(invalidations, transfers, recoveries);
+    const reconstructions = safeMode ? [] : await this.takeErasureCodingReconstructions(heartbeat.info.datanodeUuid, transferLoad);
+    const keys = this.#pendingBlockKeyUpdates.delete(heartbeat.info.datanodeUuid)
+      ? this.#blockTokens.exportKeys() : undefined;
+    const cacheCommands = safeMode ? [] : await this.getCacheCommandsForDataNode(heartbeat.info.datanodeUuid);
+    return encodeSendHeartbeatResponse(invalidations, transfers, recoveries, false, reconstructions, keys, cacheCommands);
+  }
+
+  private async getCacheCommandsForDataNode(uuid: string): Promise<readonly HdfsDataNodeCacheCommand[]> {
+    if (!this.#cachingEnabled) return [];
+    const node = this.#registeredDataNodes.get(uuid);
+    const local = this.#dataNodes.find((dataNode) => dataNode.getInfo().datanodeUuid === uuid);
+    if ((local?.getCacheState().capacity ?? node?.cacheCapacity ?? 0n) === 0n
+      && !this.#cacheReports.has(uuid) && !this.#pendingCacheCommands.has(uuid)) return [];
+    const desired = (await this.getCachePlacement()).get(uuid);
+    if (desired === undefined) return [];
+    const pending = this.#pendingCacheCommands.get(uuid) ?? new Map();
+    const now = performance.now();
+    const commands = getHdfsCacheCommands(
+      this.#blockPoolId, desired, this.#cacheReports.get(uuid) ?? new Set(), pending, now, this.#cacheCommandRetryIntervalMs, 1000,
+    );
+    for (const command of commands) {
+      for (const id of command.blockIds) pending.set(id, { action: command.action, sentAt: now });
+    }
+    if (pending.size > 0) this.#pendingCacheCommands.set(uuid, pending);
+    return commands;
+  }
+
+  private async getCachePlacement(): Promise<ReadonlyMap<string, ReadonlySet<bigint>>> {
+    const requirements = await this.#namespace.getCacheRequirements();
+    const now = performance.now();
+    if (this.#cachePlan?.requirements === requirements && now - this.#cachePlan.at < 1000) return this.#cachePlan.placement;
+    const live = this.getDataNodeStatuses().filter((node) => node.live);
+    const nodes = new Map<string, HdfsCachePlacementNode>();
+    for (const node of live) {
+      nodes.set(node.datanodeUuid, {
+        uuid: node.datanodeUuid, capacity: node.adminState === HdfsDataNodeAdminState.NORMAL ? node.cacheCapacity : 0n,
+        used: node.cacheUsed,
+        blocks: requirements.size === 0 ? [] : node.blocks.filter((block) => (
+          !this.isCorruptReplica(block.blockId, block.generationStamp, node.datanodeUuid)
+        )),
+      });
+    }
+    if (this.#localDataNodesReady) {
+      for (const local of this.#dataNodes) {
+        const uuid = local.getInfo().datanodeUuid;
+        const state = local.getCacheState();
+        const status = live.find((node) => node.datanodeUuid === uuid);
+        const blocks = state.capacity === 0n || requirements.size === 0 ? [] : (await local.listStoredBlocks())
+          .filter((block) => !this.isCorruptReplica(block.blockId, block.generationStamp, uuid));
+        nodes.set(uuid, {
+          uuid, capacity: status === undefined || status.adminState === HdfsDataNodeAdminState.NORMAL ? state.capacity : 0n,
+          used: state.used, blocks,
+        });
+      }
+    }
+    for (const id of new Set([...this.#cacheReports.keys(), ...this.#pendingCacheCommands.keys()])) {
+      if (nodes.has(id)) continue;
+      this.#cacheReports.delete(id);
+      this.#pendingCacheCommands.delete(id);
+      await this.#namespace.forgetCachedDataNode(id);
+    }
+    const placement = planHdfsCachePlacement(requirements, [...nodes.values()], this.#cacheReports, this.#pendingCacheCommands);
+    this.#cachePlan = { requirements, at: now, placement };
+    return placement;
+  }
+
+  private async forgetExpiredCacheReports(): Promise<void> {
+    if (this.#cacheReports.size === 0 && this.#pendingCacheCommands.size === 0) return;
+    const local = new Set(this.#localDataNodesReady ? this.#dataNodes.map((node) => node.getInfo().datanodeUuid) : []);
+    const now = performance.now();
+    for (const uuid of new Set([...this.#cacheReports.keys(), ...this.#pendingCacheCommands.keys()])) {
+      const node = this.#registeredDataNodes.get(uuid);
+      if (local.has(uuid) || node !== undefined && this.isDataNodeLive(node, now)) continue;
+      this.#cacheReports.delete(uuid);
+      this.#pendingCacheCommands.delete(uuid);
+      this.#cachePlan = undefined;
+      await this.#namespace.forgetCachedDataNode(uuid);
+    }
+  }
+
+  private async recordCacheReport(uuid: string, blockIds: readonly bigint[]): Promise<void> {
+    const reported = new Set(blockIds);
+    const previous = this.#cacheReports.get(uuid);
+    const changed = (previous?.size ?? 0) !== reported.size || [...reported].some((id) => !previous?.has(id));
+    if (changed) {
+      if (reported.size === 0) this.#cacheReports.delete(uuid);
+      else this.#cacheReports.set(uuid, reported);
+      this.#cachePlan = undefined;
+      await this.#namespace.processCacheReport(uuid, blockIds);
+    }
+    const pending = this.#pendingCacheCommands.get(uuid);
+    if (pending === undefined) return;
+    for (const [id, command] of pending) {
+      if (command.action === 'CACHE' ? reported.has(id) : !reported.has(id)) pending.delete(id);
+    }
+    if (pending.size === 0) this.#pendingCacheCommands.delete(uuid);
+  }
+
+  private startLocalCacheMonitor(): void {
+    if (!this.#cachingEnabled || this.#localCacheMonitor !== undefined
+      || !this.#dataNodes.some((node) => node.getCacheState().capacity > 0n)) return;
+    const run = (): void => {
+      if (this.#closed || this.#localCacheWork !== undefined || this.isInSafeMode()) return;
+      const work = (async () => {
+        for (const node of this.#dataNodes) {
+          const uuid = node.getInfo().datanodeUuid;
+          await this.recordCacheReport(uuid, node.getCacheState().blockIds);
+        }
+        for (const node of this.#dataNodes) {
+          const commands = await this.getCacheCommandsForDataNode(node.getInfo().datanodeUuid);
+          for (const command of commands) node.applyCacheCommand(command);
+        }
+      })().catch((error: unknown) => {
+        if (!this.#closed) console.warn('HDFS local cache management failed', error);
+      }).finally(() => {
+        if (this.#localCacheWork === work) this.#localCacheWork = undefined;
+      });
+      this.#localCacheWork = work;
+    };
+    run();
+    this.#localCacheMonitor = setInterval(run, 1000);
+    this.#localCacheMonitor.unref();
+  }
+
+  private async cacheReport(request: Buffer): Promise<Buffer> {
+    const { registration, blockPoolId, blockIds } = decodeDataNodeCacheReportRequest(request);
+    const uuid = registration.info.datanodeUuid;
+    await this.runBlockReportOperation(uuid, async () => {
+      validateRegisteredDataNodeInfo(registration.info);
+      this.validateDataNodeStorageInfo(registration.storageInfo);
+      if (blockPoolId !== this.#blockPoolId) throw new IOException(`Cache report belongs to another HDFS block pool: ${blockPoolId}`);
+      const node = this.#registeredDataNodes.get(uuid);
+      if (node === undefined || !this.isDataNodeLive(node)) throw new IOException('Cache report requires a live registered DataNode');
+      if (!this.#cachingEnabled) return;
+      await this.recordCacheReport(uuid, blockIds);
+    });
+    return Buffer.alloc(0);
+  }
+
+  private refreshBlockKeys(): void {
+    if (!this.#blockTokens.rotateIfDue()) return;
+    for (const uuid of this.#registeredDataNodes.keys()) this.#pendingBlockKeyUpdates.add(uuid);
+    const keys = this.#blockTokens.exportKeys();
+    for (const dataNode of this.#dataNodes) dataNode.updateBlockTokenKeys(keys);
+  }
+
+  private async getDelegationToken(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    this.requireDelegationTokenManagementAuthentication(context);
+    const renewer = readRequiredString(request, 1, 'GetDelegationTokenRequestProto.renewer');
+    const owner = fullRpcUser(context);
+    const token = await this.#namespace.getDelegationToken(owner, renewer, context.userInfo?.realUser ?? '');
+    const response = new ProtobufWriter();
+    if (token !== undefined) response.writeMessage(1, encodeHdfsDelegationToken(token));
+    return response.toBuffer();
+  }
+
+  private async renewDelegationToken(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    this.requireDelegationTokenManagementAuthentication(context);
+    const expiry = await this.#namespace.renewDelegationToken(readDelegationTokenRequest(request), fullRpcUser(context));
+    return new ProtobufWriter().writeUInt64(1, expiry).toBuffer();
+  }
+
+  private async cancelDelegationToken(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    await this.#namespace.cancelDelegationToken(readDelegationTokenRequest(request), fullRpcUser(context));
+    return Buffer.alloc(0);
+  }
+
+  private requireDelegationTokenManagementAuthentication(context: HadoopRpcCallContext): void {
+    if (isHadoopRpcSecurityEnabled(this.#configuration)
+      && (context.authenticatedUser === undefined || context.authenticatedTokenIdentifier !== undefined)) {
+      throw new AccessControlException('Kerberos authentication is required to issue or renew HDFS delegation tokens');
+    }
+  }
+
+  private getDataTransferEncryptionKey(): Buffer {
+    if (!this.#configuration.getBoolean('dfs.encrypt.data.transfer', false) || !this.#blockTokens.enabled) {
+      return Buffer.alloc(0);
+    }
+    this.refreshBlockKeys();
+    return new ProtobufWriter().writeMessage(
+      1, encodeHdfsDataTransferEncryptionKey(this.#blockTokens.generateDataEncryptionKey()),
+    ).toBuffer();
+  }
+
+  private async takeErasureCodingReconstructions(
+    uuid: string, transferLoad: { count: number },
+  ): Promise<HdfsDataNodeErasureCodingReconstruction[]> {
+    const pendingForNode = [...this.#pendingErasureCodingRepairs.entries()].filter(([, pending]) => (
+      pending.target.info.datanodeUuid === uuid && !pending.commandDelivered
+    ));
+    if (pendingForNode.length === 0) return [];
+    const requirements = new Map((await this.#namespace.getErasureCodingBlockRecoveryRequirements())
+      .map((requirement) => [requirement.block.blockId, requirement] as const));
+    const commands: HdfsDataNodeErasureCodingReconstruction[] = [];
+    for (const [key, pending] of pendingForNode) {
+      if (transferLoad.count >= this.#maximumReplicationStreams) break;
+      const requirement = requirements.get(pending.blockGroupId);
+      if (requirement === undefined || requirement.block.generationStamp !== pending.generationStamp
+        || requirement.block.numBytes !== pending.reconstruction.numBytes
+        || requirement.erasureCodingPolicyId !== pending.reconstruction.policy.id) {
+        if (this.#pendingErasureCodingRepairs.get(key) === pending) this.#pendingErasureCodingRepairs.delete(key);
+        continue;
+      }
+      const replicas = await this.getStripedBlockReplicaTargets(requirement.block, pending.reconstruction.policy);
+      if (this.#pendingErasureCodingRepairs.get(key) !== pending || pending.commandDelivered) continue;
+      if (replicas.indexes.includes(pending.internalBlockIndex)) {
+        this.#pendingErasureCodingRepairs.delete(key);
+        continue;
+      }
+      pending.commandDelivered = true;
+      transferLoad.count += getHdfsErasureCodingReconstructionXmits(
+        pending.reconstruction.numBytes, pending.reconstruction.policy, pending.reconstruction.targets.length, this.#erasureCodingXmitWeight,
+      );
+      commands.push(pending.reconstruction);
+    }
+    return commands;
+  }
+
+  private async sendLifeline(request: Buffer): Promise<Buffer> {
+    const heartbeat = decodeSendHeartbeatRequest(request);
+    validateRegisteredDataNodeInfo(heartbeat.info);
+    this.validateDataNodeStorageInfo(heartbeat.storageInfo);
+    const previous = this.#registeredDataNodes.get(heartbeat.info.datanodeUuid);
+    // Lifelines cannot request registration or deliver commands to a dead node.
+    if (previous !== undefined && this.isDataNodeLive(previous)) {
+      this.updateDataNodeHeartbeat(heartbeat, previous);
+    }
+    return Buffer.alloc(0);
+  }
+
+  private updateDataNodeHeartbeat(heartbeat: HdfsDataNodeHeartbeat, previous: HdfsDataNodeStatus): void {
+    const info = this.withConfiguredUpgradeDomain({
+      ...heartbeat.info,
+      ...(previous.upgradeDomain === undefined ? {} : { upgradeDomain: previous.upgradeDomain }),
+    });
+    const now = Date.now();
+    this.#registeredDataNodes.set(info.datanodeUuid, {
+      ...previous,
+      ...info,
+      lastHeartbeatAt: now,
+      lastHeartbeatMonotonic: performance.now(),
+      live: true,
+      xceiverCount: heartbeat.xceiverCount,
+      xmitsInProgress: heartbeat.xmitsInProgress,
+      cacheCapacity: heartbeat.cacheCapacity,
+      cacheUsed: heartbeat.cacheUsed,
+      storageReports: heartbeat.reports,
+    });
+  }
+
+  private async errorReport(request: Buffer): Promise<Buffer> {
+    const { registration, errorCode, message } = decodeDataNodeErrorReportRequest(request);
+    const uuid = registration.info.datanodeUuid;
+    if (errorCode !== HdfsDataNodeErrorCode.NOTIFY) {
+      validateRegisteredDataNodeInfo(registration.info);
+      this.validateDataNodeStorageInfo(registration.storageInfo);
+    }
+    if (errorCode === HdfsDataNodeErrorCode.DISK_ERROR || errorCode === HdfsDataNodeErrorCode.FATAL_DISK_ERROR) {
+      console.warn(`HDFS DataNode ${uuid} reported a disk error`, message);
+    } else {
+      console.info(`HDFS DataNode ${uuid} reported`, message);
+    }
+    if (errorCode === HdfsDataNodeErrorCode.FATAL_DISK_ERROR) {
+      await this.runBlockReportOperation(uuid, async () => {
+        const node = this.#registeredDataNodes.get(uuid);
+        if (node === undefined) return;
+        this.#registeredDataNodes.set(uuid, { ...node, live: false, blocks: [] });
+        this.#cacheReports.delete(uuid);
+        this.#pendingCacheCommands.delete(uuid);
+        await this.#namespace.forgetCachedDataNode(uuid);
+        this.#dataNodeBlocksByStorage.delete(uuid);
+        this.#pendingInvalidations.delete(uuid);
+        for (const [blockId, replicas] of this.#corruptReplicas) {
+          replicas.delete(uuid);
+          if (replicas.size === 0) this.#corruptReplicas.delete(blockId);
+        }
+        for (const [key, pending] of this.#pendingBlockRecoveries) {
+          if (pending.primaryDatanodeUuid === uuid) this.#pendingBlockRecoveries.delete(key);
+        }
+      });
+      await this.checkStartupSafeMode();
+      this.scheduleErasureCodingRecovery();
+    }
+    return Buffer.alloc(0);
   }
 
   private async blockReport(request: Buffer): Promise<Buffer> {
-    const report = decodeBlockReportRequest(request);
+    const decoded = decodeBlockReportRequest(request);
+    await this.runBlockReportOperation(decoded.info.datanodeUuid, async () => {
+      for (const storage of decoded.reports) {
+        await this.processStorageBlockReport({ ...decoded, ...storage });
+      }
+    });
+    return encodeBlockReportResponse();
+  }
+
+  private async blockReceivedAndDeleted(request: Buffer): Promise<Buffer> {
+    const decoded = decodeBlockReceivedAndDeletedRequest(request);
+    await this.runBlockReportOperation(decoded.info.datanodeUuid, async () => {
+      this.validateDataNodeStorageInfo(decoded.storageInfo);
+      if (decoded.blockPoolId !== this.#blockPoolId) {
+        throw new IOException(`Incremental report belongs to another HDFS block pool: ${decoded.blockPoolId}`);
+      }
+      validateRegisteredDataNodeInfo(decoded.info);
+      const node = this.getDataNodeStatuses().find((status) => status.datanodeUuid === decoded.info.datanodeUuid && status.live);
+      if (node === undefined) throw new IOException('Incremental block report requires a live registered DataNode');
+      for (const storage of decoded.reports) {
+        const existing = this.#dataNodeBlocksByStorage.get(node.datanodeUuid)?.get(storage.storageUuid) ?? [];
+        const blocks = new Map(existing.map((block) => [block.blockId, block] as const));
+        const changedIds = new Set<bigint>();
+        for (const entry of storage.blocks) {
+          const previous = blocks.get(entry.block.blockId);
+          if (entry.status === HdfsReceivedDeletedBlockStatus.DELETED) {
+            if (previous?.generationStamp === entry.block.generationStamp) {
+              blocks.delete(entry.block.blockId);
+              changedIds.delete(entry.block.blockId);
+            }
+            continue;
+          }
+          if (previous !== undefined && (previous.generationStamp > entry.block.generationStamp
+            || (previous.generationStamp === entry.block.generationStamp
+              && (previous.state === undefined || previous.state === HdfsDataNodeReplicaState.FINALIZED)
+              && entry.status === HdfsReceivedDeletedBlockStatus.RECEIVING))) continue;
+          const block: HdfsDataNodeBlockReport = {
+            ...entry.block,
+            state: entry.status === HdfsReceivedDeletedBlockStatus.RECEIVED
+              ? HdfsDataNodeReplicaState.FINALIZED : HdfsDataNodeReplicaState.RBW,
+          };
+          blocks.set(block.blockId, block);
+          changedIds.add(block.blockId);
+          if (entry.status === HdfsReceivedDeletedBlockStatus.RECEIVED && entry.deleteHint
+            && entry.deleteHint !== node.datanodeUuid) {
+            this.#preferredReplicaDeletions.set(block.blockId, {
+              generationStamp: block.generationStamp, source: entry.deleteHint, target: node.datanodeUuid,
+              expiresAt: Date.now() + this.#pendingReconstructionTimeoutMs,
+            });
+          }
+        }
+        const storageType = storage.storageType
+          ?? this.#registeredDataNodes.get(node.datanodeUuid)?.storageReports
+            .find((report) => report.storageUuid === storage.storageUuid)?.storageType
+          ?? HdfsStorageType.DISK;
+        await this.processStorageBlockReport({
+          info: decoded.info, storageInfo: decoded.storageInfo, blockPoolId: decoded.blockPoolId,
+          storageUuid: storage.storageUuid, storageType, blocks: [...blocks.values()],
+          ...(storage.storageState === undefined ? {} : { storageState: storage.storageState }),
+        }, true, [...changedIds].map((blockId) => blocks.get(blockId)!));
+      }
+    });
+    return Buffer.alloc(0);
+  }
+
+  private runBlockReportOperation(uuid: string, operation: () => Promise<void>): Promise<void> {
+    const previous = this.#blockReportOperations.get(uuid) ?? Promise.resolve();
+    const result = previous.then(operation);
+    const settled = result.catch(() => undefined);
+    this.#blockReportOperations.set(uuid, settled);
+    void settled.then(() => {
+      if (this.#blockReportOperations.get(uuid) === settled) this.#blockReportOperations.delete(uuid);
+    });
+    return result;
+  }
+
+  private async processStorageBlockReport(
+    report: Omit<HdfsDataNodeFullBlockReport, 'reports'> & HdfsDataNodeStorageBlockReport,
+    incremental = false,
+    changedBlocks: readonly HdfsDataNodeBlockReport[] = report.blocks,
+  ): Promise<void> {
     this.validateDataNodeStorageInfo(report.storageInfo);
     const expectedBlockPoolId = this.#blockPoolId;
     if (report.blockPoolId !== expectedBlockPoolId) {
       throw new IOException(`Block report belongs to another HDFS block pool: ${report.blockPoolId}`);
     }
     const previous = this.#registeredDataNodes.get(report.info.datanodeUuid);
-    if (previous === undefined) {
+    if (previous === undefined || !this.isDataNodeLive(previous)) {
       throw new IOException(`DataNode ${report.info.datanodeUuid} must register before sending a block report`);
     }
     validateRegisteredDataNodeInfo(report.info);
@@ -708,6 +1464,18 @@ export class HdfsNameNodeServer {
       this.#dataNodeBlocksByStorage.set(report.info.datanodeUuid, storageBlocks);
     }
     storageBlocks.set(report.storageUuid, [...report.blocks]);
+    for (const [blockId, replicas] of this.#corruptReplicas) {
+      const corrupt = replicas.get(report.info.datanodeUuid);
+      if (corrupt?.storageUuid !== report.storageUuid) continue;
+      const current = report.blocks.find((block) => block.blockId === blockId
+        && block.generationStamp === corrupt.block.generationStamp);
+      if (current === undefined) {
+        replicas.delete(report.info.datanodeUuid);
+        if (replicas.size === 0) this.#corruptReplicas.delete(blockId);
+      } else {
+        replicas.set(report.info.datanodeUuid, { storageUuid: report.storageUuid, block: current });
+      }
+    }
     const allReportedBlocks = new Map<string, HdfsDataNodeBlockReport>();
     for (const blocks of storageBlocks.values()) {
       for (const block of blocks) allReportedBlocks.set(blockIdentity(block), block);
@@ -715,11 +1483,13 @@ export class HdfsNameNodeServer {
     const reportedBlocks = [...allReportedBlocks.values()];
     const storageReports = previous.storageReports.some((storage) => storage.storageUuid === report.storageUuid)
       ? previous.storageReports.map((storage) => storage.storageUuid === report.storageUuid
-        ? { ...storage, storageType: report.storageType }
+        ? { ...storage, storageType: report.storageType,
+          ...(report.storageState === undefined ? {} : { storageState: report.storageState }) }
         : storage)
       : [...previous.storageReports, {
         storageUuid: report.storageUuid,
         storageType: report.storageType,
+        ...(report.storageState === undefined ? {} : { storageState: report.storageState }),
         capacity: 0n,
         dfsUsed: 0n,
         remaining: 0n,
@@ -731,8 +1501,20 @@ export class HdfsNameNodeServer {
       storageUuid: report.storageUuid,
       storageReports,
       blocks: reportedBlocks,
-      lastBlockReportAt: Date.now(),
+      ...(incremental ? { lastIncrementalBlockReportAt: Date.now() } : {
+        lastBlockReportAt: Date.now(), lastBlockReportMonotonic: performance.now(),
+      }),
     });
+    for (const [key, pending] of this.#pendingErasureCodingRepairs) {
+      if (pending.target.info.datanodeUuid !== report.info.datanodeUuid || pending.localRunning) continue;
+      const blockId = pending.blockGroupId + BigInt(pending.internalBlockIndex);
+      if (changedBlocks.some((block) => block.blockId === blockId
+        && block.generationStamp === pending.generationStamp && block.numBytes === pending.numBytes
+        && (block.state === undefined || block.state === HdfsDataNodeReplicaState.FINALIZED))) {
+        this.#pendingErasureCodingRepairs.delete(key);
+        this.#erasureCodingRepairRetryAfter.delete(key);
+      }
+    }
     for (const [key, transfer] of this.#pendingReplicaTransfers) {
       if (transfer.targets.has(report.info.datanodeUuid)
         && reportedBlocks.some((block) => isFinalizedMatchingReplica(block, transfer.block))) {
@@ -749,22 +1531,10 @@ export class HdfsNameNodeServer {
       }
       if (pending.size === 0) this.#pendingInvalidations.delete(report.info.datanodeUuid);
     }
-    const [allNamespaceBlocks, pendingTruncations] = await Promise.all([
-      this.#namespace.getAllBlocks(),
-      this.#namespace.getTruncationRecoveries(),
-    ]);
-    const namespaceBlocks = new Map(allNamespaceBlocks.map((block) => [block.blockId, block] as const));
-    const pendingTruncationBlockIds = new Set(pendingTruncations.flatMap(({ entry }) => {
-      const recovery = entry.truncateRecovery;
-      const target = entry.blocks.at(-1);
-      if (recovery === undefined || target === undefined) return [];
-      return [blockIdentity({
-        blockId: target.blockId,
-        generationStamp: recovery.recoveryId,
-        numBytes: recovery.truncateLength,
-      })];
-    }));
-    for (const block of report.blocks) {
+    const snapshot = await this.#namespace.getBlockReportSnapshot();
+    const namespaceBlocks = snapshot.blocks;
+    const pendingTruncationBlockIds = new Set(snapshot.pendingTruncations.map(blockIdentity));
+    for (const block of changedBlocks) {
       if (block.state !== undefined && block.state !== HdfsDataNodeReplicaState.FINALIZED) continue;
       let expected = namespaceBlocks.get(block.blockId);
       const blockGroupId = block.blockId & ~0xfn;
@@ -804,7 +1574,78 @@ export class HdfsNameNodeServer {
     void this.processPendingLeaseRecoveries().catch(() => undefined);
     void this.processPendingTruncationRecoveries().catch(() => undefined);
     this.scheduleErasureCodingRecovery();
-    return encodeBlockReportResponse();
+  }
+
+  private async reportBadBlocks(request: Buffer): Promise<Buffer> {
+    if (this.isInSafeMode()) throw new SafeModeException('Cannot report corrupt blocks while the NameNode is in safe mode');
+    const reader = new ProtobufReader(request);
+    const blocks: HdfsLocatedBlock[] = [];
+    for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+      if (field.fieldNumber === 1) blocks.push(decodeLocatedBlock(reader.readBytes(field)));
+      else reader.skipField(field);
+    }
+    if (blocks.length === 0) return Buffer.alloc(0);
+    const namespaceBlocks = (await this.#namespace.getBlockReportSnapshot()).blocks;
+    for (const block of blocks) {
+      if (block.blockPoolId !== this.#blockPoolId) throw new IOException(`Unknown HDFS block pool: ${block.blockPoolId}`);
+      if (block.storageIds.length !== 0 && block.storageIds.length !== block.locations.length) {
+        throw new IOException('Reported corrupt block has inconsistent storage IDs');
+      }
+      for (let index = 0; index < block.locations.length; index += 1) {
+        const blockId = block.blockIndices === undefined ? block.blockId : block.blockId + BigInt(block.blockIndices[index]!);
+        const exact = namespaceBlocks.get(blockId);
+        const group = namespaceBlocks.get(blockId & ~0xfn);
+        const expected = exact ?? (group?.erasureCodingPolicyId === undefined ? undefined : group);
+        if (expected === undefined || expected.generationStamp !== block.generationStamp) continue;
+        if (expected.erasureCodingPolicyId !== undefined) {
+          const policy = getHdfsErasureCodingPolicyById(expected.erasureCodingPolicyId, this.#namespace.getErasureCodingPolicies());
+          if (policy === undefined || Number(blockId & 0xfn) >= policy.schema.dataUnits + policy.schema.parityUnits) continue;
+        }
+        const uuid = block.locations[index]!.datanodeUuid;
+        const registered = this.#registeredDataNodes.get(uuid);
+        const local = this.#dataNodes.find((node) => node.getInfo().datanodeUuid === uuid);
+        if (registered === undefined && local === undefined) {
+          throw new IOException(`Cannot mark HDFS block ${blockId} corrupt on unknown DataNode ${uuid}`);
+        }
+        const requestedStorage = block.storageIds[index];
+        let storageUuid: string | undefined;
+        let replica: HdfsDataNodeBlockReport | undefined;
+        for (const [storage, reported] of this.#dataNodeBlocksByStorage.get(uuid) ?? []) {
+          if (requestedStorage !== undefined && requestedStorage !== storage) continue;
+          const found = reported.find((value) => value.blockId === blockId && value.generationStamp === block.generationStamp);
+          if (found !== undefined) {
+            storageUuid = storage;
+            replica = found;
+            break;
+          }
+        }
+        if (local !== undefined) {
+          const stored = await local.getStorageVolumeForBlock(blockId);
+          if (stored !== undefined && stored.block.generationStamp === block.generationStamp
+            && (requestedStorage === undefined || requestedStorage === stored.storageUuid)) {
+            storageUuid = stored.storageUuid;
+            replica = { blockId, generationStamp: stored.block.generationStamp, numBytes: stored.block.numBytes, state: stored.block.state };
+          }
+        }
+        if (storageUuid === undefined || replica === undefined) continue;
+        this.markReplicaCorrupt(uuid, storageUuid, replica);
+      }
+    }
+    this.scheduleErasureCodingRecovery();
+    return Buffer.alloc(0);
+  }
+
+  private markReplicaCorrupt(uuid: string, storageUuid: string, block: HdfsDataNodeBlockReport): void {
+    let corrupt = this.#corruptReplicas.get(block.blockId);
+    if (corrupt === undefined) {
+      corrupt = new Map();
+      this.#corruptReplicas.set(block.blockId, corrupt);
+    }
+    corrupt.set(uuid, { storageUuid, block });
+    for (const [dataNodeUuid, pending] of this.#pendingInvalidations) {
+      if (pending.get(block.blockId)?.generationStamp === block.generationStamp) pending.delete(block.blockId);
+      if (pending.size === 0) this.#pendingInvalidations.delete(dataNodeUuid);
+    }
   }
 
   private async commitBlockSynchronization(request: Buffer): Promise<Buffer> {
@@ -915,18 +1756,24 @@ export class HdfsNameNodeServer {
     return Buffer.alloc(0);
   }
 
-  private async scheduleBlockTransfers(sourceDatanodeUuid: string): Promise<readonly HdfsDataNodeBlockTransfer[]> {
+  private async scheduleBlockTransfers(
+    sourceDatanodeUuid: string, transferLoad: { count: number },
+  ): Promise<readonly HdfsDataNodeBlockTransfer[]> {
     return await this.scheduleReconstructionWork()
-      ? this.deliverPendingReplicaTransfers(sourceDatanodeUuid)
+      ? this.deliverPendingReplicaTransfers(sourceDatanodeUuid, transferLoad)
       : [];
   }
 
-  private deliverPendingReplicaTransfers(sourceDatanodeUuid: string): readonly HdfsDataNodeBlockTransfer[] {
+  private deliverPendingReplicaTransfers(
+    sourceDatanodeUuid: string, transferLoad: { count: number },
+  ): readonly HdfsDataNodeBlockTransfer[] {
     const blocks: HdfsDataNodeTransferBlock[] = [];
     const liveDataNodes = new Set(this.getDataNodeStatuses()
       .filter((node) => node.live)
       .map((node) => node.datanodeUuid));
+    for (const node of this.#dataNodes) liveDataNodes.add(node.getInfo().datanodeUuid);
     for (const [key, transfer] of this.#pendingReplicaTransfers) {
+      if (transferLoad.count >= this.#maximumReplicationStreams) break;
       if (transfer.sourceDatanodeUuid !== sourceDatanodeUuid || transfer.commandDelivered) continue;
       for (const targetDatanodeUuid of transfer.targets.keys()) {
         if (!liveDataNodes.has(targetDatanodeUuid)) transfer.targets.delete(targetDatanodeUuid);
@@ -936,6 +1783,7 @@ export class HdfsNameNodeServer {
         continue;
       }
       transfer.commandDelivered = true;
+      transferLoad.count += 1;
       blocks.push({
         block: transfer.block,
         targets: [...transfer.targets.values()].map((target) => ({
@@ -950,31 +1798,57 @@ export class HdfsNameNodeServer {
 
   private async scheduleBlockTransfersExclusively(): Promise<void> {
     const now = Date.now();
+    for (const [blockId, hint] of this.#preferredReplicaDeletions) {
+      if (hint.expiresAt <= now) this.#preferredReplicaDeletions.delete(blockId);
+    }
     const requirements = await this.#namespace.getBlockReplicationRequirements();
     const requirementsByBlock = new Map(requirements.map((requirement) => [requirement.block.blockId, requirement] as const));
     const statuses = this.getDataNodeStatuses().filter((node) => node.live);
     const statusesByUuid = new Map(statuses.map((node) => [node.datanodeUuid, node] as const));
+    const localNodes = new Map(this.#dataNodes.map((node) => [node.getInfo().datanodeUuid, node] as const));
+    const liveDataNodeCount = new Set([...statusesByUuid.keys(), ...localNodes.keys()]).size;
     const candidates = await this.getDataNodeCandidates();
     const reportedReplicaIndex = this.getReportedBlockReplicaTargetIndex(statuses, candidates);
+    for (const [key, failure] of this.#localReplicaTransferFailures) {
+      if (failure.retryAt + 60_000 < now) this.#localReplicaTransferFailures.delete(key);
+    }
     for (const [key, transfer] of this.#pendingReplicaTransfers) {
       const requirement = requirementsByBlock.get(transfer.block.blockId);
       const source = statusesByUuid.get(transfer.sourceDatanodeUuid);
-      if (transfer.expiresAt <= now || requirement === undefined
+      const localSource = localNodes.get(transfer.sourceDatanodeUuid);
+      const localTransferRunning = this.#localReplicaTransferTasks.has(localReplicaTransferKey(transfer.sourceDatanodeUuid, transfer.block));
+      if ((transfer.expiresAt <= now && !localTransferRunning) || requirement === undefined
         || requirement.block.generationStamp !== transfer.block.generationStamp
         || requirement.block.numBytes !== transfer.block.numBytes
-        || source === undefined
-        || !source.blocks.some((block) => isFinalizedMatchingReplica(block, transfer.block))) {
+        || (source === undefined && localSource === undefined)
+        || this.isCorruptReplica(transfer.block.blockId, transfer.block.generationStamp, transfer.sourceDatanodeUuid)) {
+        this.#pendingReplicaTransfers.delete(key);
+        continue;
+      }
+      const storedSource = localSource === undefined ? undefined : await localSource.getStorageVolumeForBlock(transfer.block.blockId);
+      const sourceMatches = localSource === undefined
+        ? source!.blocks.some((block) => isFinalizedMatchingReplica(block, transfer.block))
+        : storedSource !== undefined && storedSource.block.blockPoolId === this.#blockPoolId
+          && isFinalizedMatchingReplica({ blockId: transfer.block.blockId, ...storedSource.block }, transfer.block);
+      if (!sourceMatches) {
         this.#pendingReplicaTransfers.delete(key);
         continue;
       }
       for (const [targetUuid, pendingTarget] of transfer.targets) {
         const target = statusesByUuid.get(targetUuid);
-        if (target === undefined
-          || !target.storageReports.some((storage) => (
-            storage.storageUuid === pendingTarget.targetStorageUuid
-            && storage.storageType === pendingTarget.targetStorageType
-          ))
-          || target.blocks.some((block) => isFinalizedMatchingReplica(block, transfer.block))) {
+        const localTarget = localNodes.get(targetUuid);
+        const storedTarget = localTarget === undefined ? undefined : await localTarget.getStorageVolumeForBlock(transfer.block.blockId);
+        const targetStorage = candidates.find((candidate) => candidate.info.datanodeUuid === targetUuid
+          && candidate.storageUuid === pendingTarget.targetStorageUuid
+          && candidate.storageType === pendingTarget.targetStorageType && candidate.writable);
+        const targetComplete = localTarget === undefined
+          ? target?.blocks.some((block) => isFinalizedMatchingReplica(block, transfer.block)) === true
+          : storedTarget !== undefined && storedTarget.storageUuid === pendingTarget.targetStorageUuid
+            && storedTarget.block.blockPoolId === this.#blockPoolId
+            && isFinalizedMatchingReplica({ blockId: transfer.block.blockId, ...storedTarget.block }, transfer.block);
+        if (targetStorage === undefined
+          || this.isCorruptReplica(transfer.block.blockId, transfer.block.generationStamp, targetUuid)
+          || targetComplete) {
           transfer.targets.delete(targetUuid);
         }
       }
@@ -989,28 +1863,33 @@ export class HdfsNameNodeServer {
       }
     }
 
-    const canScheduleTransfer = (sourceDatanodeUuid: string, highestPriority: boolean): boolean => {
-      if (!this.hasReplicationWorkBudget(statuses.length)) return false;
-      const sourceTransfers = [...this.#pendingReplicaTransfers.values()]
-        .filter((transfer) => transfer.sourceDatanodeUuid === sourceDatanodeUuid && !transfer.commandDelivered);
-      const ordinaryTransfers = sourceTransfers.filter((transfer) => !transfer.highestPriority).length;
-      return sourceTransfers.length < this.#maximumReplicationStreamsHardLimit
-        && (highestPriority || ordinaryTransfers < this.#maximumReplicationStreams);
+    const nodeLoads = this.getDataNodeReconstructionLoads(statuses, localNodes, now);
+    const canScheduleTransfer = (sourceDatanodeUuid: string, highestPriority: boolean, block: HdfsDataNodeBlockReport): boolean => {
+      if (!this.hasReplicationWorkBudget(liveDataNodeCount)) return false;
+      const localTransferKey = localReplicaTransferKey(sourceDatanodeUuid, block);
+      if (this.#localReplicaTransferTasks.has(localTransferKey)
+        || (this.#localReplicaTransferFailures.get(localTransferKey)?.retryAt ?? 0) > now) {
+        return false;
+      }
+      const load = nodeLoads.get(sourceDatanodeUuid) ?? 0;
+      return load < this.#maximumReplicationStreamsHardLimit
+        && (highestPriority || load < this.#maximumReplicationStreams);
     };
     const getReplicationSources = (
       replicas: readonly DataNodeCandidate[],
       highestPriority: boolean,
+      block: HdfsDataNodeBlockReport,
     ): string[] => [...new Set(replicas
-      .filter((replica) => statusesByUuid.has(replica.info.datanodeUuid))
+      .filter((replica) => statusesByUuid.has(replica.info.datanodeUuid) || localNodes.has(replica.info.datanodeUuid))
+      .filter((replica) => this.#pendingInvalidations.get(replica.info.datanodeUuid)?.get(block.blockId)?.generationStamp
+        !== block.generationStamp)
       .map((replica) => replica.info.datanodeUuid))]
       .sort((first, second) => {
-        const firstCount = [...this.#pendingReplicaTransfers.values()]
-          .filter((transfer) => transfer.sourceDatanodeUuid === first && !transfer.commandDelivered).length;
-        const secondCount = [...this.#pendingReplicaTransfers.values()]
-          .filter((transfer) => transfer.sourceDatanodeUuid === second && !transfer.commandDelivered).length;
+        const firstCount = nodeLoads.get(first) ?? 0;
+        const secondCount = nodeLoads.get(second) ?? 0;
         return firstCount - secondCount || first.localeCompare(second);
       })
-      .filter((source) => canScheduleTransfer(source, highestPriority));
+      .filter((source) => canScheduleTransfer(source, highestPriority, block));
 
     const prioritizedRequirements: {
       readonly requirement: HdfsNamespaceBlockReplicationRequirement;
@@ -1029,6 +1908,12 @@ export class HdfsNameNodeServer {
         candidates,
         reportedReplicaIndex,
       );
+      const retainedReplicas = replicas.filter((replica) => (
+        this.#pendingInvalidations.get(replica.info.datanodeUuid)?.get(block.blockId)?.generationStamp !== block.generationStamp
+      ));
+      if (retainedReplicas.length >= requirement.replication) {
+        await this.invalidateReplacedCorruptReplicas(block);
+      }
       if (replicas.length === 0) continue;
       prioritizedRequirements.push({
         requirement,
@@ -1045,9 +1930,10 @@ export class HdfsNameNodeServer {
         item.block,
         item.replicas,
         item.priority,
-        statuses.length,
+        liveDataNodeCount,
         candidates,
         reservedBytesByStorage,
+        nodeLoads,
         getReplicationSources,
         invalidationsScheduled,
       ),
@@ -1055,12 +1941,104 @@ export class HdfsNameNodeServer {
     const erasureCodingWorkItems = await this.getErasureCodingReconstructionWorkItems(
       candidates,
       reservedBytesByStorage,
+      nodeLoads,
       now,
-      statuses.length,
+      liveDataNodeCount,
     );
     const workItems = [...replicationWorkItems, ...erasureCodingWorkItems]
       .sort((first, second) => first.priority - second.priority);
     for (const workItem of workItems) workItem.schedule();
+    if (this.#closed || this.isInSafeMode()) return;
+    this.startLocalReplicaTransfers(localNodes);
+    await this.processLocalBlockInvalidations(localNodes);
+  }
+
+  private getDataNodeReconstructionLoads(
+    statuses: readonly HdfsDataNodeStatus[], localNodes: ReadonlyMap<string, HdfsDataNodeServer>, now: number,
+  ): Map<string, number> {
+    const loads = new Map(statuses.map((node) => [node.datanodeUuid, node.xmitsInProgress] as const));
+    for (const [uuid, node] of localNodes) loads.set(uuid, node.getXmitsInProgress());
+    const delivered = new Map<string, number>();
+    const queued = new Map<string, number>();
+    const add = (counts: Map<string, number>, uuid: string, count: number): void => {
+      counts.set(uuid, (counts.get(uuid) ?? 0) + count);
+    };
+    for (const transfer of this.#pendingReplicaTransfers.values()) {
+      add(transfer.commandDelivered ? delivered : queued, transfer.sourceDatanodeUuid, 1);
+    }
+    for (const pending of this.#pendingErasureCodingRepairs.values()) {
+      if (!pending.localRunning && pending.expiresAt <= now) continue;
+      const { numBytes, policy, targets } = pending.reconstruction;
+      const xmits = getHdfsErasureCodingReconstructionXmits(numBytes, policy, targets.length, this.#erasureCodingXmitWeight);
+      add(pending.commandDelivered ? delivered : queued, pending.target.info.datanodeUuid, xmits);
+    }
+    for (const [uuid, count] of delivered) loads.set(uuid, Math.max(loads.get(uuid) ?? 0, count));
+    for (const [uuid, count] of queued) add(loads, uuid, count);
+    return loads;
+  }
+
+  private startLocalReplicaTransfers(localNodes: ReadonlyMap<string, HdfsDataNodeServer>): void {
+    for (const [key, transfer] of this.#pendingReplicaTransfers) {
+      const source = localNodes.get(transfer.sourceDatanodeUuid);
+      const failureKey = localReplicaTransferKey(transfer.sourceDatanodeUuid, transfer.block);
+      if (source === undefined || transfer.commandDelivered || this.#localReplicaTransferTasks.has(failureKey)) continue;
+      transfer.commandDelivered = true;
+      const targets = [...transfer.targets.values()].map((target) => ({
+        info: target.targetInfo,
+        storageUuid: target.targetStorageUuid,
+        storageType: target.targetStorageType,
+      }));
+      const task = source.transferBlock(transfer.block, targets).then(
+        () => { this.#localReplicaTransferFailures.delete(failureKey); },
+        async (error: unknown) => {
+          if (this.#pendingReplicaTransfers.get(key) === transfer) this.#pendingReplicaTransfers.delete(key);
+          if (this.#closed) return;
+          const attempts = (this.#localReplicaTransferFailures.get(failureKey)?.attempts ?? 0) + 1;
+          const retryDelay = Math.min(60_000, 1000 * 2 ** Math.min(attempts - 1, 6));
+          this.#localReplicaTransferFailures.set(failureKey, { attempts, retryAt: Date.now() + retryDelay });
+          if (error instanceof ChecksumException) {
+            const stored = await source.getStorageVolumeForBlock(transfer.block.blockId);
+            if (stored !== undefined && stored.block.generationStamp === transfer.block.generationStamp
+              && stored.block.numBytes === transfer.block.numBytes) {
+              this.markReplicaCorrupt(transfer.sourceDatanodeUuid, stored.storageUuid, {
+                blockId: transfer.block.blockId,
+                ...stored.block,
+              });
+            }
+          }
+          console.warn(`HDFS local replica transfer failed for block ${transfer.block.blockId}`, error);
+        },
+      ).catch((error: unknown) => {
+        console.warn(`HDFS local replica transfer handling failed for block ${transfer.block.blockId}`, error);
+      }).finally(() => {
+        this.#localReplicaTransferTasks.delete(failureKey);
+        if (!this.#closed) this.scheduleErasureCodingRecovery();
+      });
+      this.#localReplicaTransferTasks.set(failureKey, task);
+    }
+  }
+
+  private async processLocalBlockInvalidations(localNodes: ReadonlyMap<string, HdfsDataNodeServer>): Promise<void> {
+    for (const [uuid, node] of localNodes) {
+      const pending = this.#pendingInvalidations.get(uuid);
+      if (pending === undefined) continue;
+      for (const [blockId, block] of [...pending].slice(0, maximumInvalidationsPerHeartbeat)) {
+        if (this.#closed || this.isInSafeMode()) return;
+        if (pending.get(blockId) !== block) continue;
+        try {
+          await node.deleteStoredBlock(blockId, block.generationStamp);
+          if (pending.get(blockId) === block) pending.delete(blockId);
+          const corrupt = this.#corruptReplicas.get(blockId);
+          if (corrupt?.get(uuid)?.block.generationStamp === block.generationStamp) {
+            corrupt.delete(uuid);
+            if (corrupt.size === 0) this.#corruptReplicas.delete(blockId);
+          }
+        } catch (error) {
+          console.warn(`HDFS local block invalidation failed for block ${blockId}`, error);
+        }
+      }
+      if (pending.size === 0 && this.#pendingInvalidations.get(uuid) === pending) this.#pendingInvalidations.delete(uuid);
+    }
   }
 
   private scheduleReplicationRequirement(
@@ -1071,9 +2049,11 @@ export class HdfsNameNodeServer {
     liveDataNodeCount: number,
     candidates: readonly DataNodeCandidate[],
     reservedBytesByStorage: Map<string, bigint>,
+    nodeLoads: Map<string, number>,
     getReplicationSources: (
       replicas: readonly DataNodeCandidate[],
       highestPriority: boolean,
+      block: HdfsDataNodeBlockReport,
     ) => string[],
     invalidationsScheduled: { count: number },
   ): void {
@@ -1101,6 +2081,8 @@ export class HdfsNameNodeServer {
       false,
       reservedBytesByStorage,
       this.#replicatedBlockPlacementStrategy,
+      undefined,
+      this.getCorruptDataNodes(block.blockId, block.generationStamp),
     );
     const excessTypes = chooseHdfsExcessStorageTypes(
       policy,
@@ -1108,8 +2090,11 @@ export class HdfsNameNodeServer {
       replicas.map((replica) => replica.storageType),
     );
     const overReplicated = replicas.length > requirement.replication;
-    const replacementAvailable = replicas.length + pendingTargets.length >= requirement.replication
-      && potentialTargets.length > 0;
+    const deletionHint = this.#preferredReplicaDeletions.get(block.blockId);
+    if (deletionHint !== undefined && (deletionHint.generationStamp !== block.generationStamp
+      || deletionHint.expiresAt <= Date.now())) this.#preferredReplicaDeletions.delete(block.blockId);
+    const preferredSource = deletionHint?.generationStamp === block.generationStamp && deletionHint.expiresAt > Date.now()
+      && replicas.some((replica) => replica.info.datanodeUuid === deletionHint.target) ? deletionHint.source : undefined;
     const queuedForBlock = replicas.filter((node) => {
       const pending = this.#pendingInvalidations.get(node.info.datanodeUuid)?.get(block.blockId);
       return pending?.generationStamp === block.generationStamp;
@@ -1117,7 +2102,6 @@ export class HdfsNameNodeServer {
     const scheduleTargets = (
       targets: readonly DataNodeCandidate[],
       sourceDatanodeUuid: string,
-      highestPriority: boolean,
     ): boolean => {
       if (targets.length === 0 || !this.reserveReplicationWork(liveDataNodeCount)) return false;
       const pendingKey = this.#nextReplicaTransferTaskId.toString();
@@ -1130,10 +2114,10 @@ export class HdfsNameNodeServer {
           targetStorageType: target.storageType,
         }] as const)),
         block,
-        highestPriority,
         commandDelivered: false,
         expiresAt: Date.now() + this.#pendingReconstructionTimeoutMs,
       });
+      nodeLoads.set(sourceDatanodeUuid, (nodeLoads.get(sourceDatanodeUuid) ?? 0) + 1);
       for (const target of targets) {
         const storageKey = storageCandidateKey(target.info.datanodeUuid, target.storageUuid);
         reservedBytesByStorage.set(
@@ -1151,6 +2135,11 @@ export class HdfsNameNodeServer {
           .filter((node) => {
             const pending = this.#pendingInvalidations.get(node.info.datanodeUuid)?.get(block.blockId);
             return pending?.generationStamp !== block.generationStamp
+              && ![...this.#pendingReplicaTransfers.values()].some((transfer) => (
+                transfer.sourceDatanodeUuid === node.info.datanodeUuid
+                && transfer.block.blockId === block.blockId
+                && transfer.block.generationStamp === block.generationStamp
+              ))
               && (excessTypes.length === 0 || excessTypes.includes(node.storageType));
           })
           .map((node) => ({
@@ -1162,24 +2151,18 @@ export class HdfsNameNodeServer {
               this.#replicatedBlockPlacementStrategy,
             ),
           }))
-          .sort((first, second) => first.placementDeficit - second.placementDeficit)[0]?.node;
+          .sort((first, second) => first.placementDeficit - second.placementDeficit
+            || Number(second.node.info.datanodeUuid === preferredSource) - Number(first.node.info.datanodeUuid === preferredSource))[0]?.node;
         if (targetToTrim !== undefined) {
           this.queueBlockInvalidationForDataNode(targetToTrim.info.datanodeUuid, requirement.block);
+          this.#preferredReplicaDeletions.delete(block.blockId);
           invalidationsScheduled.count += 1;
         }
       }
       return;
     }
-    if (replicas.length >= requirement.replication && excessTypes.length > 0) {
-      const source = getReplicationSources(replicas, false)[0];
-      if (pendingTargets.length === 0 && replacementAvailable && source !== undefined) {
-        scheduleTargets(potentialTargets.slice(0, 1), source, false);
-      }
-      return;
-    }
     if (replicas.length === requirement.replication
       && pendingTargets.length === 0
-      && excessTypes.length === 0
       && queuedForBlock === 0
       && this.getBlockPlacementDeficit(
         replicas,
@@ -1187,7 +2170,7 @@ export class HdfsNameNodeServer {
         candidates,
         this.#replicatedBlockPlacementStrategy,
       ) > 0) {
-      for (const source of getReplicationSources(replicas, false)) {
+      for (const source of getReplicationSources(replicas, false, block)) {
         const target = this.findPlacementRepairTarget(
           policy,
           requirement.replication,
@@ -1197,9 +2180,10 @@ export class HdfsNameNodeServer {
           source,
           reservedBytesByStorage,
           this.#replicatedBlockPlacementStrategy,
+          this.getCorruptDataNodes(block.blockId, block.generationStamp),
         );
         if (target !== undefined) {
-          scheduleTargets([target], source, false);
+          scheduleTargets([target], source);
           break;
         }
       }
@@ -1207,13 +2191,13 @@ export class HdfsNameNodeServer {
     }
     if (replicas.length + pendingTargets.length >= requirement.replication || potentialTargets.length === 0) return;
     const highestPriority = priority === 0;
-    const source = getReplicationSources(replicas, highestPriority)[0];
+    const source = getReplicationSources(replicas, highestPriority, block)[0];
     if (source === undefined) return;
     const additionalReplicasNeeded = Math.max(
       0,
       requirement.replication - replicas.length - pendingTargets.length,
     );
-    scheduleTargets(potentialTargets.slice(0, additionalReplicasNeeded), source, highestPriority);
+    scheduleTargets(potentialTargets.slice(0, additionalReplicasNeeded), source);
   }
 
   private scheduleErasureCodingRecovery(): void {
@@ -1246,10 +2230,17 @@ export class HdfsNameNodeServer {
   private async getErasureCodingReconstructionWorkItems(
     candidates: readonly DataNodeCandidate[],
     reservedBytesByStorage: Map<string, bigint>,
+    nodeLoads: Map<string, number>,
     now: number,
     liveDataNodeCount: number,
   ): Promise<NameNodeReconstructionWorkItem[]> {
-    if (this.#pendingErasureCodingRepairs.size >= this.#maximumReplicationStreams) return [];
+    const liveNodes = new Set(this.getDataNodeStatuses().filter((node) => node.live).map((node) => node.datanodeUuid));
+    for (const node of this.#dataNodes) liveNodes.add(node.getInfo().datanodeUuid);
+    for (const [key, pending] of this.#pendingErasureCodingRepairs) {
+      if (!pending.localRunning && (pending.expiresAt <= now || !liveNodes.has(pending.target.info.datanodeUuid))) {
+        this.#pendingErasureCodingRepairs.delete(key);
+      }
+    }
     const requirements = await this.#namespace.getErasureCodingBlockRecoveryRequirements();
     if (requirements.length === 0 || candidates.length === 0) return [];
     const candidatesByStorage = new Map(candidates.map((candidate) => [
@@ -1261,6 +2252,7 @@ export class HdfsNameNodeServer {
     }
 
     const workItems: NameNodeReconstructionWorkItem[] = [];
+    let invalidationsScheduled = 0;
     for (const requirement of requirements) {
       const erasureCodingPolicy = getHdfsErasureCodingPolicyById(
         requirement.erasureCodingPolicyId,
@@ -1302,7 +2294,49 @@ export class HdfsNameNodeServer {
         .slice(0, erasureCodingPolicy.schema.dataUnits)
         .filter((length) => length > 0n)
         .length;
+      const realInternalBlockCount = internalLengths.filter((length) => length > 0n).length;
+      const survivingSources = sourcesByIndex.map((sources, index) => {
+        const blockId = getHdfsStripedInternalBlockId(requirement.block.blockId, index, erasureCodingPolicy);
+        return sources.filter((source) => (
+          this.#pendingInvalidations.get(source.info.datanodeUuid)?.get(blockId)?.generationStamp !== requirement.block.generationStamp
+        ));
+      });
+      for (let index = 0; index < survivingSources.length && invalidationsScheduled < maximumInvalidationsPerHeartbeat; index += 1) {
+        const sources = survivingSources[index]!;
+        if (sources.length < 2) continue;
+        const blockId = getHdfsStripedInternalBlockId(requirement.block.blockId, index, erasureCodingPolicy);
+        const allSources = survivingSources.flat();
+        const excessTypes = chooseHdfsExcessStorageTypes(storagePolicy, realInternalBlockCount,
+          allSources.map((source) => source.storageType));
+        const hint = this.#preferredReplicaDeletions.get(blockId);
+        const preferred = hint?.generationStamp === requirement.block.generationStamp && hint.expiresAt > now
+          && sources.some((source) => source.info.datanodeUuid === hint.target) ? hint.source : undefined;
+        const eligible = sources.filter((source) => excessTypes.includes(source.storageType));
+        const chosen = (eligible.length === 0 ? sources : eligible).map((source) => ({
+          source,
+          deficit: this.getBlockPlacementDeficit(allSources.filter((candidate) => candidate !== source),
+            realInternalBlockCount, candidates, this.#erasureCodingPlacementStrategy),
+        })).sort((first, second) => first.deficit - second.deficit
+          || Number(second.source.info.datanodeUuid === preferred) - Number(first.source.info.datanodeUuid === preferred))[0]?.source;
+        if (chosen === undefined) continue;
+        this.queueBlockReportInvalidationForDataNode(chosen.info.datanodeUuid, {
+          blockId, generationStamp: requirement.block.generationStamp, numBytes: internalLengths[index]!,
+        });
+        sources.splice(sources.indexOf(chosen), 1);
+        this.#preferredReplicaDeletions.delete(blockId);
+        invalidationsScheduled += 1;
+      }
       const liveReplicaCount = sourcesByIndex.filter((sources) => sources.length > 0).length;
+      for (let index = 0; index < sourcesByIndex.length; index += 1) {
+        const blockId = getHdfsStripedInternalBlockId(requirement.block.blockId, index, erasureCodingPolicy);
+        if (!sourcesByIndex[index]!.some((source) => (
+          this.#pendingInvalidations.get(source.info.datanodeUuid)?.get(blockId)?.generationStamp !== requirement.block.generationStamp
+        ))) continue;
+        await this.invalidateReplacedCorruptReplicas({
+          blockId,
+          generationStamp: requirement.block.generationStamp,
+        });
+      }
       const availableShardCount = sourcesByIndex.filter((sources, index) => (
         sources.length > 0 || (index < erasureCodingPolicy.schema.dataUnits && internalLengths[index] === 0n)
       )).length;
@@ -1336,7 +2370,6 @@ export class HdfsNameNodeServer {
         }
       }
 
-      const realInternalBlockCount = internalLengths.filter((length) => length > 0n).length;
       for (let internalBlockIndex = 0; internalBlockIndex < totalUnits; internalBlockIndex += 1) {
         if (internalLengths[internalBlockIndex] === 0n || sourcesByIndex[internalBlockIndex]!.length > 0
           || pendingIndexes.has(internalBlockIndex)) continue;
@@ -1359,6 +2392,7 @@ export class HdfsNameNodeServer {
             chosenTargetsByDataNode,
             candidates,
             reservedBytesByStorage,
+            nodeLoads,
             liveDataNodeCount,
           ),
         });
@@ -1378,15 +2412,24 @@ export class HdfsNameNodeServer {
     chosenTargetsByDataNode: Map<string, DataNodeCandidate>,
     candidates: readonly DataNodeCandidate[],
     reservedBytesByStorage: Map<string, bigint>,
+    nodeLoads: Map<string, number>,
     liveDataNodeCount: number,
   ): void {
-    if (this.#pendingErasureCodingRepairs.size >= this.#maximumReplicationStreams
-      || !this.hasReplicationWorkBudget(liveDataNodeCount)) return;
+    if (!this.hasReplicationWorkBudget(liveDataNodeCount)) return;
     const repairKey = erasureCodingRepairKey(
       requirement.block.blockId,
       requirement.block.generationStamp,
       internalBlockIndex,
     );
+    const excluded = new Set<string>();
+    for (const [uuid, load] of nodeLoads) {
+      if (load >= this.#maximumReplicationStreams) excluded.add(uuid);
+    }
+    const units = erasureCodingPolicy.schema.dataUnits + erasureCodingPolicy.schema.parityUnits;
+    for (let index = 0; index < units; index += 1) {
+      const blockId = getHdfsStripedInternalBlockId(requirement.block.blockId, index, erasureCodingPolicy);
+      for (const uuid of this.getCorruptDataNodes(blockId, requirement.block.generationStamp)) excluded.add(uuid);
+    }
     const targets = this.selectBlockTargets(
       storagePolicy,
       realInternalBlockCount,
@@ -1396,16 +2439,39 @@ export class HdfsNameNodeServer {
       false,
       reservedBytesByStorage,
       this.#erasureCodingPlacementStrategy,
+      undefined,
+      excluded,
     );
     const target = targets[0];
     if (target === undefined || !this.reserveReplicationWork(liveDataNodeCount)) return;
+    const xmits = getHdfsErasureCodingReconstructionXmits(
+      requirement.block.numBytes, erasureCodingPolicy, 1, this.#erasureCodingXmitWeight,
+    );
+    nodeLoads.set(target.info.datanodeUuid, (nodeLoads.get(target.info.datanodeUuid) ?? 0) + xmits);
     chosenTargetsByDataNode.set(target.info.datanodeUuid, target);
+    const reconstruction: HdfsDataNodeErasureCodingReconstruction = {
+      blockPoolId: this.#blockPoolId,
+      blockId: requirement.block.blockId,
+      generationStamp: requirement.block.generationStamp,
+      numBytes: requirement.block.numBytes,
+      policy: erasureCodingPolicy,
+      sources: sourcesByIndex.flatMap((sources, index) => {
+        const source = chooseRandomDataNodeCandidate(sources);
+        return source === undefined ? [] : [{ index, info: source.info }];
+      }),
+      targets: [{ index: internalBlockIndex, info: target.info, storageUuid: target.storageUuid, storageType: target.storageType }],
+    };
+    const localTarget = this.#dataNodes.find((node) => node.getInfo().datanodeUuid === target.info.datanodeUuid);
     const pending: PendingNameNodeErasureCodingRepair = {
       blockGroupId: requirement.block.blockId,
       generationStamp: requirement.block.generationStamp,
       internalBlockIndex,
       numBytes,
       target,
+      reconstruction,
+      expiresAt: Date.now() + this.#pendingReconstructionTimeoutMs,
+      commandDelivered: localTarget !== undefined,
+      localRunning: localTarget !== undefined,
     };
     this.#pendingErasureCodingRepairs.set(repairKey, pending);
     const targetStorageKey = storageCandidateKey(target.info.datanodeUuid, target.storageUuid);
@@ -1413,19 +2479,9 @@ export class HdfsNameNodeServer {
       targetStorageKey,
       (reservedBytesByStorage.get(targetStorageKey) ?? 0n) + pending.numBytes,
     );
-    void this.repairErasureCodingInternalBlock(
-      requirement,
-      erasureCodingPolicy,
-      internalBlockIndex,
-      target,
-      sourcesByIndex,
-    ).catch((error: unknown) => {
+    if (localTarget === undefined) return;
+    void localTarget.reconstructErasureCodingBlocks(reconstruction).catch((error: unknown) => {
       this.#erasureCodingRepairRetryAfter.set(repairKey, Date.now() + erasureCodingRecoveryRetryDelayMs);
-      this.queueBlockReportInvalidationForDataNode(target.info.datanodeUuid, {
-        blockId: getHdfsStripedInternalBlockId(requirement.block.blockId, internalBlockIndex, erasureCodingPolicy),
-        generationStamp: requirement.block.generationStamp,
-        numBytes,
-      });
       console.warn(
         `HDFS NameNode could not reconstruct block group ${requirement.block.blockId} internal block ${internalBlockIndex}`,
         error,
@@ -1463,148 +2519,6 @@ export class HdfsNameNodeServer {
   private getReplicationWorkIterationLimit(liveDataNodeCount: number): number {
     const limit = liveDataNodeCount * this.#replicationWorkMultiplierPerIteration;
     return Number.isSafeInteger(limit) ? limit : Number.MAX_SAFE_INTEGER;
-  }
-
-  private async repairErasureCodingInternalBlock(
-    requirement: HdfsNamespaceErasureCodingBlockRecoveryRequirement,
-    policy: HdfsErasureCodingPolicy,
-    internalBlockIndex: number,
-    target: DataNodeCandidate,
-    sourcesByIndex: readonly (readonly DataNodeCandidate[])[],
-  ): Promise<void> {
-    const currentRequirement = (await this.#namespace.getErasureCodingBlockRecoveryRequirements())
-      .find((candidate) => candidate.block.blockId === requirement.block.blockId);
-    if (currentRequirement === undefined
-      || currentRequirement.block.generationStamp !== requirement.block.generationStamp
-      || currentRequirement.block.numBytes !== requirement.block.numBytes
-      || currentRequirement.erasureCodingPolicyId !== requirement.erasureCodingPolicyId) return;
-
-    const currentReplicas = await this.getStripedBlockReplicaTargets(requirement.block, policy);
-    if (currentReplicas.indexes.includes(internalBlockIndex)) return;
-
-    const internalBlockId = getHdfsStripedInternalBlockId(requirement.block.blockId, internalBlockIndex, policy);
-    const internalLength = getHdfsStripedInternalBlockLength(
-      requirement.block.numBytes,
-      policy,
-      internalBlockIndex,
-    );
-    const block: HdfsLocatedBlock = {
-      blockPoolId: this.#blockPoolId,
-      blockId: internalBlockId,
-      generationStamp: requirement.block.generationStamp,
-      numBytes: internalLength,
-      fileOffset: requirement.block.fileOffset,
-      corrupt: false,
-      blockToken: { identifier: Buffer.alloc(0), password: Buffer.alloc(0), kind: '', service: '' },
-      locations: [target.info],
-      storageTypes: [target.storageType],
-      storageIds: [target.storageUuid],
-    };
-    const checksumName = this.#configuration.getTrimmed('dfs.checksum.type', 'CRC32C').toUpperCase();
-    const checksumType = checksumName === 'NULL'
-      ? ChecksumType.NULL
-      : checksumName === 'CRC32'
-        ? ChecksumType.CRC32
-        : checksumName === 'CRC32C'
-          ? ChecksumType.CRC32C
-          : undefined;
-    if (checksumType === undefined) throw new IOException(`Unsupported HDFS checksum type: ${checksumName}`);
-    const checksum = new DataChecksum(
-      checksumType,
-      this.#configuration.getInt('dfs.bytes-per-checksum', 512),
-    );
-    const packetSize = this.#configuration.getInt('dfs.client-write-packet-size', 64 * 1024);
-    const clientName = `HDFS-EC-Recovery-${randomUUID()}`;
-    const failedSources = new Set<string>();
-    let writer: HdfsDataNodeBlockWriter | undefined;
-    try {
-      const totalUnits = policy.schema.dataUnits + policy.schema.parityUnits;
-      const internalLengths = Array.from({ length: totalUnits }, (_, index) => (
-        getHdfsStripedInternalBlockLength(requirement.block.numBytes, policy, index)
-      ));
-      for (let offset = 0n; offset < internalLength; offset += BigInt(policy.cellSize)) {
-        const chunkLength = Number(
-          internalLength - offset < BigInt(policy.cellSize)
-            ? internalLength - offset
-            : BigInt(policy.cellSize),
-        );
-        const shards: (Buffer | undefined)[] = Array.from({ length: totalUnits }, () => undefined);
-        for (let index = 0; index < totalUnits; index += 1) {
-          const sourceLength = internalLengths[index]!;
-          if (index === internalBlockIndex) continue;
-          if (sourceLength <= offset) {
-            if (index < policy.schema.dataUnits) shards[index] = Buffer.alloc(chunkLength);
-            continue;
-          }
-          const sources = sourcesByIndex[index] ?? [];
-          for (const source of sources) {
-            const sourceKey = storageCandidateKey(source.info.datanodeUuid, source.storageUuid);
-            if (failedSources.has(`${index}\0${sourceKey}`)) continue;
-            const sourceBlock: HdfsLocatedBlock = {
-              blockPoolId: this.#blockPoolId,
-              blockId: getHdfsStripedInternalBlockId(requirement.block.blockId, index, policy),
-              generationStamp: requirement.block.generationStamp,
-              numBytes: sourceLength,
-              fileOffset: requirement.block.fileOffset,
-              corrupt: false,
-              blockToken: { identifier: Buffer.alloc(0), password: Buffer.alloc(0), kind: '', service: '' },
-              locations: [source.info],
-              storageTypes: [source.storageType],
-              storageIds: [source.storageUuid],
-            };
-            try {
-              const readLength = Number(
-                sourceLength - offset < BigInt(chunkLength)
-                  ? sourceLength - offset
-                  : BigInt(chunkLength),
-              );
-              const data = readLength === 0
-                ? Buffer.alloc(0)
-                : await readDataNodeBlock(
-                  sourceBlock,
-                  offset,
-                  readLength,
-                  source.info.ipAddress,
-                  source.info.xferPort,
-                  { clientName, verifyChecksum: true },
-                );
-              const padded = Buffer.alloc(chunkLength);
-              data.copy(padded);
-              shards[index] = padded;
-              break;
-            } catch {
-              failedSources.add(`${index}\0${sourceKey}`);
-            }
-          }
-        }
-        const reconstructed = reconstructHdfsErasureCodingShards(policy, shards);
-        const output = reconstructed[internalBlockIndex];
-        if (output === undefined || output.byteLength < chunkLength) {
-          throw new IOException(`HDFS reconstruction returned an incomplete internal block ${internalBlockId}`);
-        }
-        writer ??= await HdfsDataNodeBlockWriter.connect(block, {
-          clientName,
-          blockSize: internalLength,
-          checksum,
-          packetSize,
-        });
-        await writer.write(output.subarray(0, chunkLength));
-      }
-      if (writer === undefined) throw new IOException(`HDFS reconstruction produced no data for internal block ${internalBlockId}`);
-      if (writer.getBytesWritten() !== internalLength) {
-        throw new IOException(
-          `HDFS reconstruction wrote ${writer.getBytesWritten()} of ${internalLength} bytes for internal block ${internalBlockId}`,
-        );
-      }
-      await writer.finish();
-      this.#erasureCodingRepairRetryAfter.delete(erasureCodingRepairKey(
-        requirement.block.blockId,
-        requirement.block.generationStamp,
-        internalBlockIndex,
-      ));
-    } finally {
-      writer?.close();
-    }
   }
 
   private versionRequest(): Buffer {
@@ -1712,9 +2626,12 @@ export class HdfsNameNodeServer {
 
   private queueBlockInvalidationForDataNode(dataNodeUuid: string, block: HdfsNamespaceBlock): void {
     const dataNode = this.#registeredDataNodes.get(dataNodeUuid);
-    const replica = dataNode?.blocks.find((reported) => (
+    const reportedReplica = dataNode?.blocks.find((reported) => (
       reported.blockId === block.blockId && reported.generationStamp === block.generationStamp
     ));
+    const replica = reportedReplica ?? (this.#dataNodes.some((node) => node.getInfo().datanodeUuid === dataNodeUuid)
+      ? { blockId: block.blockId, generationStamp: block.generationStamp, numBytes: block.numBytes }
+      : undefined);
     if (replica === undefined) return;
     let pending = this.#pendingInvalidations.get(dataNodeUuid);
     if (pending === undefined) {
@@ -1768,14 +2685,327 @@ export class HdfsNameNodeServer {
 
   private async getFileInfo(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
     const path = readRequiredString(request, 1, 'GetFileInfoRequestProto.src');
+    const user = await this.getNamespaceUser(context);
+    const resolved = resolveRawNamespacePath(path, user);
     const lookup = await this.#namespace.getEntryWithSymlinkResolution(
-      path,
-      await this.getNamespaceUser(context),
+      resolved.path,
+      user,
     );
     if (lookup.symlink !== undefined) throw unresolvedPathError(lookup.symlink);
     const response = new ProtobufWriter();
-    if (lookup.entry !== undefined) response.writeMessage(1, encodeFileStatus(lookup.entry));
+    if (lookup.entry !== undefined) {
+      const encryption = resolved.raw ? undefined : await this.#namespace.getFileEncryptionInfo(resolved.path);
+      response.writeMessage(1, encodeFileStatus(lookup.entry, undefined, encryption));
+    }
     return response.toBuffer();
+  }
+
+  private async getPreferredBlockSize(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const path = readRequiredString(request, 1, 'GetPreferredBlockSizeRequestProto.filename');
+    const user = await this.getNamespaceUser(context);
+    const resolved = resolveRawNamespacePath(path, user);
+    const lookup = await this.#namespace.getEntryWithSymlinkResolution(resolved.path, user, true, true);
+    if (lookup.symlink !== undefined) throw unresolvedPathError(lookup.symlink);
+    if (lookup.entry === undefined) throw new FileNotFoundException(`File does not exist: ${resolved.path}`);
+    if (lookup.entry.directory || lookup.entry.symlink !== undefined) {
+      throw new FileNotFoundException(`Path is not a file: ${resolved.path}`);
+    }
+    return new ProtobufWriter().writeUInt64(1, lookup.entry.blockSize).toBuffer();
+  }
+
+  private async getEnclosingRoot(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const path = readRequiredString(request, 1, 'GetEnclosingRootRequestProto.filename');
+    const user = await this.getNamespaceUser(context);
+    const resolved = resolveRawNamespacePath(path, user);
+    const result = await this.#namespace.getEncryptionZoneForPath(resolved.path, user);
+    if (result.symlink !== undefined) throw unresolvedPathError(result.symlink);
+    return new ProtobufWriter().writeString(1, result.zone?.path ?? '/').toBuffer();
+  }
+
+  private async getEZForPath(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const path = readRequiredString(request, 1, 'GetEZForPathRequestProto.src');
+    const user = await this.getNamespaceUser(context);
+    const resolved = resolveRawNamespacePath(path, user);
+    const result = await this.#namespace.getEncryptionZoneForPath(resolved.path, user);
+    if (result.symlink !== undefined) throw unresolvedPathError(result.symlink);
+    return result.zone === undefined ? Buffer.alloc(0)
+      : new ProtobufWriter().writeMessage(1, encodeHdfsEncryptionZoneProto(result.zone)).toBuffer();
+  }
+
+  private async createEncryptionZone(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const parsed = readFields(request, (reader, field, values) => {
+      if (field.fieldNumber === 1) values.path = reader.readString(field);
+      else if (field.fieldNumber === 2) values.keyName = reader.readString(field);
+      else reader.skipField(field);
+    }, { path: undefined as string | undefined, keyName: undefined as string | undefined });
+    if (parsed.path === undefined || parsed.keyName === undefined || parsed.keyName.length === 0) {
+      throw new IOException('CreateEncryptionZoneRequestProto requires a path and key name');
+    }
+    const user = await this.getNamespaceUser(context);
+    if (!user.isSuperuser) throw new AccessControlException('Creating an encryption zone requires a superuser');
+    const resolved = resolveRawNamespacePath(parsed.path, user);
+    const cipherSuite = await getHdfsKmsCipherSuite(
+      this.getKeyProviderUri(), this.#configuration, this.#filesystemOwner, parsed.keyName,
+    );
+    await this.#namespace.createEncryptionZone(resolved.path, parsed.keyName, cipherSuite, user);
+    return Buffer.alloc(0);
+  }
+
+  private getKeyProviderUri(): string {
+    const uri = this.#configuration.getTrimmed('hadoop.security.key.provider.path');
+    if (uri === undefined || uri.length === 0) throw new IOException('The NameNode requires a configured KMS key provider');
+    return uri;
+  }
+
+  private async reencryptEncryptionZone(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const parsed = readFields(request, (reader, field, values) => {
+      if (field.fieldNumber === 1) values.action = reader.readEnum(field);
+      else if (field.fieldNumber === 2) values.path = reader.readString(field);
+      else reader.skipField(field);
+    }, { action: undefined as number | undefined, path: undefined as string | undefined });
+    if (parsed.path === undefined || (parsed.action !== HdfsReencryptAction.START && parsed.action !== HdfsReencryptAction.CANCEL)) {
+      throw new IOException('ReencryptEncryptionZoneRequestProto requires a valid action and zone');
+    }
+    const user = await this.getNamespaceUser(context);
+    const resolved = resolveRawNamespacePath(parsed.path, user);
+    const zone = await this.#namespace.getReencryptionZone(resolved.path, user);
+    if (parsed.action === HdfsReencryptAction.CANCEL) {
+      await this.#namespace.cancelZoneReencryption(resolved.path, user);
+    } else {
+      const current = await generateHdfsEncryptedKey(
+        this.getKeyProviderUri(), this.#configuration, this.#filesystemOwner,
+        zone.keyName, zone.cipherSuite, this.#reencryptionController.signal,
+      );
+      await this.#namespace.startZoneReencryption(resolved.path, current.ezKeyVersionName, zone, user);
+      this.scheduleReencryption();
+    }
+    return Buffer.alloc(0);
+  }
+
+  private async listReencryptionStatus(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const parsed = readFields(request, (reader, field, values) => {
+      if (field.fieldNumber === 1) values.id = reader.readInt64(field);
+      else reader.skipField(field);
+    }, { id: undefined as bigint | undefined });
+    if (parsed.id === undefined) throw new IOException('ListReencryptionStatusRequestProto is missing id');
+    const limit = this.#configuration.getInt('dfs.namenode.list.reencryption.status.num.responses', 100);
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new IOException('HDFS re-encryption status listing limit must be positive');
+    const statuses = (await this.#namespace.listZoneReencryptionStatus(await this.getNamespaceUser(context)))
+      .filter((status) => status.id > parsed.id!);
+    const response = new ProtobufWriter();
+    for (const status of statuses.slice(0, limit)) response.writeMessage(1, encodeHdfsZoneReencryptionStatus(status));
+    return response.writeBool(2, statuses.length > limit).toBuffer();
+  }
+
+  private startReencryptionMonitor(): void {
+    if (this.#reencryptionMonitor !== undefined) return;
+    this.#reencryptionMonitor = setInterval(() => this.scheduleReencryption(), this.#reencryptionIntervalMs);
+    this.#reencryptionMonitor.unref();
+    this.scheduleReencryption();
+  }
+
+  private scheduleReencryption(): void {
+    if (this.#closed || !this.#listening || this.isInSafeMode()) return;
+    if (this.#reencryptionWork !== undefined) {
+      this.#reencryptionPending = true;
+      return;
+    }
+    let more = false;
+    const work = this.processZoneReencryptions().then((remaining) => { more = remaining; }).catch((error: unknown) => {
+      if (!this.#reencryptionController.signal.aborted && Date.now() - this.#lastReencryptionWarning > 60_000) {
+        this.#lastReencryptionWarning = Date.now();
+        console.warn('HDFS encryption zone re-encryption paused', error);
+      }
+    }).finally(() => {
+      if (this.#reencryptionWork === work) this.#reencryptionWork = undefined;
+      const pending = this.#reencryptionPending;
+      this.#reencryptionPending = false;
+      if ((more || pending) && !this.#closed) setImmediate(() => this.scheduleReencryption());
+    });
+    this.#reencryptionWork = work;
+  }
+
+  private async processZoneReencryptions(): Promise<boolean> {
+    const signal = this.#reencryptionController.signal;
+    const statuses = await this.#namespace.getActiveZoneReencryptions();
+    if (statuses.length === 0) return false;
+    const provider = this.getKeyProviderUri();
+    let more = false;
+    for (const status of statuses) {
+      signal.throwIfAborted();
+      if (this.isInSafeMode()) return false;
+      const files = await this.#namespace.getZoneReencryptionBatch(status.id, this.#reencryptionBatchSize);
+      if (files === undefined) continue;
+      if (files.length === 0) {
+        await this.#namespace.finishZoneReencryption(status.id, status.submissionTime);
+        continue;
+      }
+      const updates: HdfsNamespaceReencryptionUpdate[] = [];
+      for (let start = 0; start < files.length; start += this.#reencryptionThreads) {
+        const results = await Promise.allSettled(files.slice(start, start + this.#reencryptionThreads).map(async (file) => {
+          if (file.info === undefined) return { ...file, failed: true };
+          if (file.info.ezKeyVersionName === status.ezKeyVersionName) return file;
+          try {
+            const updated = await reencryptHdfsEncryptedKey(file.info, provider, this.#configuration, this.#filesystemOwner, signal);
+            return { ...file, updated };
+          } catch (error) {
+            if (signal.aborted || error instanceof HdfsKmsUnavailableException) throw error;
+            return { ...file, failed: true };
+          }
+        }));
+        const rejected = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+        if (rejected !== undefined) throw rejected.reason;
+        for (const result of results) if (result.status === 'fulfilled') updates.push(result.value);
+      }
+      await this.#namespace.commitZoneReencryptionBatch(status.id, status.submissionTime, updates);
+      more = true;
+    }
+    return more;
+  }
+
+  private async listEncryptionZones(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const parsed = readFields(request, (reader, field, value) => {
+      if (field.fieldNumber === 1) value.id = reader.readInt64(field);
+      else reader.skipField(field);
+    }, { id: undefined as bigint | undefined });
+    if (parsed.id === undefined) throw new IOException('ListEncryptionZonesRequestProto is missing id');
+    const zones = (await this.#namespace.getEncryptionZones(await this.getNamespaceUser(context)))
+      .filter((zone) => zone.id > parsed.id!);
+    const limit = this.#configuration.getInt('dfs.namenode.list.encryption.zones.num.responses', 100);
+    if (limit < 1) throw new IOException('Encryption zone listing limit must be positive');
+    const response = new ProtobufWriter();
+    for (const zone of zones.slice(0, limit)) response.writeMessage(1, encodeHdfsEncryptionZoneProto(zone));
+    return response.writeBool(2, zones.length > limit).toBuffer();
+  }
+
+  private async getDatanodeReport(request: Buffer, context: HadoopRpcCallContext, includeStorage: boolean): Promise<Buffer> {
+    if (!(await this.getNamespaceUser(context)).isSuperuser) {
+      throw new AccessControlException('DataNode reports require a superuser');
+    }
+    const type = decodeDataNodeReportRequest(request);
+    const nodes = new Map(this.getDataNodeStatuses().map((status) => [
+      status.datanodeUuid, { status, numBlocks: status.blocks.length },
+    ]));
+    for (const dataNode of this.#dataNodes) {
+      const info = this.withConfiguredUpgradeDomain(dataNode.getInfo());
+      const [storageReports, metrics] = await Promise.all([dataNode.getStorageReports(), dataNode.getReportMetrics()]);
+      const previous = nodes.get(info.datanodeUuid)?.status;
+      const now = Date.now();
+      const monotonic = performance.now();
+      const status: HdfsDataNodeStatus = {
+        ...info, registeredAt: previous?.registeredAt ?? now, lastHeartbeatAt: now,
+        lastHeartbeatMonotonic: monotonic, live: true, adminState: previous?.adminState ?? HdfsDataNodeAdminState.NORMAL,
+        softwareVersion: HDFS_SOFTWARE_VERSION, xceiverCount: metrics.xceiverCount, xmitsInProgress: metrics.xmitsInProgress,
+        cacheCapacity: 0n, cacheUsed: 0n, storageReports, blocks: previous?.blocks ?? [],
+        lastBlockReportAt: now, lastBlockReportMonotonic: monotonic,
+      };
+      nodes.set(info.datanodeUuid, { status, numBlocks: metrics.numBlocks });
+    }
+    const selected = [...nodes.values()].filter(({ status }) => {
+      switch (type) {
+        case HdfsDataNodeReportType.ALL: return true;
+        case HdfsDataNodeReportType.LIVE: return status.live;
+        case HdfsDataNodeReportType.DEAD: return !status.live;
+        case HdfsDataNodeReportType.DECOMMISSIONING: return status.adminState === HdfsDataNodeAdminState.DECOMMISSION_INPROGRESS;
+        case HdfsDataNodeReportType.ENTERING_MAINTENANCE: return status.adminState === HdfsDataNodeAdminState.ENTERING_MAINTENANCE;
+        case HdfsDataNodeReportType.IN_MAINTENANCE: return status.adminState === HdfsDataNodeAdminState.IN_MAINTENANCE;
+      }
+    });
+    const racks = await this.#rackResolver.resolve(selected.map(({ status }) => status));
+    const reports: HdfsDataNodeStorageReportInfo[] = selected.map(({ status, numBlocks }) => {
+      let capacity = 0n;
+      let dfsUsed = 0n;
+      let remaining = 0n;
+      let blockPoolUsed = 0n;
+      let nonDfsUsed = 0n;
+      for (const storage of status.storageReports) {
+        capacity += storage.capacity;
+        dfsUsed += storage.dfsUsed;
+        remaining += storage.remaining;
+        blockPoolUsed += storage.blockPoolUsed;
+        const other = storage.capacity - storage.dfsUsed - storage.remaining;
+        nonDfsUsed += storage.nonDfsUsed ?? (other > 0n ? other : 0n);
+      }
+      return {
+        dataNode: {
+          ipAddress: status.ipAddress, hostName: status.hostName, datanodeUuid: status.datanodeUuid,
+          xferPort: status.xferPort, infoPort: status.infoPort, ipcPort: status.ipcPort,
+          networkLocation: racks.get(status.datanodeUuid) ?? '/default-rack',
+          ...(status.upgradeDomain === undefined ? {} : { upgradeDomain: status.upgradeDomain }),
+          capacity, dfsUsed, remaining, blockPoolUsed, nonDfsUsed, adminState: status.adminState,
+          lastUpdate: BigInt(status.lastHeartbeatAt), lastUpdateMonotonic: BigInt(Math.floor(status.lastHeartbeatMonotonic)),
+          lastBlockReportTime: BigInt(status.lastBlockReportAt ?? 0),
+          lastBlockReportMonotonic: BigInt(Math.floor(status.lastBlockReportMonotonic ?? 0)),
+          xceiverCount: status.xceiverCount, cacheCapacity: status.cacheCapacity, cacheUsed: status.cacheUsed,
+          numBlocks, softwareVersion: status.softwareVersion,
+        },
+        storageReports: status.storageReports,
+      };
+    });
+    return includeStorage ? encodeDataNodeStorageReports(reports) : encodeDataNodeReports(reports.map((report) => report.dataNode));
+  }
+
+  private async getFsStats(): Promise<Buffer> {
+    const reports = new Map(this.getDataNodeStatuses()
+      .filter((node) => node.live)
+      .map((node) => [node.datanodeUuid, node.storageReports] as const));
+    for (const node of this.#dataNodes) reports.set(node.getInfo().datanodeUuid, await node.getStorageReports());
+    let capacity = 0n;
+    let used = 0n;
+    let remaining = 0n;
+    for (const volumes of reports.values()) {
+      for (const volume of volumes) {
+        capacity += volume.capacity;
+        used += volume.dfsUsed;
+        remaining += volume.remaining;
+      }
+    }
+
+    const replicated = await this.#namespace.getBlockReplicationRequirements();
+    const striped = await this.#namespace.getErasureCodingBlockRecoveryRequirements();
+    let lowRedundancy = 0n;
+    let missing = 0n;
+    let missingReplicationOne = 0n;
+    if (replicated.length > 0 || striped.length > 0) {
+      const statuses = this.getDataNodeStatuses().filter((node) => node.live);
+      const candidates = await this.getDataNodeCandidates();
+      const index = this.getReportedBlockReplicaTargetIndex(statuses, candidates);
+      for (const requirement of replicated) {
+        const replicas = await this.getBlockReplicaTargetsFromIndex(requirement.block, candidates, index);
+        if (replicas.length === 0) {
+          missing += 1n;
+          if (requirement.replication === 1) missingReplicationOne += 1n;
+        } else if (replicas.length < requirement.replication) {
+          lowRedundancy += 1n;
+        }
+      }
+      for (const requirement of striped) {
+        const policy = getHdfsErasureCodingPolicyById(
+          requirement.erasureCodingPolicyId, this.#namespace.getErasureCodingPolicies(),
+        );
+        if (policy === undefined) throw new IOException(`Unknown HDFS erasure coding policy ID ${requirement.erasureCodingPolicyId}`);
+        const { indexes } = await this.getStripedBlockReplicaTargets(requirement.block, policy, candidates);
+        const present = new Set(indexes);
+        let expected = 0;
+        let available = 0;
+        const units = policy.schema.dataUnits + policy.schema.parityUnits;
+        for (let index = 0; index < units; index += 1) {
+          const hasData = getHdfsStripedInternalBlockLength(requirement.block.numBytes, policy, index) > 0n;
+          if (hasData) expected += 1;
+          if (hasData && present.has(index)) available += 1;
+        }
+        const implicitData = units - expected;
+        if (available + implicitData < policy.schema.dataUnits) missing += 1n;
+        else if (available < expected) lowRedundancy += 1n;
+      }
+    }
+    const pendingDeletion = [...this.#pendingInvalidations.values()]
+      .reduce((total, blocks) => total + BigInt(blocks.size), 0n);
+    return new ProtobufWriter()
+      .writeUInt64(1, capacity).writeUInt64(2, used).writeUInt64(3, remaining)
+      .writeUInt64(4, lowRedundancy).writeUInt64(5, 0n).writeUInt64(6, missing)
+      .writeUInt64(7, missingReplicationOne).writeUInt64(8, 0n).writeUInt64(9, pendingDeletion)
+      .toBuffer();
   }
 
   private async getContentSummary(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
@@ -1837,6 +3067,12 @@ export class HdfsNameNodeServer {
     return Buffer.alloc(0);
   }
 
+  private async satisfyStoragePolicy(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const path = readRequiredString(request, 1, 'SatisfyStoragePolicyRequestProto.src');
+    await this.#namespace.satisfyStoragePolicy(path, await this.getNamespaceUser(context));
+    return Buffer.alloc(0);
+  }
+
   private async getStoragePolicy(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
     const path = readRequiredString(request, 1, 'GetStoragePolicyRequestProto.path');
     const policy = await this.#namespace.getStoragePolicy(path, await this.getNamespaceUser(context));
@@ -1885,6 +3121,57 @@ export class HdfsNameNodeServer {
       response.writeMessage(1, encodeHdfsErasureCodingPolicyProto(policy));
     }
     return response.toBuffer();
+  }
+
+  private getErasureCodingCodecs(): Buffer {
+    const response = new ProtobufWriter();
+    for (const [codec, coders] of Object.entries(HDFS_ERASURE_CODING_CODERS)) {
+      response.writeMessage(1, new ProtobufWriter().writeString(1, codec).writeString(2, coders).toBuffer());
+    }
+    return response.toBuffer();
+  }
+
+  private async addErasureCodingPolicies(request: Buffer): Promise<Buffer> {
+    const results = await this.#namespace.addErasureCodingPolicies(decodeAddErasureCodingPoliciesRequest(request));
+    return encodeAddErasureCodingPoliciesResponse(results);
+  }
+
+  private async updateErasureCodingPolicy(request: Buffer, action: 'enable' | 'disable' | 'remove'): Promise<Buffer> {
+    const name = readRequiredString(request, 1, 'ErasureCodingPolicyRequestProto.ecPolicyName');
+    await this.#namespace.updateErasureCodingPolicy(name, action);
+    return Buffer.alloc(0);
+  }
+
+  private async getECTopologyResultForPolicies(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    if (!(await this.getNamespaceUser(context)).isSuperuser) {
+      throw new AccessControlException('Verifying erasure coding topology requires a superuser');
+    }
+    const reader = new ProtobufReader(request);
+    const names: string[] = [];
+    for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+      if (field.fieldNumber === 1) names.push(reader.readString(field));
+      else reader.skipField(field);
+    }
+    const available = this.#namespace.getErasureCodingPolicies();
+    const policies = names.length === 0 ? available.filter((policy) => policy.state === HdfsErasureCodingPolicyState.ENABLED)
+      : names.map((name) => {
+        const policy = available.find((entry) => entry.name === name);
+        if (policy === undefined) throw new IllegalArgumentException(`Erasure coding policy does not exist: ${name}`);
+        return policy;
+      });
+    const nodes = this.getDataNodeStatuses().filter((node) => node.live);
+    const racks = new Set(nodes.map((node) => node.networkLocation ?? '/default-rack')).size;
+    const minNodes = Math.max(0, ...policies.map((policy) => policy.schema.dataUnits + policy.schema.parityUnits));
+    const minRacks = Math.max(0, ...policies.map((policy) => Math.ceil(
+      (policy.schema.dataUnits + policy.schema.parityUnits) / policy.schema.parityUnits,
+    )));
+    const readable = policies.map((policy) => policy.name).join(', ');
+    const supported = nodes.length >= minNodes && racks >= minRacks;
+    const message = policies.length === 0 ? 'No erasure coding policy is given.'
+      : nodes.length < minNodes ? `${minNodes} DataNodes are required for the erasure coding policies: ${readable}. The number of DataNodes is only ${nodes.length}.`
+        : racks < minRacks ? `${minRacks} racks are required for the erasure coding policies: ${readable}. The number of racks is only ${racks}.`
+          : `The cluster setup can support EC policies: ${readable}`;
+    return new ProtobufWriter().writeMessage(1, new ProtobufWriter().writeString(1, message).writeBool(2, supported)).toBuffer();
   }
 
   private async isFileClosed(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
@@ -2069,6 +3356,7 @@ export class HdfsNameNodeServer {
         this.#startupSafeMode = false;
         this.#safeModeExtensionStartedAt = undefined;
         this.#safeModeRequirements = undefined;
+        this.#safeModeErasureCodingRequirements = undefined;
         this.syncNamespaceSafeMode();
         this.stopSafeModeMonitor();
         break;
@@ -2101,6 +3389,7 @@ export class HdfsNameNodeServer {
 
   private syncNamespaceSafeMode(): void {
     this.#namespace.setInSafeMode(this.isInSafeMode());
+    if (!this.isInSafeMode() && this.#listening) this.scheduleReencryption();
   }
 
   private checkStartupSafeMode(): Promise<void> {
@@ -2112,38 +3401,74 @@ export class HdfsNameNodeServer {
   private async updateStartupSafeMode(): Promise<void> {
     if (!this.#startupSafeMode) return;
     this.#safeModeRequirements ??= await this.#namespace.getBlockReplicationRequirements();
+    this.#safeModeErasureCodingRequirements ??= await this.#namespace.getErasureCodingBlockRecoveryRequirements();
     const requirements = this.#safeModeRequirements;
+    const stripedRequirements = this.#safeModeErasureCodingRequirements;
     const liveDataNodes = this.getDataNodeStatuses().filter((dataNode) => dataNode.live);
+    const liveNodeUuids = new Set(liveDataNodes.map((node) => node.datanodeUuid));
     const replicasByBlock = new Map<string, Set<string>>();
-    for (const dataNode of liveDataNodes) {
-      const reportedBlocks = new Set(dataNode.blocks.map(blockIdentity));
-      for (const identity of reportedBlocks) {
-        let replicas = replicasByBlock.get(identity);
-        if (replicas === undefined) {
-          replicas = new Set();
-          replicasByBlock.set(identity, replicas);
-        }
-        replicas.add(dataNode.datanodeUuid);
+    const addReplica = (uuid: string, block: HdfsDataNodeBlockReport): void => {
+      if ((block.state !== undefined && block.state !== HdfsDataNodeReplicaState.FINALIZED)
+        || this.isCorruptReplica(block.blockId, block.generationStamp, uuid)) return;
+      const identity = blockIdentity(block);
+      let replicas = replicasByBlock.get(identity);
+      if (replicas === undefined) {
+        replicas = new Set();
+        replicasByBlock.set(identity, replicas);
+      }
+      replicas.add(uuid);
+    };
+    const localUuids = new Set<string>();
+    if (this.#localDataNodesReady) {
+      for (const node of this.#dataNodes) {
+        const uuid = node.getInfo().datanodeUuid;
+        localUuids.add(uuid);
+        liveNodeUuids.add(uuid);
+        for (const block of await node.listStoredBlocks()) addReplica(uuid, block);
       }
     }
-    const safeBlockCount = requirements.reduce((count, requirement) => (
+    for (const dataNode of liveDataNodes) {
+      if (localUuids.has(dataNode.datanodeUuid)) continue;
+      for (const block of dataNode.blocks) addReplica(dataNode.datanodeUuid, block);
+    }
+    let safeBlockCount = requirements.reduce((count, requirement) => (
       (replicasByBlock.get(blockIdentity(requirement.block))?.size ?? 0) >= this.#safeModeMinimumReplication
         ? count + 1
         : count
     ), 0);
+    for (const requirement of stripedRequirements) {
+      const policy = getHdfsErasureCodingPolicyById(requirement.erasureCodingPolicyId, this.#namespace.getErasureCodingPolicies());
+      if (policy === undefined) continue;
+      const cells = (requirement.block.numBytes + BigInt(policy.cellSize) - 1n) / BigInt(policy.cellSize);
+      const realDataUnits = Number(cells < BigInt(policy.schema.dataUnits) ? cells : BigInt(policy.schema.dataUnits));
+      let availableUnits = 0;
+      for (let index = 0; index < policy.schema.dataUnits + policy.schema.parityUnits; index += 1) {
+        const numBytes = getHdfsStripedInternalBlockLength(requirement.block.numBytes, policy, index);
+        if (numBytes === 0n) continue;
+        const identity = blockIdentity({
+          blockId: getHdfsStripedInternalBlockId(requirement.block.blockId, index, policy),
+          generationStamp: requirement.block.generationStamp,
+          numBytes,
+        });
+        if (replicasByBlock.has(identity)) availableUnits += 1;
+      }
+      if (availableUnits >= realDataUnits) safeBlockCount += 1;
+    }
+    const totalBlocks = requirements.length + stripedRequirements.length;
     const blockThreshold = this.#safeModeThreshold <= 0
       ? 0
-      : Math.floor(requirements.length * this.#safeModeThreshold);
+      : Math.floor(totalBlocks * this.#safeModeThreshold);
     const blockThresholdMet = safeBlockCount >= blockThreshold;
     const dataNodeThresholdMet = this.#safeModeMinimumDataNodes <= 0
-      || liveDataNodes.length >= this.#safeModeMinimumDataNodes;
+      || liveNodeUuids.size >= this.#safeModeMinimumDataNodes;
     if (!blockThresholdMet || !dataNodeThresholdMet) {
       this.#safeModeExtensionStartedAt = undefined;
       return;
     }
-    if (requirements.length === 0 || this.#safeModeExtensionMs <= 0) {
+    if (totalBlocks === 0 || this.#safeModeExtensionMs <= 0) {
       this.#startupSafeMode = false;
       this.#safeModeRequirements = undefined;
+      this.#safeModeErasureCodingRequirements = undefined;
       this.syncNamespaceSafeMode();
       this.stopSafeModeMonitor();
       return;
@@ -2155,6 +3480,7 @@ export class HdfsNameNodeServer {
     if (performance.now() - this.#safeModeExtensionStartedAt >= this.#safeModeExtensionMs) {
       this.#startupSafeMode = false;
       this.#safeModeRequirements = undefined;
+      this.#safeModeErasureCodingRequirements = undefined;
       this.syncNamespaceSafeMode();
       this.stopSafeModeMonitor();
     }
@@ -2316,23 +3642,29 @@ export class HdfsNameNodeServer {
 
   private async getFileLinkInfo(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
     const path = readRequiredString(request, 1, 'GetFileLinkInfoRequestProto.src');
+    const user = await this.getNamespaceUser(context);
+    const resolved = resolveRawNamespacePath(path, user);
     const lookup = await this.#namespace.getEntryWithSymlinkResolution(
-      path,
-      await this.getNamespaceUser(context),
+      resolved.path,
+      user,
       true,
     );
     if (lookup.symlink !== undefined) throw unresolvedPathError(lookup.symlink);
     const response = new ProtobufWriter();
-    if (lookup.entry !== undefined) response.writeMessage(1, encodeFileStatus(lookup.entry));
+    if (lookup.entry !== undefined) {
+      const encryption = resolved.raw ? undefined : await this.#namespace.getFileEncryptionInfo(resolved.path);
+      response.writeMessage(1, encodeFileStatus(lookup.entry, undefined, encryption));
+    }
     return response.toBuffer();
   }
 
   private async getLinkTarget(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
     const path = readRequiredString(request, 1, 'GetLinkTargetRequestProto.path');
     const user = await this.getNamespaceUser(context);
-    const lookup = await this.#namespace.getEntryWithSymlinkResolution(path, user);
+    const resolved = resolveRawNamespacePath(path, user);
+    const lookup = await this.#namespace.getEntryWithSymlinkResolution(resolved.path, user);
     if (lookup.symlink === undefined) {
-      const target = await this.#namespace.getLinkTarget(path, user);
+      const target = await this.#namespace.getLinkTarget(resolved.path, user);
       return new ProtobufWriter().writeString(1, target).toBuffer();
     }
     const { path: linkPath, target, remainingPath } = lookup.symlink;
@@ -2351,65 +3683,188 @@ export class HdfsNameNodeServer {
     }, { path: undefined as string | undefined, offset: 0n, length: 0n });
     if (parsed.path === undefined) throw new IOException('GetBlockLocationsRequestProto is missing src');
     const user = await this.getNamespaceUser(context);
+    const resolved = resolveRawNamespacePath(parsed.path, user);
     const result = await this.#namespace.getBlockLocations(
-      parsed.path,
+      resolved.path,
       parsed.offset,
       parsed.length,
       user,
     );
-    const erasureCodingPolicy = result.entry.erasureCodingPolicyId === undefined
+    const encryption = resolved.raw ? undefined : await this.#namespace.getFileEncryptionInfo(resolved.path);
+    const locatedBlocks = await this.encodeFileLocations(result.entry, result.blocks, user.name, encryption);
+    return new ProtobufWriter().writeMessage(1, locatedBlocks).toBuffer();
+  }
+
+  private async encodeFileLocations(
+    entry: HdfsNamespaceEntry, blocks: readonly HdfsNamespaceBlock[], userName: string | undefined, encryption?: HdfsFileEncryptionInfo,
+  ): Promise<Buffer> {
+    const erasureCodingPolicy = entry.erasureCodingPolicyId === undefined
       ? undefined
       : getHdfsErasureCodingPolicyById(
-        result.entry.erasureCodingPolicyId,
+        entry.erasureCodingPolicyId,
         this.#namespace.getErasureCodingPolicies(),
       );
-    if (result.entry.erasureCodingPolicyId !== undefined && erasureCodingPolicy === undefined) {
-      throw new IOException(`HDFS file has an unknown erasure coding policy ID: ${result.entry.erasureCodingPolicyId}`);
+    if (entry.erasureCodingPolicyId !== undefined && erasureCodingPolicy === undefined) {
+      throw new IOException(`HDFS file has an unknown erasure coding policy ID: ${entry.erasureCodingPolicyId}`);
     }
-    const located = await Promise.all(result.blocks.map(async (block) => {
-      if (erasureCodingPolicy === undefined) return this.encodeLocatedBlock(block, block.fileOffset);
+    const located = await Promise.all(blocks.map(async (block) => {
+      if (erasureCodingPolicy === undefined) return this.encodeLocatedBlock(block, block.fileOffset, userName);
       const { targets, indexes } = await this.getStripedBlockReplicaTargets(block, erasureCodingPolicy);
-      return this.encodeLocatedBlock(block, block.fileOffset, targets, indexes);
+      return this.encodeLocatedBlock(block, block.fileOffset, userName, targets, indexes);
     }));
-    const last = result.entry.underConstruction ? result.entry.blocks.at(-1) : undefined;
+    const last = entry.underConstruction ? entry.blocks.at(-1) : undefined;
     const locatedLast = last === undefined ? undefined : erasureCodingPolicy === undefined
-      ? await this.encodeLocatedBlock(last, last.fileOffset)
+      ? await this.encodeLocatedBlock(last, last.fileOffset, userName)
       : await (async () => {
         const { targets, indexes } = await this.getStripedBlockReplicaTargets(last, erasureCodingPolicy);
-        return this.encodeLocatedBlock(last, last.fileOffset, targets, indexes);
+        return this.encodeLocatedBlock(last, last.fileOffset, userName, targets, indexes);
       })();
     const locatedBlocks = new ProtobufWriter()
-      .writeUInt64(1, result.entry.length)
-      .writeBool(3, result.entry.underConstruction)
+      .writeUInt64(1, last !== undefined && !last.complete ? last.fileOffset : entry.length)
+      .writeBool(3, entry.underConstruction)
       .writeBool(5, last === undefined || last.complete);
+    if (encryption !== undefined) locatedBlocks.writeBytes(6, encodeHdfsFileEncryptionInfo(encryption));
     if (erasureCodingPolicy !== undefined) {
       locatedBlocks.writeBytes(7, encodeHdfsErasureCodingPolicyProto(erasureCodingPolicy));
     }
     for (const block of located) locatedBlocks.writeMessage(2, block);
     if (locatedLast !== undefined) locatedBlocks.writeMessage(4, locatedLast);
-    return new ProtobufWriter().writeMessage(1, locatedBlocks).toBuffer();
+    return locatedBlocks.toBuffer();
+  }
+
+  private async getLocatedFileInfo(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const parsed = readFields(request, (reader, tag, values) => {
+      if (tag.fieldNumber === 1) values.path = reader.readString(tag);
+      else if (tag.fieldNumber === 2) values.needBlockToken = reader.readBool(tag);
+      else reader.skipField(tag);
+    }, { path: undefined as string | undefined, needBlockToken: false });
+    if (parsed.path === undefined) throw new IOException('GetLocatedFileInfoRequestProto is missing src');
+    const user = await this.getNamespaceUser(context);
+    const resolved = resolveRawNamespacePath(parsed.path, user);
+    const lookup = await this.#namespace.getEntryWithSymlinkResolution(resolved.path, user, false, true);
+    if (lookup.symlink !== undefined) throw unresolvedPathError(lookup.symlink);
+    if (lookup.entry === undefined) return Buffer.alloc(0);
+    const entry = lookup.entry;
+    if (parsed.needBlockToken && !entry.directory) await this.#namespace.checkAccess(resolved.path, FsAction.READ, user);
+    const encryption = resolved.raw ? undefined : await this.#namespace.getFileEncryptionInfo(resolved.path);
+    return new ProtobufWriter().writeMessage(1, await this.encodeLocatedFileStatus(
+      entry, parsed.needBlockToken ? user.name : undefined, encryption,
+    )).toBuffer();
+  }
+
+  private async encodeLocatedFileStatus(
+    entry: HdfsNamespaceEntry, userName: string | undefined, encryption?: HdfsFileEncryptionInfo, localName?: string,
+  ): Promise<Buffer> {
+    let locations: Buffer | undefined;
+    if (!entry.directory && entry.symlink === undefined) {
+      const recovery = entry.truncateRecovery;
+      const blocks = recovery === undefined ? entry.blocks : entry.blocks.map((block, index) => (
+        index === entry.blocks.length - 1 ? {
+          ...block, blockId: recovery.blockId, generationStamp: recovery.sourceGenerationStamp,
+          numBytes: recovery.truncateLength,
+        } : block
+      ));
+      locations = await this.encodeFileLocations(
+        { ...entry, blocks }, blocks.filter((block) => block.complete && block.numBytes > 0n), userName, encryption,
+      );
+    }
+    return encodeFileStatus(entry, undefined, encryption, {
+      ...(locations === undefined ? {} : { locations }), ...(localName === undefined ? {} : { localName }),
+    });
   }
 
   private async getListing(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
     const parsed = readFields(request, (reader, tag, values) => {
       if (tag.fieldNumber === 1) values.path = reader.readString(tag);
       else if (tag.fieldNumber === 2) values.startAfter = reader.readBytes(tag);
+      else if (tag.fieldNumber === 3) values.needLocation = reader.readBool(tag);
       else reader.skipField(tag);
-    }, { path: undefined as string | undefined, startAfter: undefined as Uint8Array<ArrayBufferLike> | undefined });
+    }, { path: undefined as string | undefined, startAfter: undefined as Uint8Array<ArrayBufferLike> | undefined, needLocation: false });
     if (parsed.path === undefined) throw new IOException('GetListingRequestProto is missing src');
     const user = await this.getNamespaceUser(context);
+    const listing = await this.getListingPage(parsed.path, parsed.startAfter ?? Buffer.alloc(0), parsed.needLocation, user);
+    if (listing === undefined) return Buffer.alloc(0);
+    const directoryListing = new ProtobufWriter();
+    for (const entry of listing.entries) directoryListing.writeBytes(1, entry);
+    directoryListing.writeUInt32(2, listing.remainingEntries);
+    return new ProtobufWriter().writeMessage(1, directoryListing).toBuffer();
+  }
+
+  private async getListingPage(
+    path: string, startAfter: Uint8Array, needLocation: boolean, user: HdfsNamespaceUser,
+  ): Promise<{ readonly entries: readonly Buffer[]; readonly remainingEntries: number; readonly lastName: Buffer } | undefined> {
+    const resolved = resolveRawNamespacePath(path, user);
     const listing = await this.#namespace.listChildren(
-      parsed.path,
-      parsed.startAfter ?? Buffer.alloc(0),
+      resolved.path,
+      startAfter,
       this.#maximumListingEntries,
       user,
     );
+    if (listing === undefined) return undefined;
+    const entries: Buffer[] = [];
+    let locationBudget = this.#maximumListingEntries;
+    let lastName = Buffer.alloc(0);
+    for (const entry of listing.entries) {
+      if (locationBudget <= 0) break;
+      const encryption = resolved.raw ? undefined : await this.#namespace.getFileEncryptionInfo(entry.path);
+      const localName = listing.targetIsFile ? '' : undefined;
+      entries.push(needLocation
+        ? await this.encodeLocatedFileStatus(entry, undefined, encryption, localName)
+        : encodeFileStatus(entry, undefined, encryption, localName === undefined ? {} : { localName }));
+      lastName = Buffer.from(localName ?? posix.basename(entry.path), 'utf8');
+      if (needLocation && !entry.directory && entry.symlink === undefined) {
+        const policy = entry.erasureCodingPolicyId === undefined ? undefined
+          : getHdfsErasureCodingPolicyById(entry.erasureCodingPolicyId, this.#namespace.getErasureCodingPolicies());
+        const replicas = policy === undefined ? entry.replication : policy.schema.dataUnits + policy.schema.parityUnits;
+        locationBudget -= entry.blocks.length * replicas;
+      }
+    }
+    return { entries, remainingEntries: listing.remainingEntries + listing.entries.length - entries.length, lastName };
+  }
+
+  private async getBatchedListing(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const parsed = readFields(request, (reader, tag, values) => {
+      if (tag.fieldNumber === 1) values.paths.push(reader.readString(tag));
+      else if (tag.fieldNumber === 2) values.startAfter = reader.readBytes(tag);
+      else if (tag.fieldNumber === 3) values.needLocation = reader.readBool(tag);
+      else reader.skipField(tag);
+    }, { paths: [] as string[], startAfter: undefined as Uint8Array | undefined, needLocation: undefined as boolean | undefined });
+    if (parsed.startAfter === undefined || parsed.needLocation === undefined) {
+      throw new IOException('GetBatchedListingRequestProto is missing required fields');
+    }
+    if (parsed.paths.length > this.#maximumBatchedListingPaths) {
+      throw new IllegalArgumentException(`Too many source paths (${parsed.paths.length} > ${this.#maximumBatchedListingPaths})`);
+    }
+    const cursor = decodeBatchedListingKey(parsed.paths, parsed.startAfter);
+    const user = await this.getNamespaceUser(context);
     const response = new ProtobufWriter();
-    if (listing === undefined) return response.toBuffer();
-    const directoryListing = new ProtobufWriter();
-    for (const entry of listing.entries) directoryListing.writeMessage(1, encodeFileStatus(entry));
-    directoryListing.writeUInt32(2, listing.remainingEntries);
-    response.writeMessage(1, directoryListing);
+    let count = 0;
+    let nextKey: Buffer = Buffer.alloc(0);
+    for (let index = cursor.index; index < parsed.paths.length; index += 1) {
+      const path = parsed.paths[index]!;
+      const partial = new ProtobufWriter().writeUInt32(2, index);
+      let page: Awaited<ReturnType<HdfsNameNodeServer['getListingPage']>>;
+      try {
+        page = await this.getListingPage(path, index === cursor.index ? cursor.startAfter : Buffer.alloc(0), parsed.needLocation, user);
+        if (page === undefined) throw new FileNotFoundException(`Path ${path} does not exist`);
+        for (const entry of page.entries) partial.writeBytes(1, entry);
+        count += page.entries.length;
+      } catch (error) {
+        page = undefined;
+        const exception = getBatchedListingException(error);
+        partial.writeMessage(3, new ProtobufWriter().writeString(1, exception.className).writeString(2, exception.message));
+      }
+      response.writeMessage(1, partial);
+      if (page !== undefined && page.remainingEntries > 0) {
+        nextKey = encodeBatchedListingKey(parsed.paths, index, page.lastName);
+        break;
+      }
+      if (count >= this.#maximumListingEntries && index + 1 < parsed.paths.length) {
+        nextKey = encodeBatchedListingKey(parsed.paths, index, Buffer.alloc(0));
+        break;
+      }
+    }
+    response.writeBool(2, nextKey.length > 0).writeBytes(3, nextKey);
     return response.toBuffer();
   }
 
@@ -2430,7 +3885,8 @@ export class HdfsNameNodeServer {
       throw new IOException('MkdirsRequestProto is missing src or masked permission');
     }
     const user = await this.getNamespaceUser(context);
-    const result = await this.#namespace.mkdirs(parsed.path, {
+    const resolved = resolveRawNamespacePath(parsed.path, user);
+    const result = await this.#namespace.mkdirs(resolved.path, {
       createParent: parsed.createParent,
       permission: parsed.permission,
       ...(parsed.unmaskedPermission === undefined ? {} : { unmaskedPermission: parsed.unmaskedPermission }),
@@ -2457,7 +3913,8 @@ export class HdfsNameNodeServer {
       throw new IOException('CreateSymlinkRequestProto is missing target, link, or directory permission');
     }
     const user = await this.getNamespaceUser(context);
-    await this.#namespace.createSymlink(parsed.link, parsed.target, {
+    const resolved = resolveRawNamespacePath(parsed.link, user);
+    await this.#namespace.createSymlink(resolved.path, parsed.target, {
       createParent: parsed.createParent,
       permission: parsed.permission,
       owner: user.name,
@@ -2475,6 +3932,7 @@ export class HdfsNameNodeServer {
       else if (tag.fieldNumber === 5) values.createParent = reader.readBool(tag);
       else if (tag.fieldNumber === 6) values.replication = reader.readUInt32(tag);
       else if (tag.fieldNumber === 7) values.blockSize = reader.readUInt64(tag);
+      else if (tag.fieldNumber === 8) values.cryptoVersions.push(reader.readEnum(tag));
       else if (tag.fieldNumber === 9) values.unmaskedPermission = decodePermission(reader.readMessage(tag));
       else if (tag.fieldNumber === 10) values.erasureCodingPolicy = reader.readString(tag);
       else if (tag.fieldNumber === 11) values.storagePolicy = reader.readString(tag);
@@ -2487,6 +3945,7 @@ export class HdfsNameNodeServer {
       createParent: true,
       replication: undefined as number | undefined,
       blockSize: undefined as bigint | undefined,
+      cryptoVersions: [] as number[],
       unmaskedPermission: undefined as number | undefined,
       erasureCodingPolicy: undefined as string | undefined,
       storagePolicy: undefined as string | undefined,
@@ -2497,7 +3956,19 @@ export class HdfsNameNodeServer {
     }
     if ((parsed.createFlag & 0x01) === 0) throw new IOException('HDFS create requires the CREATE flag');
     const user = await this.getNamespaceUser(context);
-    const created = await this.#namespace.createFile(parsed.path, {
+    const resolved = resolveRawNamespacePath(parsed.path, user);
+    const zone = await this.#namespace.getEncryptionZoneForCreate(resolved.path, parsed.createParent, user);
+    let encryption: { zone: HdfsEncryptionZone; info: HdfsFileEncryptionInfo } | undefined;
+    if (zone !== undefined && !resolved.raw) {
+      if (!parsed.cryptoVersions.includes(zone.cryptoProtocolVersion)) {
+        throw new IOException(`Client does not support encryption protocol ${zone.cryptoProtocolVersion}`);
+      }
+      const info = await generateHdfsEncryptedKey(
+        this.getKeyProviderUri(), this.#configuration, this.#filesystemOwner, zone.keyName, zone.cipherSuite,
+      );
+      encryption = { zone, info };
+    }
+    const created = await this.#namespace.createFile(resolved.path, {
       createParent: parsed.createParent,
       overwrite: (parsed.createFlag & 0x02) !== 0,
       permission: parsed.permission,
@@ -2510,13 +3981,15 @@ export class HdfsNameNodeServer {
       clientMachine: context.remoteAddress ?? '',
       ...(parsed.storagePolicy === undefined ? {} : { storagePolicy: parsed.storagePolicy }),
       ...(parsed.erasureCodingPolicy === undefined ? {} : { erasureCodingPolicy: parsed.erasureCodingPolicy }),
+      ...(encryption === undefined ? {} : { encryption }),
+      ...(resolved.raw ? { raw: true } : {}),
     }, user);
     if (created.overwritten !== undefined) {
       for (const block of created.overwritten.blocks) {
         await this.invalidateBlockIfUnreferenced(block);
       }
     }
-    return new ProtobufWriter().writeMessage(1, encodeFileStatus(created.entry)).toBuffer();
+    return new ProtobufWriter().writeMessage(1, encodeFileStatus(created.entry, undefined, encryption?.info)).toBuffer();
   }
 
   private async append(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
@@ -2534,32 +4007,134 @@ export class HdfsNameNodeServer {
       throw new IOException('AppendRequestProto is missing src or clientName');
     }
     const user = await this.getNamespaceUser(context);
+    const resolved = resolveRawNamespacePath(parsed.path, user);
     const entry = await this.#namespace.append(
-      parsed.path,
+      resolved.path,
       parsed.clientName,
       user,
       context.remoteAddress ?? '',
       (parsed.flags & 0x20) !== 0,
+      resolved.raw,
     );
     const last = entry.blocks.at(-1);
     const response = new ProtobufWriter();
-    if (last !== undefined && last.complete) {
-      if (entry.erasureCodingPolicyId === undefined) {
-        response.writeMessage(1, await this.encodeLocatedBlock(last, last.fileOffset));
-      } else {
-        const erasureCodingPolicy = getHdfsErasureCodingPolicyById(
-          entry.erasureCodingPolicyId,
-          this.#namespace.getErasureCodingPolicies(),
-        );
-        if (erasureCodingPolicy === undefined) {
-          throw new IOException(`HDFS file has an unknown erasure coding policy ID: ${entry.erasureCodingPolicyId}`);
+    if (last !== undefined && (parsed.flags & 0x20) !== 0) {
+      response.writeMessage(1, await this.encodeLocatedBlock(last, last.fileOffset, user.name, [], undefined, HdfsBlockAccessMode.WRITE));
+    } else if (last !== undefined && !last.complete) {
+      response.writeMessage(1, await this.encodeLocatedBlock(last, last.fileOffset, user.name, undefined, undefined, HdfsBlockAccessMode.WRITE));
+    }
+    const encryption = resolved.raw ? undefined : await this.#namespace.getFileEncryptionInfo(resolved.path);
+    response.writeMessage(2, encodeFileStatus(entry, undefined, encryption));
+    return response.toBuffer();
+  }
+
+  private async getAdditionalDatanode(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const enabledKey = 'dfs.client.block.write.replace-datanode-on-failure.enable';
+    if (!this.#configuration.getBoolean(enabledKey, true)) {
+      throw new UnsupportedOperationException(`This feature is disabled. See ${enabledKey}`);
+    }
+    const parsed = readFields(request, (reader, tag, values) => {
+      if (tag.fieldNumber === 1) values.path = reader.readString(tag);
+      else if (tag.fieldNumber === 2) values.block = decodeExtendedBlock(reader.readMessage(tag));
+      else if (tag.fieldNumber === 3) values.existing.push(decodeDatanodeInfo(reader.readMessage(tag)));
+      else if (tag.fieldNumber === 4) values.excluded.push(decodeDatanodeInfo(reader.readMessage(tag)));
+      else if (tag.fieldNumber === 5) values.count = reader.readUInt32(tag);
+      else if (tag.fieldNumber === 6) values.clientName = reader.readString(tag);
+      else if (tag.fieldNumber === 7) values.storageIds.push(reader.readString(tag));
+      else if (tag.fieldNumber === 8) values.fileId = reader.readUInt64(tag);
+      else reader.skipField(tag);
+    }, {
+      path: undefined as string | undefined, block: undefined as DecodedExtendedBlock | undefined,
+      existing: [] as HdfsDataNodeInfo[], excluded: [] as HdfsDataNodeInfo[], count: undefined as number | undefined,
+      clientName: undefined as string | undefined, storageIds: [] as string[], fileId: 0n,
+    });
+    if (parsed.path === undefined || parsed.block === undefined || parsed.clientName === undefined
+      || parsed.count === undefined || parsed.count > 0x7fffffff || parsed.block.blockPoolId !== this.#blockPoolId
+      || parsed.existing.length !== parsed.storageIds.length
+      || new Set(parsed.existing.map((node) => node.datanodeUuid)).size !== parsed.existing.length) {
+      throw new IllegalArgumentException('Invalid GetAdditionalDatanodeRequestProto');
+    }
+    const user = await this.getNamespaceUser(context);
+    const resolved = resolveRawNamespacePath(parsed.path, user);
+    const [{ entry, block }, policy, candidates] = await Promise.all([
+      this.#namespace.getPipelineForAdditionalDatanodes(resolved.path, parsed.block, parsed.clientName, parsed.fileId, user),
+      this.#namespace.getStoragePolicyForBlockAllocation(resolved.path, user),
+      this.getDataNodeCandidates(),
+    ]);
+    const chosen = parsed.existing.map((node, index) => {
+      const candidate = candidates.find((item) => item.info.datanodeUuid === node.datanodeUuid
+        && item.storageUuid === parsed.storageIds[index]);
+      if (candidate === undefined) throw new IOException(`Unknown HDFS pipeline storage: ${parsed.storageIds[index]}`);
+      return candidate;
+    });
+    const additional = this.selectBlockTargets(
+      policy, chosen.length + Math.min(parsed.count, candidates.length), entry.blockSize, candidates, chosen, false, new Map(),
+      entry.erasureCodingPolicyId === undefined ? this.#replicatedBlockPlacementStrategy : this.#erasureCodingPlacementStrategy,
+      undefined, new Set(parsed.excluded.map((node) => node.datanodeUuid)),
+    );
+    const located = await this.encodeLocatedBlock({ ...block, numBytes: parsed.block.numBytes },
+      0xffff_ffff_ffff_ffffn, user.name, [...chosen, ...additional], undefined, HdfsBlockAccessMode.WRITE);
+    return new ProtobufWriter().writeMessage(1, located).toBuffer();
+  }
+
+  private async updateBlockForPipeline(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const parsed = readFields(request, (reader, tag, values) => {
+      if (tag.fieldNumber === 1) values.block = decodeExtendedBlock(reader.readMessage(tag));
+      else if (tag.fieldNumber === 2) values.clientName = reader.readString(tag);
+      else reader.skipField(tag);
+    }, { block: undefined as DecodedExtendedBlock | undefined, clientName: undefined as string | undefined });
+    if (parsed.block === undefined || parsed.clientName === undefined || parsed.block.blockPoolId !== this.#blockPoolId) {
+      throw new IOException('Invalid UpdateBlockForPipelineRequestProto');
+    }
+    const user = await this.getNamespaceUser(context);
+    const reserved = await this.#namespace.reservePipelineGeneration(parsed.block, parsed.clientName, user);
+    const targets = await this.getBlockReplicaTargets(reserved.block, await this.getDataNodeCandidates());
+    const block = { ...reserved.block, generationStamp: reserved.generationStamp };
+    return new ProtobufWriter().writeMessage(1, await this.encodeLocatedBlock(
+      block, block.fileOffset, user.name, targets, undefined, HdfsBlockAccessMode.WRITE,
+    )).toBuffer();
+  }
+
+  private async updatePipeline(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const parsed = readFields(request, (reader, tag, values) => {
+      if (tag.fieldNumber === 1) values.clientName = reader.readString(tag);
+      else if (tag.fieldNumber === 2) values.oldBlock = decodeExtendedBlock(reader.readMessage(tag));
+      else if (tag.fieldNumber === 3) values.newBlock = decodeExtendedBlock(reader.readMessage(tag));
+      else if (tag.fieldNumber === 4) {
+        const id = reader.readMessage(tag);
+        let field: ReturnType<ProtobufReader['nextField']>;
+        let uuid: string | undefined;
+        while ((field = id.nextField()) !== null) {
+          if (field.fieldNumber === 3) uuid = id.readString(field);
+          else id.skipField(field);
         }
-        const { targets, indexes } = await this.getStripedBlockReplicaTargets(last, erasureCodingPolicy);
-        response.writeMessage(1, await this.encodeLocatedBlock(last, last.fileOffset, targets, indexes));
+        if (uuid === undefined || uuid.length === 0) throw new IOException('HDFS pipeline DataNode ID is missing its UUID');
+        values.nodes.push(uuid);
+      } else if (tag.fieldNumber === 5) values.storageIds.push(reader.readString(tag));
+      else reader.skipField(tag);
+    }, {
+      clientName: undefined as string | undefined,
+      oldBlock: undefined as DecodedExtendedBlock | undefined,
+      newBlock: undefined as DecodedExtendedBlock | undefined,
+      nodes: [] as string[],
+      storageIds: [] as string[],
+    });
+    if (parsed.clientName === undefined || parsed.oldBlock === undefined || parsed.newBlock === undefined
+      || parsed.oldBlock.blockPoolId !== this.#blockPoolId || parsed.newBlock.blockPoolId !== this.#blockPoolId
+      || parsed.nodes.length === 0 || new Set(parsed.nodes).size !== parsed.nodes.length
+      || (parsed.storageIds.length !== 0 && parsed.storageIds.length !== parsed.nodes.length)) {
+      throw new IOException('Invalid UpdatePipelineRequestProto');
+    }
+    const candidates = await this.getDataNodeCandidates();
+    for (let index = 0; index < parsed.nodes.length; index += 1) {
+      if (!candidates.some((candidate) => candidate.info.datanodeUuid === parsed.nodes[index]
+        && (parsed.storageIds.length === 0 || candidate.storageUuid === parsed.storageIds[index]))) {
+        throw new IOException(`HDFS pipeline DataNode or storage is unavailable: ${parsed.nodes[index]}`);
       }
     }
-    response.writeMessage(2, encodeFileStatus(entry));
-    return response.toBuffer();
+    const user = await this.getNamespaceUser(context);
+    await this.#namespace.updatePipeline(parsed.oldBlock, parsed.newBlock, parsed.clientName, user);
+    return Buffer.alloc(0);
   }
 
   private async addBlock(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
@@ -2582,9 +4157,10 @@ export class HdfsNameNodeServer {
       throw new IOException(`Previous block belongs to another HDFS block pool: ${parsed.previous.blockPoolId}`);
     }
     const user = await this.getNamespaceUser(context);
+    const resolved = resolveRawNamespacePath(parsed.path, user);
     const [lookup, policy] = await Promise.all([
-      this.#namespace.getEntryWithSymlinkResolution(parsed.path, user, false, true),
-      this.#namespace.getStoragePolicyForBlockAllocation(parsed.path, user),
+      this.#namespace.getEntryWithSymlinkResolution(resolved.path, user, false, true),
+      this.#namespace.getStoragePolicyForBlockAllocation(resolved.path, user),
     ]);
     const entry = lookup.entry;
     if (entry === undefined || entry.directory) {
@@ -2652,14 +4228,16 @@ export class HdfsNameNodeServer {
       throw new IOException(`No DataNode storage volumes are available for HDFS storage policy ${policy.name}`);
     }
     const allocated = await this.#namespace.addBlock(
-      parsed.path,
+      resolved.path,
       parsed.clientName,
       parsed.previous,
       user,
       parsed.fileId,
     );
     const indexes = erasureCodingPolicy === undefined ? undefined : targets.map((_, index) => index);
-    const block = await this.encodeLocatedBlock(allocated.block, allocated.block.fileOffset, targets, indexes);
+    const block = await this.encodeLocatedBlock(
+      allocated.block, allocated.block.fileOffset, user.name, targets, indexes, HdfsBlockAccessMode.WRITE,
+    );
     return new ProtobufWriter().writeMessage(1, block).toBuffer();
   }
 
@@ -2683,7 +4261,8 @@ export class HdfsNameNodeServer {
       throw new IOException(`Block belongs to another HDFS block pool: ${parsed.block.blockPoolId}`);
     }
     const user = await this.getNamespaceUser(context);
-    const entry = (await this.#namespace.getEntryWithSymlinkResolution(parsed.path, user, false, true)).entry;
+    const resolved = resolveRawNamespacePath(parsed.path, user);
+    const entry = (await this.#namespace.getEntryWithSymlinkResolution(resolved.path, user, false, true)).entry;
     const erasureCodingPolicy = entry?.erasureCodingPolicyId === undefined
       ? undefined
       : getHdfsErasureCodingPolicyById(entry.erasureCodingPolicyId, this.#namespace.getErasureCodingPolicies());
@@ -2691,7 +4270,7 @@ export class HdfsNameNodeServer {
       throw new IOException(`HDFS file has an unknown erasure coding policy ID: ${entry.erasureCodingPolicyId}`);
     }
     const abandoned = await this.#namespace.abandonBlock(
-      parsed.path,
+      resolved.path,
       parsed.clientName,
       parsed.block.blockId,
       parsed.block.generationStamp,
@@ -2721,6 +4300,30 @@ export class HdfsNameNodeServer {
     return Buffer.alloc(0);
   }
 
+  private async fsync(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const parsed = readFields(request, (reader, tag, values) => {
+      if (tag.fieldNumber === 1) values.path = reader.readString(tag);
+      else if (tag.fieldNumber === 2) values.clientName = reader.readString(tag);
+      else if (tag.fieldNumber === 3) values.lastBlockLength = reader.readSInt64(tag);
+      else if (tag.fieldNumber === 4) values.fileId = reader.readUInt64(tag);
+      else reader.skipField(tag);
+    }, {
+      path: undefined as string | undefined,
+      clientName: undefined as string | undefined,
+      lastBlockLength: -1n,
+      fileId: 0n,
+    });
+    if (parsed.path === undefined || parsed.clientName === undefined) {
+      throw new IOException('FsyncRequestProto is missing src or client');
+    }
+    const user = await this.getNamespaceUser(context);
+    const resolved = resolveRawNamespacePath(parsed.path, user);
+    const lookup = await this.#namespace.getEntryWithSymlinkResolution(resolved.path, user, false, true);
+    if (lookup.symlink !== undefined) throw unresolvedPathError(lookup.symlink);
+    await this.#namespace.fsync(resolved.path, parsed.clientName, parsed.lastBlockLength, user, parsed.fileId);
+    return Buffer.alloc(0);
+  }
+
   private async complete(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
     const parsed = readFields(request, (reader, tag, values) => {
       if (tag.fieldNumber === 1) values.path = reader.readString(tag);
@@ -2738,7 +4341,8 @@ export class HdfsNameNodeServer {
       throw new IOException('CompleteRequestProto is missing src or clientName');
     }
     const user = await this.getNamespaceUser(context);
-    const entry = (await this.#namespace.getEntryWithSymlinkResolution(parsed.path, user, false, true)).entry;
+    const resolved = resolveRawNamespacePath(parsed.path, user);
+    const entry = (await this.#namespace.getEntryWithSymlinkResolution(resolved.path, user, false, true)).entry;
     if (entry === undefined || entry.directory) {
       throw new IOException(`HDFS regular file does not exist: ${parsed.path}`);
     }
@@ -2783,7 +4387,7 @@ export class HdfsNameNodeServer {
       }
     }
     const result = await this.#namespace.complete(
-      parsed.path,
+      resolved.path,
       parsed.clientName,
       parsed.block,
       user,
@@ -2800,7 +4404,8 @@ export class HdfsNameNodeServer {
     }, { path: undefined as string | undefined, recursive: false });
     if (parsed.path === undefined) throw new IOException('DeleteRequestProto is missing src');
     const user = await this.getNamespaceUser(context);
-    const result = await this.#namespace.delete(parsed.path, parsed.recursive, user);
+    const resolved = resolveRawNamespacePath(parsed.path, user);
+    const result = await this.#namespace.delete(resolved.path, parsed.recursive, user);
     for (const entry of result.removed) {
       for (const block of entry.blocks) {
         await this.invalidateBlockIfUnreferenced(block);
@@ -2871,6 +4476,31 @@ export class HdfsNameNodeServer {
     return new ProtobufWriter().writeMessage(1, listing.toBuffer()).toBuffer();
   }
 
+  private async getSnapshotDiffReport(
+    request: Buffer, context: HadoopRpcCallContext, listing: boolean,
+  ): Promise<Buffer> {
+    const parsed = readFields(request, (reader, tag, values) => {
+      if (tag.fieldNumber === 1) values.root = reader.readString(tag);
+      else if (tag.fieldNumber === 2) values.from = reader.readString(tag);
+      else if (tag.fieldNumber === 3) values.to = reader.readString(tag);
+      else if (tag.fieldNumber === 4 && listing) values.cursor = decodeSnapshotDiffCursor(reader.readBytes(tag));
+      else reader.skipField(tag);
+    }, {
+      root: undefined as string | undefined, from: undefined as string | undefined, to: undefined as string | undefined,
+      cursor: { startPath: Buffer.alloc(0), index: -1 } as HdfsSnapshotDiffCursor,
+    });
+    if (parsed.root === undefined || parsed.from === undefined || parsed.to === undefined) {
+      throw new IOException('Snapshot diff request is missing its paths');
+    }
+    const user = await this.getNamespaceUser(context);
+    const result = listing
+      ? encodeSnapshotDiffListing(await this.#namespace.getSnapshotDiffReportListing(
+        parsed.root, parsed.from, parsed.to, parsed.cursor, user,
+      ))
+      : encodeSnapshotDiffReport(await this.#namespace.getSnapshotDiffReport(parsed.root, parsed.from, parsed.to, user));
+    return new ProtobufWriter().writeBytes(1, result).toBuffer();
+  }
+
   private async deleteSnapshot(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
     const parsed = readFields(request, (reader, tag, values) => {
       if (tag.fieldNumber === 1) values.snapshotRoot = reader.readString(tag);
@@ -2896,7 +4526,9 @@ export class HdfsNameNodeServer {
       throw new IOException('RenameRequestProto is missing src or dst');
     }
     const user = await this.getNamespaceUser(context);
-    const result = await this.#namespace.rename(parsed.source, parsed.destination, user);
+    const source = resolveRawNamespacePath(parsed.source, user);
+    const destination = resolveRawNamespacePath(parsed.destination, user);
+    const result = await this.#namespace.rename(source.path, destination.path, user);
     return new ProtobufWriter().writeBool(1, result).toBuffer();
   }
 
@@ -2917,9 +4549,11 @@ export class HdfsNameNodeServer {
       throw new IOException('Rename2RequestProto is missing src, dst, or overwriteDest');
     }
     const user = await this.getNamespaceUser(context);
+    const source = resolveRawNamespacePath(parsed.source, user);
+    const destination = resolveRawNamespacePath(parsed.destination, user);
     const removedBlocks = await this.#namespace.renameWithOptions(
-      parsed.source,
-      parsed.destination,
+      source.path,
+      destination.path,
       user,
       parsed.overwriteDestination,
       parsed.moveToTrash,
@@ -2937,8 +4571,13 @@ export class HdfsNameNodeServer {
     if (parsed.target === undefined || parsed.sources.length === 0) {
       throw new IOException('ConcatRequestProto is missing trg or srcs');
     }
+    if ([parsed.target, ...parsed.sources].some((path) => /^\/\.reserved\/(?:raw|\.inodes)/.test(new Path(path).toUri().path))) {
+      throw new IOException('HDFS concat does not support reserved paths');
+    }
     const user = await this.getNamespaceUser(context);
-    await this.#namespace.concat(parsed.target, parsed.sources, user);
+    const target = resolveRawNamespacePath(parsed.target, user);
+    const sources = parsed.sources.map((path) => resolveRawNamespacePath(path, user).path);
+    await this.#namespace.concat(target.path, sources, user);
     return Buffer.alloc(0);
   }
 
@@ -2960,7 +4599,8 @@ export class HdfsNameNodeServer {
       throw new IOException(`HDFS truncate length exceeds the signed file length range: ${parsed.newLength}`);
     }
     const user = await this.getNamespaceUser(context);
-    const lookup = await this.#namespace.getEntryWithSymlinkResolution(parsed.path, user, false, true);
+    const resolved = resolveRawNamespacePath(parsed.path, user);
+    const lookup = await this.#namespace.getEntryWithSymlinkResolution(resolved.path, user, false, true);
     if (lookup.symlink !== undefined) throw unresolvedPathError(lookup.symlink);
     if (lookup.entry === undefined) throw new FileNotFoundException(`File does not exist: ${parsed.path}`);
     const result = await this.#namespace.truncate(
@@ -2975,6 +4615,78 @@ export class HdfsNameNodeServer {
       void this.startBlockRecovery(result.entry.path, result.entry).catch(() => undefined);
     }
     return new ProtobufWriter().writeBool(1, result.result).toBuffer();
+  }
+
+  private async addCacheDirective(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const { info, force } = decodeHdfsCacheDirectiveRequest(request);
+    const user = await this.getNamespaceUser(context);
+    return this.#rpcRetryCache.execute(context, 'addCacheDirective', async (rpc) => {
+      const id = await this.#namespace.addCacheDirective(info, user, force, rpc);
+      return new ProtobufWriter().writeInt64(1, id).toBuffer();
+    });
+  }
+
+  private async modifyCacheDirective(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const { info, force } = decodeHdfsCacheDirectiveRequest(request);
+    const user = await this.getNamespaceUser(context);
+    return this.#rpcRetryCache.execute(context, 'modifyCacheDirective', async (rpc) => {
+      await this.#namespace.modifyCacheDirective(info, user, force, rpc);
+      return Buffer.alloc(0);
+    });
+  }
+
+  private async removeCacheDirective(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    let id: bigint | undefined;
+    readFields(request, (reader, field) => {
+      if (field.fieldNumber === 1) id = reader.readInt64(field);
+      else reader.skipField(field);
+    }, {});
+    if (id === undefined) throw new IOException('RemoveCacheDirectiveRequestProto is missing id');
+    const directiveId = id;
+    const user = await this.getNamespaceUser(context);
+    return this.#rpcRetryCache.execute(context, 'removeCacheDirective', async (rpc) => {
+      await this.#namespace.removeCacheDirective(directiveId, user, rpc);
+      return Buffer.alloc(0);
+    });
+  }
+
+  private async listCacheDirectives(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const { previous, filter } = decodeHdfsCacheDirectiveListRequest(request);
+    await this.forgetExpiredCacheReports();
+    return encodeHdfsCacheDirectivePage(await this.#namespace.listCacheDirectives(previous, filter, await this.getNamespaceUser(context)));
+  }
+
+  private async addCachePool(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const info = decodeHdfsCachePoolRequest(request);
+    const user = await this.getNamespaceUser(context);
+    return this.#rpcRetryCache.execute(context, 'addCachePool', async (rpc) => {
+      await this.#namespace.addCachePool(info, user, rpc);
+      return Buffer.alloc(0);
+    });
+  }
+
+  private async modifyCachePool(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const info = decodeHdfsCachePoolRequest(request);
+    const user = await this.getNamespaceUser(context);
+    return this.#rpcRetryCache.execute(context, 'modifyCachePool', async (rpc) => {
+      await this.#namespace.modifyCachePool(info, user, rpc);
+      return Buffer.alloc(0);
+    });
+  }
+
+  private async removeCachePool(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const poolName = readRequiredString(request, 1, 'RemoveCachePoolRequestProto');
+    const user = await this.getNamespaceUser(context);
+    return this.#rpcRetryCache.execute(context, 'removeCachePool', async (rpc) => {
+      await this.#namespace.removeCachePool(poolName, user, rpc);
+      return Buffer.alloc(0);
+    });
+  }
+
+  private async listCachePools(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
+    const previous = readRequiredString(request, 1, 'ListCachePoolsRequestProto');
+    await this.forgetExpiredCacheReports();
+    return encodeHdfsCachePoolPage(await this.#namespace.listCachePools(previous, await this.getNamespaceUser(context)));
   }
 
   private async setPermission(request: Buffer, context: HadoopRpcCallContext): Promise<Buffer> {
@@ -3156,12 +4868,26 @@ export class HdfsNameNodeServer {
   private async encodeLocatedBlock(
     block: HdfsNamespaceBlock,
     fileOffset: bigint,
+    userName: string | undefined,
     selectedTargets?: readonly DataNodeCandidate[],
     stripedBlockIndexes?: readonly number[],
+    mode = HdfsBlockAccessMode.READ,
   ): Promise<Buffer> {
+    this.refreshBlockKeys();
     const blockPoolId = this.#blockPoolId;
     const candidates = await this.getDataNodeCandidates();
-    const locations = selectedTargets ?? await this.getBlockReplicaTargets(block, candidates);
+    let locations = selectedTargets ?? await this.getBlockReplicaTargets(block, candidates);
+    let corrupt = false;
+    if (selectedTargets === undefined && locations.length === 0) {
+      const replicas = this.#corruptReplicas.get(block.blockId);
+      if (replicas !== undefined) {
+        locations = candidates.filter((candidate) => {
+          const replica = replicas.get(candidate.info.datanodeUuid);
+          return replica?.block.generationStamp === block.generationStamp && replica.storageUuid === candidate.storageUuid;
+        });
+        corrupt = locations.length > 0;
+      }
+    }
     const located = new ProtobufWriter()
       .writeMessage(1, new ProtobufWriter()
         .writeString(1, blockPoolId)
@@ -3170,13 +4896,27 @@ export class HdfsNameNodeServer {
         .writeUInt64(4, block.numBytes))
       .writeUInt64(2, fileOffset);
     for (const location of locations) located.writeMessage(3, encodeDatanodeInfo(location.info));
-    located.writeBool(4, false);
-    located.writeMessage(5, encodeEmptyBlockToken());
+    located.writeBool(4, corrupt);
+    if (!corrupt && mode === HdfsBlockAccessMode.READ) {
+      const cached = locations.map((location, index) => {
+        const blockId = stripedBlockIndexes === undefined ? block.blockId : block.blockId + BigInt(stripedBlockIndexes[index]!);
+        return this.#cacheReports.get(location.info.datanodeUuid)?.has(blockId) === true;
+      });
+      if (cached.some(Boolean)) located.writeBytes(6, Buffer.from(cached.map((value) => value ? 1 : 0)));
+    }
+    const storageTypes = locations.map((location) => location.storageType);
+    const storageIds = locations.map((location) => location.storageUuid);
+    const encodeToken = (blockId: bigint): Buffer => userName === undefined
+      ? encodeEmptyBlockToken()
+      : encodeBlockToken(this.#blockTokens.issueToken(blockId, mode, userName, storageTypes, storageIds));
+    located.writeMessage(5, encodeToken(block.blockId));
     if (stripedBlockIndexes !== undefined) located.writeBytes(9, Buffer.from(stripedBlockIndexes));
     for (const location of locations) {
       located.writeEnum(7, location.storageType);
       located.writeString(8, location.storageUuid);
-      if (stripedBlockIndexes !== undefined) located.writeMessage(10, encodeEmptyBlockToken());
+    }
+    if (stripedBlockIndexes !== undefined) {
+      for (const index of stripedBlockIndexes) located.writeMessage(10, encodeToken(block.blockId + BigInt(index)));
     }
     return located.toBuffer();
   }
@@ -3184,12 +4924,14 @@ export class HdfsNameNodeServer {
   private async getDataNodeCandidates(): Promise<DataNodeCandidate[]> {
     const candidates = new Map<string, DataNodeCandidate>();
     for (const dataNode of this.getDataNodeStatuses()) {
-      if (!dataNode.live || dataNode.lastBlockReportAt === undefined) continue;
+      if (!dataNode.live || !hasDataNodeBlockReports(dataNode)) continue;
       for (const storage of dataNode.storageReports) {
+        if (storage.failed === true) continue;
         candidates.set(storageCandidateKey(dataNode.datanodeUuid, storage.storageUuid), {
           info: dataNode,
           storageUuid: storage.storageUuid,
           storageType: storage.storageType,
+          writable: storage.storageState !== HdfsDataNodeStorageState.READ_ONLY_SHARED,
           remaining: storage.remaining,
           dfsUsedPercent: getDataNodeDfsUsedPercent(dataNode.storageReports),
           networkLocation: '/default-rack',
@@ -3207,6 +4949,7 @@ export class HdfsNameNodeServer {
           info,
           storageUuid: storage.storageUuid,
           storageType: storage.storageType,
+          writable: storage.storageState !== HdfsDataNodeStorageState.READ_ONLY_SHARED && storage.failed !== true,
           remaining: storage.remaining,
           dfsUsedPercent,
           networkLocation: '/default-rack',
@@ -3256,7 +4999,7 @@ export class HdfsNameNodeServer {
       const requestedType = missingTypes[0];
       if (requestedType === undefined) break;
       const matchingCandidates = candidates.filter((candidate) => (
-        candidate.storageType === requestedType
+        candidate.writable && candidate.storageType === requestedType
         && !usedDataNodes.has(candidate.info.datanodeUuid)
         && !excludedDataNodes.has(candidate.info.datanodeUuid)
         && candidate.remaining >= blockSize + (reservedBytesByStorage.get(storageCandidateKey(
@@ -3367,6 +5110,7 @@ export class HdfsNameNodeServer {
     sourceDatanodeUuid: string,
     reservedBytesByStorage: ReadonlyMap<string, bigint>,
     strategy: HdfsBlockPlacementStrategy,
+    excludedDataNodes: ReadonlySet<string> = new Set(),
   ): DataNodeCandidate | undefined {
     const currentDeficit = this.getBlockPlacementDeficit(replicas, replication, candidates, strategy);
     if (currentDeficit === 0 || !replicas.some((replica) => (
@@ -3390,7 +5134,7 @@ export class HdfsNameNodeServer {
         reservedBytesByStorage,
         strategy,
         undefined,
-        new Set([replicaToReplace.info.datanodeUuid]),
+        new Set([...excludedDataNodes, replicaToReplace.info.datanodeUuid]),
       )[0];
       if (replacementTarget === undefined) continue;
       const placementDeficit = this.getBlockPlacementDeficit(
@@ -3627,7 +5371,7 @@ export class HdfsNameNodeServer {
     ] as const));
     const replicasByIdentity = new Map<string, Map<string, DataNodeCandidate>>();
     for (const dataNode of statuses) {
-      if (dataNode.lastBlockReportAt === undefined) continue;
+      if (!hasDataNodeBlockReports(dataNode)) continue;
       const storageBlocks = this.#dataNodeBlocksByStorage.get(dataNode.datanodeUuid);
       if (storageBlocks === undefined) continue;
       for (const [storageUuid, blocks] of storageBlocks) {
@@ -3635,6 +5379,7 @@ export class HdfsNameNodeServer {
         if (candidate === undefined) continue;
         for (const block of blocks) {
           if (block.state !== undefined && block.state !== HdfsDataNodeReplicaState.FINALIZED) continue;
+          if (this.isCorruptReplica(block.blockId, block.generationStamp, dataNode.datanodeUuid)) continue;
           const identity = blockIdentity(block);
           let replicas = replicasByIdentity.get(identity);
           if (replicas === undefined) {
@@ -3657,6 +5402,44 @@ export class HdfsNameNodeServer {
     ] as const));
   }
 
+  private isCorruptReplica(blockId: bigint, generationStamp: bigint, dataNodeUuid: string): boolean {
+    return this.#corruptReplicas.get(blockId)?.get(dataNodeUuid)?.block.generationStamp === generationStamp;
+  }
+
+  private getCorruptDataNodes(blockId: bigint, generationStamp: bigint): ReadonlySet<string> {
+    const replicas = this.#corruptReplicas.get(blockId);
+    return new Set([...(replicas ?? [])]
+      .filter(([, replica]) => replica.block.generationStamp === generationStamp)
+      .map(([uuid]) => uuid));
+  }
+
+  private async invalidateReplacedCorruptReplicas(
+    block: Pick<HdfsDataNodeBlockReport, 'blockId' | 'generationStamp'>,
+  ): Promise<void> {
+    const replicas = this.#corruptReplicas.get(block.blockId);
+    if (replicas === undefined) return;
+    for (const [uuid, replica] of replicas) {
+      if (replica.block.generationStamp !== block.generationStamp
+        || (replica.block.state !== undefined && replica.block.state !== HdfsDataNodeReplicaState.FINALIZED)) continue;
+      const local = this.#dataNodes.find((node) => node.getInfo().datanodeUuid === uuid);
+      const storageReports = local === undefined
+        ? this.#registeredDataNodes.get(uuid)?.storageReports
+        : await local.getStorageReports();
+      const storage = storageReports?.find((report) => report.storageUuid === replica.storageUuid);
+      if (storage === undefined || storage.failed === true || storage.storageState === HdfsDataNodeStorageState.READ_ONLY_SHARED) continue;
+      if (local !== undefined) {
+        const stored = await local.getStorageVolumeForBlock(block.blockId);
+        if (stored !== undefined && (stored.storageUuid !== replica.storageUuid
+          || stored.block.generationStamp !== block.generationStamp)) continue;
+        if (stored !== undefined) await local.deleteStoredBlock(block.blockId, block.generationStamp);
+        replicas.delete(uuid);
+      } else {
+        this.queueBlockReportInvalidationForDataNode(uuid, replica.block);
+      }
+    }
+    if (replicas.size === 0) this.#corruptReplicas.delete(block.blockId);
+  }
+
   private async getBlockReplicaTargetsFromIndex(
     block: HdfsNamespaceBlock,
     candidates: readonly DataNodeCandidate[],
@@ -3665,12 +5448,13 @@ export class HdfsNameNodeServer {
     const replicas = new Map((reportedReplicaIndex.get(blockIdentity(block)) ?? [])
       .map((candidate) => [candidate.info.datanodeUuid, candidate] as const));
     for (const dataNode of this.#dataNodes) {
+      const info = dataNode.getInfo();
+      if (this.isCorruptReplica(block.blockId, block.generationStamp, info.datanodeUuid)) continue;
       const stored = await dataNode.getStorageVolumeForBlock(block.blockId);
       if (stored === undefined || stored.block.blockPoolId !== this.#blockPoolId
         || stored.block.state !== HdfsDataNodeReplicaState.FINALIZED
         || stored.block.generationStamp !== block.generationStamp
         || stored.block.numBytes !== block.numBytes) continue;
-      const info = dataNode.getInfo();
       const candidate = candidates.find((value) => (
         value.info.datanodeUuid === info.datanodeUuid && value.storageUuid === stored.storageUuid
       ));
@@ -3690,13 +5474,13 @@ export class HdfsNameNodeServer {
   ): Promise<DataNodeCandidate[]> {
     const replicas = new Map<string, DataNodeCandidate>();
     for (const dataNode of this.getDataNodeStatuses()) {
-      if (!dataNode.live || dataNode.lastBlockReportAt === undefined) continue;
+      if (!dataNode.live || !hasDataNodeBlockReports(dataNode)) continue;
+      if (this.isCorruptReplica(block.blockId, block.generationStamp, dataNode.datanodeUuid)) continue;
       const storageBlocks = this.#dataNodeBlocksByStorage.get(dataNode.datanodeUuid);
       for (const candidate of candidates) {
         if (candidate.info.datanodeUuid !== dataNode.datanodeUuid) continue;
         const storedBlock = storageBlocks?.get(candidate.storageUuid)?.find((replica) => (
-          isMatchingReplica(replica, block)
-          && (replica.state === undefined || replica.state === HdfsDataNodeReplicaState.FINALIZED)
+          isReadableReplica(replica, block)
         ));
         if (storedBlock !== undefined) {
           const previous = replicas.get(dataNode.datanodeUuid);
@@ -3708,12 +5492,11 @@ export class HdfsNameNodeServer {
       }
     }
     for (const dataNode of this.#dataNodes) {
+      const info = dataNode.getInfo();
+      if (this.isCorruptReplica(block.blockId, block.generationStamp, info.datanodeUuid)) continue;
       const stored = await dataNode.getStorageVolumeForBlock(block.blockId);
       if (stored === undefined || stored.block.blockPoolId !== this.#blockPoolId
-        || stored.block.state !== HdfsDataNodeReplicaState.FINALIZED
-        || stored.block.generationStamp !== block.generationStamp
-        || stored.block.numBytes !== block.numBytes) continue;
-      const info = dataNode.getInfo();
+        || !isReadableReplica({ blockId: block.blockId, ...stored.block }, block)) continue;
       const candidate = candidates.find((value) => (
         value.info.datanodeUuid === info.datanodeUuid && value.storageUuid === stored.storageUuid
       ));
@@ -3731,8 +5514,9 @@ export class HdfsNameNodeServer {
   private async getStripedBlockReplicaTargets(
     blockGroup: HdfsNamespaceBlock,
     policy: NonNullable<ReturnType<typeof getHdfsErasureCodingPolicyById>>,
+    providedCandidates?: readonly DataNodeCandidate[],
   ): Promise<{ readonly targets: readonly DataNodeCandidate[]; readonly indexes: readonly number[] }> {
-    const candidates = await this.getDataNodeCandidates();
+    const candidates = providedCandidates ?? await this.getDataNodeCandidates();
     const targets: DataNodeCandidate[] = [];
     const indexes: number[] = [];
     const totalUnits = policy.schema.dataUnits + policy.schema.parityUnits;
@@ -3745,7 +5529,8 @@ export class HdfsNameNodeServer {
       };
       const replicas = new Map<string, DataNodeCandidate>();
       for (const dataNode of this.getDataNodeStatuses()) {
-        if (!dataNode.live || dataNode.lastBlockReportAt === undefined) continue;
+        if (!dataNode.live || !hasDataNodeBlockReports(dataNode)) continue;
+        if (this.isCorruptReplica(internalBlock.blockId, internalBlock.generationStamp, dataNode.datanodeUuid)) continue;
         const storageBlocks = this.#dataNodeBlocksByStorage.get(dataNode.datanodeUuid);
         for (const candidate of candidates) {
           if (candidate.info.datanodeUuid !== dataNode.datanodeUuid) continue;
@@ -3764,12 +5549,13 @@ export class HdfsNameNodeServer {
         }
       }
       for (const dataNode of this.#dataNodes) {
+        const info = dataNode.getInfo();
+        if (this.isCorruptReplica(internalBlock.blockId, internalBlock.generationStamp, info.datanodeUuid)) continue;
         const stored = await dataNode.getStorageVolumeForBlock(internalBlock.blockId);
         if (stored === undefined || stored.block.blockPoolId !== this.#blockPoolId
           || stored.block.state !== HdfsDataNodeReplicaState.FINALIZED
           || stored.block.generationStamp !== internalBlock.generationStamp
           || stored.block.numBytes !== internalBlock.numBytes) continue;
-        const info = dataNode.getInfo();
         const candidate = candidates.find((value) => (
           value.info.datanodeUuid === info.datanodeUuid && value.storageUuid === stored.storageUuid
         ));
@@ -3795,6 +5581,7 @@ interface DataNodeCandidate {
   readonly info: HdfsDataNodeInfo;
   readonly storageUuid: string;
   readonly storageType: HdfsStorageType;
+  readonly writable: boolean;
   readonly remaining: bigint;
   readonly dfsUsedPercent: number;
   readonly networkLocation: string;
@@ -4008,7 +5795,7 @@ function encodeSnapshottableDirectoryStatus(status: HdfsNamespaceSnapshottableDi
     .writeMessage(1, encodeFileStatus(status.entry, 0x08))
     .writeUInt32(2, status.snapshotQuota)
     .writeUInt32(3, status.snapshotNumber)
-    .writeBytes(4, Buffer.from(status.parentPath, 'utf8'))
+    .writeBytes(4, Buffer.from(status.entry.path === '/' ? '' : status.parentPath, 'utf8'))
     .toBuffer();
 }
 
@@ -4021,10 +5808,37 @@ function encodeSnapshotStatus(status: HdfsNamespaceSnapshotStatus): Buffer {
     .toBuffer();
 }
 
-function encodeFileStatus(entry: HdfsNamespaceEntry, flags = entry.snapshotEnabled === true ? 0x08 : 0): Buffer {
+function decodeAddErasureCodingPoliciesRequest(request: Buffer): readonly HdfsErasureCodingPolicy[] {
+  const reader = new ProtobufReader(request);
+  const policies: HdfsErasureCodingPolicy[] = [];
+  for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+    if (field.fieldNumber === 1) policies.push(decodeHdfsErasureCodingPolicyProto(reader.readBytes(field), { unassignedId: true }));
+    else reader.skipField(field);
+  }
+  return policies;
+}
+
+function encodeAddErasureCodingPoliciesResponse(results: readonly HdfsAddErasureCodingPolicyResult[]): Buffer {
+  const response = new ProtobufWriter();
+  for (const result of results) {
+    const entry = new ProtobufWriter()
+      .writeMessage(1, encodeHdfsErasureCodingPolicyProto(result.policy))
+      .writeBool(2, result.succeed);
+    if (result.errorMessage !== undefined) entry.writeString(3, result.errorMessage);
+    response.writeMessage(1, entry);
+  }
+  return response.toBuffer();
+}
+
+function encodeFileStatus(
+  entry: HdfsNamespaceEntry,
+  flags = entry.snapshotEnabled === true ? 0x08 : 0,
+  encryption?: HdfsFileEncryptionInfo,
+  options: { readonly locations?: Buffer; readonly localName?: string } = {},
+): Buffer {
   const status = new ProtobufWriter()
     .writeEnum(1, entry.directory ? 1 : entry.symlink === undefined ? 2 : 3)
-    .writeBytes(2, Buffer.from(posix.basename(entry.path), 'utf8'))
+    .writeBytes(2, Buffer.from(options.localName ?? posix.basename(entry.path), 'utf8'))
     .writeUInt64(3, entry.length)
     .writeMessage(4, new ProtobufWriter().writeUInt32(1, entry.permission))
     .writeString(5, entry.owner)
@@ -4033,8 +5847,11 @@ function encodeFileStatus(entry: HdfsNamespaceEntry, flags = entry.snapshotEnabl
     .writeUInt64(8, entry.accessTime);
   if (entry.symlink !== undefined) status.writeBytes(9, Buffer.from(entry.symlink, 'utf8'));
   else if (!entry.directory) status.writeUInt32(10, entry.replication).writeUInt64(11, entry.blockSize);
+  if (options.locations !== undefined) status.writeBytes(12, options.locations);
+  if (encryption !== undefined) status.writeBytes(15, encodeHdfsFileEncryptionInfo(encryption));
   const statusFlags = flags
     | (entry.aclEntries === undefined ? 0 : 0x01)
+    | (encryption === undefined ? 0 : 0x02)
     | (!entry.directory && entry.erasureCodingPolicyId !== undefined ? 0x04 : 0);
   status.writeUInt64(13, entry.fileId).writeUInt32(18, statusFlags);
   return status.toBuffer();
@@ -4109,6 +5926,18 @@ function encodeEmptyBlockToken(): Buffer {
     .writeString(3, '')
     .writeString(4, '')
     .toBuffer();
+}
+
+function resolveRawNamespacePath(path: string, user: HdfsNamespaceUser): { path: string; raw: boolean } {
+  const parsed = new Path(path);
+  const uri = parsed.toUri();
+  if (!parsed.isAbsolute() || uri.scheme !== undefined || uri.authority !== undefined) {
+    throw new IOException(`NameNode namespace path must be absolute and unqualified: ${path}`);
+  }
+  const prefix = '/.reserved/raw';
+  if (uri.path !== prefix && !uri.path.startsWith(`${prefix}/`)) return { path, raw: false };
+  if (!user.isSuperuser) throw new AccessControlException('Accessing the reserved raw namespace requires a superuser');
+  return { path: uri.path.slice(prefix.length) || '/', raw: true };
 }
 
 function currentNameNodeUser(): string {
@@ -4204,8 +6033,25 @@ function isAlreadyExistsError(error: unknown): boolean {
 }
 
 function effectiveUser(context: HadoopRpcCallContext): string {
-  const user = context.userInfo?.effectiveUser;
+  if (context.shortUserName !== undefined) return context.shortUserName;
+  const user = context.authenticatedUser ?? context.userInfo?.effectiveUser;
   return user === undefined || user.length === 0 ? 'anonymous' : user.split(/[\/@]/, 1)[0]!;
+}
+
+function fullRpcUser(context: HadoopRpcCallContext): string {
+  const user = context.authenticatedUser ?? context.userInfo?.effectiveUser;
+  if (user === undefined || user.length === 0) throw new AccessControlException('An HDFS user is required');
+  return user;
+}
+
+function readDelegationTokenRequest(request: Buffer): HdfsDelegationToken {
+  let token: HdfsDelegationToken | undefined;
+  readFields(request, (reader, field) => {
+    if (field.fieldNumber === 1) token = decodeHdfsDelegationToken(reader.readBytes(field));
+    else reader.skipField(field);
+  }, {});
+  if (token === undefined) throw new IOException('Delegation token request is missing its token');
+  return token;
 }
 
 function unresolvedPathError(symlink: HdfsNamespaceSymlinkResolution): IOException {
@@ -4248,6 +6094,13 @@ function isMatchingReplica(
   return replica.blockId === block.blockId
     && replica.generationStamp === block.generationStamp
     && replica.numBytes === block.numBytes;
+}
+
+function isReadableReplica(replica: HdfsDataNodeBlockReport, block: HdfsNamespaceBlock): boolean {
+  return replica.blockId === block.blockId && replica.generationStamp === block.generationStamp
+    && (replica.state === HdfsDataNodeReplicaState.RBW
+      || ((replica.state === undefined || replica.state === HdfsDataNodeReplicaState.FINALIZED)
+        && replica.numBytes >= block.numBytes));
 }
 
 function isFinalizedMatchingReplica(
@@ -4296,6 +6149,55 @@ function getHeartbeatExpirationMs(configuration: HdfsConfiguration): number {
   return expirationMs;
 }
 
+function getNameNodeRpcAddress(configuration: HdfsConfiguration): { readonly host: string; readonly port: number } | undefined {
+  const nameservice = configuration.getTrimmed('dfs.nameservice.id', '');
+  const namenode = configuration.getTrimmed('dfs.ha.namenode.id', '');
+  const keys = [
+    ...(nameservice && namenode ? [`dfs.namenode.rpc-address.${nameservice}.${namenode}`] : []),
+    ...(nameservice ? [`dfs.namenode.rpc-address.${nameservice}`] : []),
+    'dfs.namenode.rpc-address',
+  ];
+  const address = keys.map((key) => configuration.getTrimmed(key, '')).find((value) => value.length > 0);
+  if (address === undefined) return undefined;
+  let endpoint: URL;
+  try {
+    endpoint = new URL(`hdfs://${address}`);
+  } catch (error) {
+    throw new RangeError(`Invalid HDFS NameNode RPC address: ${address}`, { cause: error });
+  }
+  if (endpoint.hostname.length === 0 || endpoint.username || endpoint.password
+    || (endpoint.pathname && endpoint.pathname !== '/') || endpoint.search || endpoint.hash) {
+    throw new RangeError(`Invalid HDFS NameNode RPC address: ${address}`);
+  }
+  return { host: endpoint.hostname.replace(/^\[|\]$/g, ''), port: endpoint.port ? Number(endpoint.port) : 8020 };
+}
+
+function getLifelineRpcOptions(
+  configuration: HdfsConfiguration,
+  maximumRequestLength: number | undefined,
+): HadoopRpcServerOptions | undefined {
+  const address = configuration.getTrimmed('dfs.namenode.lifeline.rpc-address', '');
+  if (address.length === 0) return undefined;
+  let endpoint: URL;
+  try {
+    endpoint = new URL(`hdfs://${address}`);
+  } catch (error) {
+    throw new RangeError(`Invalid HDFS NameNode lifeline RPC address: ${address}`, { cause: error });
+  }
+  const host = endpoint.hostname.replace(/^\[|\]$/g, '');
+  const port = Number(endpoint.port);
+  if (host.length === 0 || endpoint.port.length === 0 || endpoint.username.length > 0
+    || endpoint.password.length > 0 || (endpoint.pathname.length > 0 && endpoint.pathname !== '/')
+    || endpoint.search.length > 0 || endpoint.hash.length > 0) {
+    throw new RangeError(`Invalid HDFS NameNode lifeline RPC address: ${address}`);
+  }
+  return {
+    host: configuration.getTrimmed('dfs.namenode.lifeline.rpc-bind-host', '') || host,
+    port,
+    ...(maximumRequestLength === undefined ? {} : { maximumRequestLength }),
+  };
+}
+
 function parseHeartbeatIntervalMs(value: string, name = 'dfs.heartbeat.interval'): number {
   const match = /^(\d+)\s*(ms|s|m|h|d)?$/i.exec(value.trim());
   if (match === null) throw new RangeError(`Invalid ${name} value: ${value}`);
@@ -4326,6 +6228,14 @@ function parseDurationMs(value: string, name: string): number {
     throw new RangeError(`Invalid ${name} value: ${value}`);
   }
   return Number(durationMs);
+}
+
+function hasDataNodeBlockReports(node: HdfsDataNodeStatus): boolean {
+  return node.lastBlockReportAt !== undefined || node.lastIncrementalBlockReportAt !== undefined;
+}
+
+function localReplicaTransferKey(uuid: string, block: Pick<HdfsDataNodeBlockReport, 'blockId' | 'generationStamp'>): string {
+  return `${uuid}:${block.blockId}:${block.generationStamp}`;
 }
 
 function blockIdentity(block: Pick<HdfsDataNodeBlockReport, 'blockId' | 'generationStamp' | 'numBytes'>): string {

@@ -1,10 +1,17 @@
 import { constants as bufferConstants } from 'node:buffer';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, type Cipheriv } from 'node:crypto';
 import { userInfo as getSystemUserInfo } from 'node:os';
 import { HdfsConfiguration } from '../../common/config/index.js';
-import { ChecksumType, DataChecksum, IOException, ProtobufReader, ProtobufWriter } from '../../common/io/index.js';
-import { HadoopRpcClient, type HadoopRpcClientOptions, type RpcCallOptions } from '../../common/ipc/index.js';
+import { createHadoopUserNameMapper } from '../../common/security/kerberos-name.js';
+import { isHadoopRpcSecurityEnabled } from '../../common/ipc/index.js';
+import { ChecksumException, ChecksumType, DataChecksum, IOException, ProtobufReader, ProtobufWriter } from '../../common/io/index.js';
+import {
+  HadoopRpcClient, RemoteRpcException, RpcErrorCodeProto, type HadoopRpcClientOptions, type RpcCallOptions,
+  type ProtobufRpcRequestHeader,
+} from '../../common/ipc/index.js';
 import { FileStatus } from '../../common/fs/file-status.js';
+import type { FileChecksum } from '../../common/fs/file-checksum.js';
+import { FsStatus } from '../../common/fs/fs-status.js';
 import { ContentSummary } from '../../common/fs/content-summary.js';
 import { QuotaUsage } from '../../common/fs/quota-usage.js';
 import { FsAction, FsPermission, isFsAction } from '../../common/fs/fs-permission.js';
@@ -18,9 +25,31 @@ import {
 } from '../../common/fs/xattr.js';
 import { Path } from '../../common/fs/path.js';
 import { readDataNodeBlock, type HdfsBlockReadOptions } from './data-node-reader.js';
+import { calculateHdfsFileChecksum } from './file-checksum.js';
+import { getHdfsTokenService } from './delegation-token.js';
+import type { HdfsBlockChecksumMode } from '../protocol/block-checksum.js';
+import {
+  decodeHdfsDelegationToken, encodeHdfsDelegationToken, type HdfsDelegationToken,
+} from '../protocol/delegation-token.js';
+import {
+  decodeHdfsDataTransferEncryptionKey, type HdfsDataTransferEncryptionKey,
+} from '../protocol/block-token.js';
+import { resolveHdfsDataTransferProtection, type HdfsDataTransferProtection } from '../protocol/data-transfer-sasl.js';
 import { HdfsOutputStream } from './hdfs-output-stream.js';
 import { HdfsStripedOutputStream } from './hdfs-striped-output-stream.js';
+import {
+  CLIENT_DATANODE_PROTOCOL_NAME, createClientDatanodeMethodHeader,
+} from '../protocol/client-datanode-protocol.js';
+import {
+  HdfsNameNodeFailoverClient,
+  type HdfsNameNodeRpcEndpoint,
+} from './name-node-failover-client.js';
 import { SafeModeAction, isSafeModeAction } from '../protocol/safe-mode.js';
+import { decodeHaServiceStatus, type HdfsHaServiceState } from '../protocol/ha-service-protocol.js';
+import {
+  decodeDataNodeReports, decodeDataNodeStorageReports, encodeDataNodeReportRequest, HdfsDataNodeReportType,
+  type HdfsDataNodeReportInfo, type HdfsDataNodeStorageReportInfo,
+} from '../protocol/data-node-report.js';
 import {
   validateHdfsDataNodeBlockWriterOptions,
   type HdfsDataNodeBlockWriterOptions,
@@ -28,21 +57,52 @@ import {
 import {
   decodeGetBlockLocationsResponse,
   decodeLocatedBlock,
+  decodeLocatedBlocks,
+  encodeDatanodeId,
+  encodeDatanodeInfo,
   encodeExtendedBlock,
+  encodeLocatedBlockProto,
   expandHdfsStripedBlockGroup,
   HdfsStorageType,
   type HdfsLocatedBlock,
   type HdfsLocatedBlocks,
+  type HdfsDataNodeInfo,
 } from '../protocol/block-locations.js';
 import { decodeAclStatusProto, encodeAclEntryProto } from '../protocol/acl.js';
 import { decodeXAttrProtoReader, encodeXAttrProto } from '../protocol/xattr.js';
 import { decodeGetContentSummaryResponse } from '../protocol/content-summary.js';
 import { decodeGetQuotaUsageResponse } from '../protocol/quota-usage.js';
+import {
+  decodeHdfsCacheDirectivePage, decodeHdfsCachePoolPage, encodeHdfsCacheDirectiveListRequest,
+  encodeHdfsCacheDirectiveRequest, encodeHdfsCachePoolRequest,
+  type HdfsCacheDirectiveEntry, type HdfsCacheDirectiveInfo, type HdfsCachePage,
+  type HdfsCachePoolEntry, type HdfsCachePoolInfo,
+} from '../protocol/cache-directives.js';
+import { decodeHdfsEncryptionZoneProto, type HdfsEncryptionZone } from '../protocol/encryption-zone.js';
+import {
+  decodeHdfsZoneReencryptionStatus, HdfsReencryptAction, type HdfsZoneReencryptionStatus,
+} from '../protocol/reencryption.js';
+import {
+  decodeHdfsFileEncryptionInfo, sameHdfsFileEncryptionInfo, type HdfsFileEncryptionInfo,
+} from '../protocol/file-encryption-info.js';
+import { createHdfsCtrCipher, decryptHdfsDataEncryptionKey, transformHdfsCtrRange } from './hdfs-crypto.js';
+import { HdfsEncryptedOutputStream } from './hdfs-encrypted-output-stream.js';
+import {
+  decodeSnapshotDiffListingResponse, decodeSnapshotDiffReportResponse, encodeSnapshotDiffCursor,
+  type HdfsSnapshotDiffCursor, type HdfsSnapshotDiffListing, type HdfsSnapshotDiffReport,
+} from '../protocol/snapshot-diff.js';
+import { collectSnapshotDiffReport } from './snapshot-diff-client.js';
 import { HDFS_QUOTA_DONT_SET } from '../protocol/quota-constants.js';
 import { decodeBlockStoragePolicyProto, type HdfsBlockStoragePolicy } from '../protocol/storage-policy.js';
 import {
+  createHdfsErasureCodingPolicyDefinition,
   decodeHdfsErasureCodingPolicyProto,
+  encodeHdfsErasureCodingPolicyProto,
+  isHdfsReplicationPolicyName,
+  type HdfsAddErasureCodingPolicyResult,
   type HdfsErasureCodingPolicy,
+  type HdfsErasureCodingPolicyDefinition,
+  type HdfsErasureCodingTopologyResult,
 } from '../protocol/erasure-coding-policy.js';
 import {
   getHdfsStripedInternalBlockLength,
@@ -58,6 +118,8 @@ const defaultLeaseSoftLimitPeriodMs = 60_000;
 export interface HdfsNameNodeClientOptions extends Omit<HadoopRpcClientOptions, 'protocolName'> {
   readonly workingDirectory?: Path | string;
   readonly configuration?: HdfsConfiguration;
+  readonly failoverEndpoints?: readonly HdfsNameNodeRpcEndpoint[];
+  readonly nameserviceId?: string;
 }
 
 export interface HdfsCreateOptions {
@@ -82,16 +144,28 @@ export interface HdfsCreateOutputOptions extends HdfsCreateOptions {
 
 export interface HdfsAppendOptions {
   readonly rpcCall?: RpcCallOptions;
+  readonly newBlock?: boolean;
 }
+
+export interface HdfsAppendOutputOptions extends HdfsCreateOutputOptions, HdfsAppendOptions {}
 
 export interface HdfsAppendResult {
   readonly lastBlock?: HdfsLocatedBlock;
   readonly fileStatus?: FileStatus;
+  readonly fileEncryptionInfo?: HdfsFileEncryptionInfo;
 }
 
 export interface HdfsAddBlockOptions {
   readonly fileId?: number | bigint;
   readonly previousBlock?: HdfsLocatedBlock;
+}
+
+export interface HdfsAdditionalDatanodeOptions {
+  readonly existingNodes?: readonly HdfsDataNodeInfo[];
+  readonly existingStorageIds?: readonly string[];
+  readonly excludedNodes?: readonly HdfsDataNodeInfo[];
+  readonly numAdditionalNodes?: number;
+  readonly fileId?: number | bigint;
 }
 
 export interface HdfsAbandonBlockOptions {
@@ -101,6 +175,11 @@ export interface HdfsAbandonBlockOptions {
 export interface HdfsCompleteOptions {
   readonly fileId?: number | bigint;
   readonly lastBlock?: HdfsLocatedBlock;
+}
+
+export interface HdfsFsyncOptions {
+  readonly fileId?: number | bigint;
+  readonly lastBlockLength?: number | bigint;
 }
 
 export interface HdfsReadRangeOptions {
@@ -113,14 +192,17 @@ export interface HdfsReadRangeOptions {
 }
 
 interface HdfsReadSourceState {
+  readonly readEncryptedDataAsIs?: boolean;
   currentDataNodeUuid?: string;
   readonly preferredDataNodeByBlock: Map<string, string>;
   readonly recentBlockKeys: string[];
+  decryption?: { readonly info: HdfsFileEncryptionInfo; readonly key: Promise<Buffer> };
 }
 
 interface HdfsReadSession {
   readAt(offset: number | bigint, length: number | bigint): Promise<Buffer>;
   seekToNewSource(position: number | bigint): Promise<boolean>;
+  close(): Promise<void>;
 }
 
 interface ResolvedHdfsWriteOptions {
@@ -153,12 +235,35 @@ interface HdfsFileStatusWireValue {
   readonly replication: number;
   readonly blockSize: bigint;
   readonly flags: number;
+  readonly fileEncryptionInfo?: HdfsFileEncryptionInfo;
+  readonly locations?: HdfsLocatedBlocks;
 }
+
+export type HdfsWritableOutputStream = HdfsOutputStream | HdfsStripedOutputStream | HdfsEncryptedOutputStream;
 
 export interface HdfsDirectoryListing {
   readonly partialListing: readonly FileStatus[];
+  readonly locatedListing?: readonly HdfsLocatedFileStatus[];
   readonly remainingEntries: number;
   readonly lastName: Buffer;
+}
+
+export interface HdfsLocatedFileStatus {
+  readonly status: FileStatus;
+  readonly locations?: HdfsLocatedBlocks;
+}
+
+export interface HdfsBatchedListingEntry {
+  readonly parentIndex: number;
+  readonly partialListing: readonly FileStatus[];
+  readonly locatedListing?: readonly HdfsLocatedFileStatus[];
+  readonly exception?: { readonly className: string; readonly message?: string };
+}
+
+export interface HdfsBatchedListing {
+  readonly listings: readonly HdfsBatchedListingEntry[];
+  readonly hasMore: boolean;
+  readonly startAfter: Buffer;
 }
 
 export interface HdfsServerDefaults {
@@ -189,42 +294,115 @@ export interface HdfsSnapshottableDirectoryListingEntry {
   readonly parentPath: Path;
 }
 
-/** HDFS NameNode metadata operations over Hadoop RPC. */
+/** Transport for NameNode protocol-buffer operations. */
+export interface HdfsNameNodeTransport {
+  callProtobuf(
+    header: ProtobufRpcRequestHeader, request: Uint8Array, options?: RpcCallOptions,
+  ): Promise<{ readonly payload: Buffer }>;
+  close(): void;
+}
+
+export interface HdfsNameNodeLocalClientOptions {
+  readonly transport: HdfsNameNodeTransport;
+  readonly configuration: HdfsConfiguration;
+  readonly effectiveUser: string;
+  readonly tokenEndpoint: { readonly host: string; readonly port: number };
+  readonly workingDirectory?: Path;
+  readonly nameserviceId?: string;
+}
+
+/** HDFS NameNode metadata operations over a NameNode transport. */
 export class HdfsNameNodeClient {
-  readonly #rpc: HadoopRpcClient;
-  readonly #workingDirectory: Path;
+  readonly #rpc: HdfsNameNodeTransport;
+  #workingDirectory: Path;
   readonly #configuration: HdfsConfiguration;
   readonly #clientName: string;
+  readonly #effectiveUser: string;
+  readonly #tokenEndpoint: { readonly host: string; readonly port: number };
+  readonly #nameserviceId: string | undefined;
+  #keyProviderUri: Promise<string> | undefined;
+  #dataTransferProtection: Promise<HdfsDataTransferProtection | undefined> | undefined;
+  #dataTransferKey: Promise<HdfsDataTransferEncryptionKey> | undefined;
   #activeLeaseCount = 0;
   #leaseRenewalTimer: NodeJS.Timeout | undefined;
   #leaseRenewalInFlight = false;
 
   private constructor(
-    rpc: HadoopRpcClient,
+    rpc: HdfsNameNodeTransport,
     workingDirectory: Path,
     configuration: HdfsConfiguration,
     clientName: string,
+    effectiveUser: string,
+    tokenEndpoint: { readonly host: string; readonly port: number },
+    nameserviceId: string | undefined,
   ) {
     this.#rpc = rpc;
     this.#workingDirectory = workingDirectory;
     this.#configuration = configuration;
     this.#clientName = clientName;
+    this.#effectiveUser = effectiveUser;
+    this.#tokenEndpoint = tokenEndpoint;
+    this.#nameserviceId = nameserviceId;
+  }
+
+  /** Creates a client over an already authenticated local transport. */
+  static fromTransport(options: HdfsNameNodeLocalClientOptions): HdfsNameNodeClient {
+    const directory = options.workingDirectory === undefined
+      ? new Path(`/user/${options.effectiveUser}`) : toAbsoluteHdfsPath(options.workingDirectory);
+    return new HdfsNameNodeClient(
+      options.transport, directory, options.configuration, `HadoopTS_${process.pid}_${randomUUID()}`,
+      options.effectiveUser, options.tokenEndpoint, options.nameserviceId,
+    );
   }
 
   static async connect(options: HdfsNameNodeClientOptions): Promise<HdfsNameNodeClient> {
-    const { workingDirectory, configuration = new HdfsConfiguration(), ...rpcOptions } = options;
-    const rpc = await HadoopRpcClient.connect({
-      ...rpcOptions,
-      protocolName: CLIENT_NAMENODE_PROTOCOL_NAME,
-    });
-    const effectiveUser = rpcOptions.userInfo?.effectiveUser ?? getSystemUserInfo().username;
-    const defaultWorkingDirectory = new Path(`/user/${effectiveUser.split(/[\/@]/, 1)[0]}`);
-    const resolvedWorkingDirectory = workingDirectory === undefined
-      ? defaultWorkingDirectory
-      : toAbsoluteHdfsPath(workingDirectory);
-    const clientName = `HadoopTS_${process.pid}_${randomUUID()}`;
-    return new HdfsNameNodeClient(rpc, resolvedWorkingDirectory, configuration, clientName);
+    const {
+      workingDirectory,
+      configuration: configuredHdfsConfiguration,
+      failoverEndpoints,
+      nameserviceId,
+      ...rpcOptions
+    } = options;
+    const configuration = configuredHdfsConfiguration ?? new HdfsConfiguration();
+    let rpc: Pick<HadoopRpcClient, 'callProtobuf' | 'close' | 'effectiveUser'>;
+    if (failoverEndpoints !== undefined) {
+      if (nameserviceId === undefined) throw new RangeError('HDFS failover endpoints require a nameservice ID');
+      rpc = await HdfsNameNodeFailoverClient.connect({
+        endpoints: failoverEndpoints,
+        nameserviceId,
+        protocolName: CLIENT_NAMENODE_PROTOCOL_NAME,
+        configuration,
+        rpcOptions,
+      });
+    } else {
+      rpc = await HadoopRpcClient.connect({
+        ...rpcOptions,
+        configuration,
+        protocolName: CLIENT_NAMENODE_PROTOCOL_NAME,
+      });
+    }
+    try {
+      const principal = rpcOptions.userInfo?.effectiveUser ?? rpc.effectiveUser ?? getSystemUserInfo().username;
+      const mapUserName = createHadoopUserNameMapper(
+        configuration, isHadoopRpcSecurityEnabled(configuration), principal.match(/@([^@/]+)$/)?.[1],
+      );
+      const effectiveUser = mapUserName(principal);
+      const defaultWorkingDirectory = new Path(`/user/${effectiveUser}`);
+      const resolvedWorkingDirectory = workingDirectory === undefined
+        ? defaultWorkingDirectory
+        : toAbsoluteHdfsPath(workingDirectory);
+      const clientName = `HadoopTS_${process.pid}_${randomUUID()}`;
+      return new HdfsNameNodeClient(rpc, resolvedWorkingDirectory, configuration, clientName, effectiveUser,
+        { host: rpcOptions.host, port: rpcOptions.port }, nameserviceId);
+    } catch (error) {
+      rpc.close();
+      throw error;
+    }
   }
+
+  getEffectiveUser(): string { return this.#effectiveUser; }
+
+  setWorkingDirectory(path: Path): void { this.#workingDirectory = toAbsoluteHdfsPath(path); }
 
   close(): void {
     if (this.#leaseRenewalTimer !== undefined) clearInterval(this.#leaseRenewalTimer);
@@ -241,6 +419,200 @@ export class HdfsNameNodeClient {
       request,
       options,
     ).then((response) => decodeGetFileInfoResponse(response.payload, sourcePath));
+  }
+
+  async getLocatedFileInfo(
+    path: Path | string, needBlockToken = false, options: RpcCallOptions = {},
+  ): Promise<HdfsLocatedFileStatus | undefined> {
+    const sourcePath = this.#resolvePath(path);
+    const request = new ProtobufWriter().writeString(1, sourcePath.toString()).writeBool(2, needBlockToken).toBuffer();
+    const response = await this.#rpc.callProtobuf(createMethodHeader('getLocatedFileInfo'), request, options);
+    const reader = new ProtobufReader(response.payload);
+    let status: HdfsLocatedFileStatus | undefined;
+    for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+      if (field.fieldNumber === 1) status = toLocatedFileStatus(decodeHdfsFileStatus(reader.readMessage(field), sourcePath, false));
+      else reader.skipField(field);
+    }
+    return status;
+  }
+
+  async getStatus(options: RpcCallOptions = {}): Promise<FsStatus> {
+    const response = await this.#rpc.callProtobuf(createMethodHeader('getFsStats'), Buffer.alloc(0), options);
+    const reader = new ProtobufReader(response.payload);
+    let capacity: bigint | undefined;
+    let used: bigint | undefined;
+    let remaining: bigint | undefined;
+    for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+      if (field.fieldNumber === 1) capacity = BigInt.asIntN(64, reader.readUInt64(field));
+      else if (field.fieldNumber === 2) used = BigInt.asIntN(64, reader.readUInt64(field));
+      else if (field.fieldNumber === 3) remaining = BigInt.asIntN(64, reader.readUInt64(field));
+      else reader.skipField(field);
+    }
+    if (capacity === undefined || used === undefined || remaining === undefined) {
+      throw new IOException('GetFsStatsResponseProto is missing filesystem status fields');
+    }
+    return new FsStatus(capacity, used, remaining);
+  }
+
+  async getDatanodeReport(
+    type: HdfsDataNodeReportType = HdfsDataNodeReportType.ALL, options: RpcCallOptions = {},
+  ): Promise<readonly HdfsDataNodeReportInfo[]> {
+    const response = await this.#rpc.callProtobuf(createMethodHeader('getDatanodeReport'), encodeDataNodeReportRequest(type), options);
+    return decodeDataNodeReports(response.payload);
+  }
+
+  async getDatanodeStorageReport(
+    type: HdfsDataNodeReportType = HdfsDataNodeReportType.ALL, options: RpcCallOptions = {},
+  ): Promise<readonly HdfsDataNodeStorageReportInfo[]> {
+    const response = await this.#rpc.callProtobuf(
+      createMethodHeader('getDatanodeStorageReport'), encodeDataNodeReportRequest(type), options,
+    );
+    return decodeDataNodeStorageReports(response.payload);
+  }
+
+  async reportBadBlocks(blocks: readonly HdfsLocatedBlock[], options: RpcCallOptions = {}): Promise<void> {
+    if (blocks.length === 0) return;
+    const request = new ProtobufWriter();
+    for (const block of blocks) request.writeMessage(1, encodeLocatedBlockProto(block));
+    await this.#rpc.callProtobuf(createMethodHeader('reportBadBlocks'), request.toBuffer(), options);
+  }
+
+  async getFileChecksum(
+    path: Path | string,
+    length?: number | bigint,
+    options: RpcCallOptions = {},
+  ): Promise<FileChecksum | undefined> {
+    const source = this.#resolvePath(path);
+    const status = await this.getFileInfo(source, options);
+    if (status === undefined) throw new IOException(`HDFS path does not exist: ${source}`);
+    if (status.isDirectory()) throw new IOException(`HDFS path is a directory: ${source}`);
+    const requested = length === undefined ? status.getLen() : toNonNegativeBigInt(length, 'checksum length');
+    if (requested > 0x7fff_ffff_ffff_ffffn) throw new RangeError('Checksum length exceeds the signed 64-bit range');
+    const end = minBigInt(requested, status.getLen());
+    let page = await this.getBlockLocations(source, 0n, end, options);
+    if (page === undefined) throw new IOException(`NameNode returned no block locations for ${source}`);
+    if (page.underConstruction) throw new IOException(`Cannot checksum an HDFS file under construction: ${source}`);
+    let policy = page.erasureCodingPolicy;
+    if (status.isErasureCoded() && policy === undefined) policy = await this.getErasureCodingPolicy(source, options);
+    if (status.isErasureCoded() && policy === undefined) throw new IOException(`NameNode returned no erasure coding policy for ${source}`);
+    const blocks: HdfsLocatedBlock[] = [];
+    let offset = 0n;
+    while (offset < end) {
+      const candidates = [...page.blocks];
+      if (page.lastBlock !== undefined && !candidates.some((block) => block.blockId === page!.lastBlock!.blockId)) {
+        candidates.push(page.lastBlock);
+      }
+      candidates.sort((left, right) => left.fileOffset < right.fileOffset ? -1 : left.fileOffset > right.fileOffset ? 1 : 0);
+      const previous = offset;
+      for (const block of candidates) {
+        if (block.fileOffset !== offset || block.numBytes === 0n) continue;
+        blocks.push(block);
+        offset += minBigInt(block.numBytes, end - offset);
+        if (offset >= end) break;
+      }
+      if (offset === previous) throw new IOException(`HDFS checksum block map made no progress at ${offset}`);
+      if (offset < end) {
+        page = await this.getBlockLocations(source, offset, end - offset, options);
+        if (page === undefined || page.underConstruction) throw new IOException(`HDFS file changed while checksumming: ${source}`);
+      }
+    }
+    const configuredMode = this.#configuration.getTrimmed('dfs.checksum.combine.mode', 'MD5MD5CRC')!.toUpperCase();
+    if (configuredMode !== 'MD5MD5CRC' && configuredMode !== 'COMPOSITE_CRC') {
+      throw new RangeError(`Unknown HDFS checksum combine mode: ${configuredMode}`);
+    }
+    const mode: HdfsBlockChecksumMode = configuredMode === 'MD5MD5CRC' ? 'MD5CRC' : 'COMPOSITE_CRC';
+    const dataTransferProtection = await this.getDataTransferProtection(options);
+    const readOptions: HdfsBlockReadOptions = {
+      clientName: this.#clientName,
+      socketTimeoutMs: this.#configuration.getInt('dfs.client.socket-timeout', 60_000),
+      ...(dataTransferProtection === undefined ? {} : { dataTransferProtection }),
+    };
+    const useDataNodeHostname = this.#configuration.getBoolean('dfs.client.use.datanode.hostname', false);
+    return calculateHdfsFileChecksum(blocks, policy, end, mode, {
+      readOptions,
+      useDataNodeHostname,
+      readStripedRange: (block, stripePolicy, start, size) => (
+        readStripedBlockGroupRange(block, stripePolicy, start, size, readOptions, useDataNodeHostname)
+      ),
+    });
+  }
+
+  async createEncryptionZone(path: Path | string, keyName: string, options: RpcCallOptions = {}): Promise<void> {
+    if (keyName.length === 0) throw new RangeError('HDFS encryption zone key name must not be empty');
+    const request = new ProtobufWriter().writeString(1, this.#resolvePath(path).toString())
+      .writeString(2, keyName).toBuffer();
+    await this.#rpc.callProtobuf(createMethodHeader('createEncryptionZone'), request, options);
+  }
+
+  async reencryptEncryptionZone(
+    path: Path | string, action: HdfsReencryptAction, options: RpcCallOptions = {},
+  ): Promise<void> {
+    if (action !== HdfsReencryptAction.START && action !== HdfsReencryptAction.CANCEL) {
+      throw new RangeError(`Invalid HDFS re-encryption action: ${action}`);
+    }
+    const request = new ProtobufWriter().writeEnum(1, action)
+      .writeString(2, this.#resolvePath(path).toString()).toBuffer();
+    await this.#rpc.callProtobuf(createMethodHeader('reencryptEncryptionZone'), request, options);
+  }
+
+  async listReencryptionStatus(options: RpcCallOptions = {}): Promise<readonly HdfsZoneReencryptionStatus[]> {
+    const statuses: HdfsZoneReencryptionStatus[] = [];
+    let cursor = 0n;
+    while (true) {
+      const request = new ProtobufWriter().writeInt64(1, cursor).toBuffer();
+      const response = await this.#rpc.callProtobuf(createMethodHeader('listReencryptionStatus'), request, options);
+      const reader = new ProtobufReader(response.payload);
+      let hasMore: boolean | undefined;
+      const previous = cursor;
+      for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+        if (field.fieldNumber === 1) {
+          const status = decodeHdfsZoneReencryptionStatus(reader.readBytes(field));
+          if (status.id <= cursor) throw new IOException('HDFS re-encryption status is not ordered by zone ID');
+          statuses.push(status);
+          cursor = status.id;
+        } else if (field.fieldNumber === 2) hasMore = reader.readBool(field);
+        else reader.skipField(field);
+      }
+      if (hasMore === undefined) throw new IOException('ListReencryptionStatusResponseProto is missing hasMore');
+      if (!hasMore) return statuses;
+      if (cursor === previous) throw new IOException('HDFS re-encryption status listing made no progress');
+    }
+  }
+
+  async getEncryptionZoneForPath(path: Path | string, options: RpcCallOptions = {}): Promise<HdfsEncryptionZone | undefined> {
+    const request = new ProtobufWriter().writeString(1, this.#resolvePath(path).toString()).toBuffer();
+    const response = await this.#rpc.callProtobuf(createMethodHeader('getEZForPath'), request, options);
+    const reader = new ProtobufReader(response.payload);
+    let zone: HdfsEncryptionZone | undefined;
+    for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+      if (field.fieldNumber === 1) zone = decodeHdfsEncryptionZoneProto(reader.readBytes(field));
+      else reader.skipField(field);
+    }
+    return zone;
+  }
+
+  async getEncryptionZones(options: RpcCallOptions = {}): Promise<readonly HdfsEncryptionZone[]> {
+    const zones: HdfsEncryptionZone[] = [];
+    let cursor = 0n;
+    while (true) {
+      const request = new ProtobufWriter().writeInt64(1, cursor).toBuffer();
+      const response = await this.#rpc.callProtobuf(createMethodHeader('listEncryptionZones'), request, options);
+      const reader = new ProtobufReader(response.payload);
+      let hasMore: boolean | undefined;
+      const previous = cursor;
+      for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+        if (field.fieldNumber === 1) {
+          const zone = decodeHdfsEncryptionZoneProto(reader.readBytes(field));
+          if (zone.id <= cursor) throw new IOException('Encryption zone listing is not ordered by ID');
+          zones.push(zone);
+          cursor = zone.id;
+        } else if (field.fieldNumber === 2) hasMore = reader.readBool(field);
+        else reader.skipField(field);
+      }
+      if (hasMore === undefined) throw new IOException('ListEncryptionZonesResponseProto is missing hasMore');
+      if (!hasMore) return zones;
+      if (cursor === previous) throw new IOException('Encryption zone listing made no progress');
+    }
   }
 
   async getContentSummary(path: Path | string, options: RpcCallOptions = {}): Promise<ContentSummary> {
@@ -292,6 +664,11 @@ export class HdfsNameNodeClient {
     await this.#rpc.callProtobuf(createMethodHeader('unsetStoragePolicy'), request, options);
   }
 
+  async satisfyStoragePolicy(path: Path | string, options: RpcCallOptions = {}): Promise<void> {
+    const request = new ProtobufWriter().writeString(1, this.#resolvePath(path).toString()).toBuffer();
+    await this.#rpc.callProtobuf(createMethodHeader('satisfyStoragePolicy'), request, options);
+  }
+
   async getStoragePolicy(path: Path | string, options: RpcCallOptions = {}): Promise<HdfsBlockStoragePolicy> {
     const request = new ProtobufWriter().writeString(1, this.#resolvePath(path).toString()).toBuffer();
     const response = await this.#rpc.callProtobuf(createMethodHeader('getStoragePolicy'), request, options);
@@ -322,14 +699,12 @@ export class HdfsNameNodeClient {
 
   async setErasureCodingPolicy(
     path: Path | string,
-    policyName: string,
+    policyName: string | undefined,
     options: RpcCallOptions = {},
   ): Promise<void> {
-    const request = new ProtobufWriter()
-      .writeString(1, this.#resolvePath(path).toString())
-      .writeString(2, policyName)
-      .toBuffer();
-    await this.#rpc.callProtobuf(createMethodHeader('setErasureCodingPolicy'), request, options);
+    const request = new ProtobufWriter().writeString(1, this.#resolvePath(path).toString());
+    if (policyName !== undefined) request.writeString(2, policyName);
+    await this.#rpc.callProtobuf(createMethodHeader('setErasureCodingPolicy'), request.toBuffer(), options);
   }
 
   async unsetErasureCodingPolicy(path: Path | string, options: RpcCallOptions = {}): Promise<void> {
@@ -365,6 +740,109 @@ export class HdfsNameNodeClient {
       else reader.skipField(field);
     }
     return policies;
+  }
+
+  async addErasureCodingPolicies(
+    definitions: readonly HdfsErasureCodingPolicyDefinition[],
+    options: RpcCallOptions = {},
+  ): Promise<readonly HdfsAddErasureCodingPolicyResult[]> {
+    const request = new ProtobufWriter();
+    for (const definition of definitions) {
+      request.writeMessage(1, encodeHdfsErasureCodingPolicyProto(createHdfsErasureCodingPolicyDefinition(definition)));
+    }
+    const response = await this.#rpc.callProtobuf(createMethodHeader('addErasureCodingPolicies'), request.toBuffer(), options);
+    const reader = new ProtobufReader(response.payload);
+    const results: HdfsAddErasureCodingPolicyResult[] = [];
+    for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+      if (field.fieldNumber !== 1) { reader.skipField(field); continue; }
+      const entry = reader.readMessage(field);
+      let policyBytes: Buffer | undefined;
+      let succeed: boolean | undefined;
+      let errorMessage: string | undefined;
+      for (let tag = entry.nextField(); tag !== null; tag = entry.nextField()) {
+        if (tag.fieldNumber === 1) policyBytes = entry.readBytes(tag);
+        else if (tag.fieldNumber === 2) succeed = entry.readBool(tag);
+        else if (tag.fieldNumber === 3) errorMessage = entry.readString(tag);
+        else entry.skipField(tag);
+      }
+      if (policyBytes === undefined || succeed === undefined) throw new IOException('Invalid HDFS add erasure coding policy response');
+      const policy = decodeHdfsErasureCodingPolicyProto(policyBytes, { unassignedId: !succeed });
+      results.push({ policy, succeed, ...(errorMessage === undefined ? {} : { errorMessage }) });
+    }
+    if (results.length !== definitions.length) throw new IOException('HDFS add erasure coding policy response count does not match request');
+    return results;
+  }
+
+  async enableErasureCodingPolicy(name: string, options: RpcCallOptions = {}): Promise<void> {
+    await this.updateErasureCodingPolicy('enableErasureCodingPolicy', name, options);
+  }
+
+  async disableErasureCodingPolicy(name: string, options: RpcCallOptions = {}): Promise<void> {
+    await this.updateErasureCodingPolicy('disableErasureCodingPolicy', name, options);
+  }
+
+  async removeErasureCodingPolicy(name: string, options: RpcCallOptions = {}): Promise<void> {
+    await this.updateErasureCodingPolicy('removeErasureCodingPolicy', name, options);
+  }
+
+  private async updateErasureCodingPolicy(method: string, name: string, options: RpcCallOptions): Promise<void> {
+    if (name.length === 0) throw new RangeError('Erasure coding policy name is required');
+    await this.#rpc.callProtobuf(createMethodHeader(method), new ProtobufWriter().writeString(1, name).toBuffer(), options);
+  }
+
+  async getECTopologyResultForPolicies(
+    names: readonly string[] = [],
+    options: RpcCallOptions = {},
+  ): Promise<HdfsErasureCodingTopologyResult> {
+    const request = new ProtobufWriter();
+    for (const name of names) request.writeString(1, name);
+    const response = await this.#rpc.callProtobuf(createMethodHeader('getECTopologyResultForPolicies'), request.toBuffer(), options);
+    const reader = new ProtobufReader(response.payload);
+    let result: HdfsErasureCodingTopologyResult | undefined;
+    for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+      if (field.fieldNumber !== 1) { reader.skipField(field); continue; }
+      const entry = reader.readMessage(field);
+      let resultMessage: string | undefined;
+      let isSupported: boolean | undefined;
+      for (let tag = entry.nextField(); tag !== null; tag = entry.nextField()) {
+        if (tag.fieldNumber === 1) resultMessage = entry.readString(tag);
+        else if (tag.fieldNumber === 2) isSupported = entry.readBool(tag);
+        else entry.skipField(tag);
+      }
+      if (resultMessage === undefined || isSupported === undefined) throw new IOException('Invalid HDFS erasure coding topology result');
+      result = { resultMessage, isSupported };
+    }
+    if (result === undefined) throw new IOException('Missing HDFS erasure coding topology result');
+    return result;
+  }
+
+  async getErasureCodingCodecs(options: RpcCallOptions = {}): Promise<Readonly<Record<string, string>>> {
+    const response = await this.#rpc.callProtobuf(
+      createMethodHeader('getErasureCodingCodecs'),
+      Buffer.alloc(0),
+      options,
+    );
+    const reader = new ProtobufReader(response.payload);
+    const codecs = Object.create(null) as Record<string, string>;
+    for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+      if (field.fieldNumber !== 1) {
+        reader.skipField(field);
+        continue;
+      }
+      const codecReader = new ProtobufReader(reader.readBytes(field));
+      let name: string | undefined;
+      let coders: string | undefined;
+      for (let codecField = codecReader.nextField(); codecField !== null; codecField = codecReader.nextField()) {
+        if (codecField.fieldNumber === 1) name = codecReader.readString(codecField);
+        else if (codecField.fieldNumber === 2) coders = codecReader.readString(codecField);
+        else codecReader.skipField(codecField);
+      }
+      if (name === undefined || coders === undefined) {
+        throw new IOException('CodecProto is missing codec or coders');
+      }
+      codecs[name] = coders;
+    }
+    return Object.freeze(codecs);
   }
 
   async isFileClosed(path: Path | string, options: RpcCallOptions = {}): Promise<boolean> {
@@ -469,6 +947,116 @@ export class HdfsNameNodeClient {
     return decodeGetServerDefaultsResponse(response.payload);
   }
 
+  async getDelegationToken(renewer: string, options: RpcCallOptions = {}): Promise<HdfsDelegationToken | undefined> {
+    const request = new ProtobufWriter().writeString(1, renewer).toBuffer();
+    const response = await this.#rpc.callProtobuf(createMethodHeader('getDelegationToken'), request, options);
+    const reader = new ProtobufReader(response.payload);
+    let token: HdfsDelegationToken | undefined;
+    for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+      if (field.fieldNumber === 1) token = decodeHdfsDelegationToken(reader.readBytes(field));
+      else reader.skipField(field);
+    }
+    if (token === undefined) return undefined;
+    const service = await getHdfsTokenService(this.#tokenEndpoint, this.#nameserviceId, this.#configuration);
+    return { ...token, service };
+  }
+
+  async renewDelegationToken(token: HdfsDelegationToken, options: RpcCallOptions = {}): Promise<bigint> {
+    const request = new ProtobufWriter().writeMessage(1, encodeHdfsDelegationToken(token)).toBuffer();
+    const response = await this.#rpc.callProtobuf(createMethodHeader('renewDelegationToken'), request, options);
+    const reader = new ProtobufReader(response.payload);
+    let expiry: bigint | undefined;
+    for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+      if (field.fieldNumber === 1) expiry = reader.readUInt64(field);
+      else reader.skipField(field);
+    }
+    if (expiry === undefined) throw new IOException('NameNode returned no HDFS delegation token expiry');
+    return expiry;
+  }
+
+  async cancelDelegationToken(token: HdfsDelegationToken, options: RpcCallOptions = {}): Promise<void> {
+    const request = new ProtobufWriter().writeMessage(1, encodeHdfsDelegationToken(token)).toBuffer();
+    await this.#rpc.callProtobuf(createMethodHeader('cancelDelegationToken'), request, options);
+  }
+
+  async getDataTransferEncryptionKey(options: RpcCallOptions = {}): Promise<HdfsDataTransferEncryptionKey> {
+    const cached = this.#dataTransferKey;
+    if (cached !== undefined) {
+      const key = await cached;
+      if (key.expiryDate > BigInt(Date.now() + 1_000)) return key;
+      if (this.#dataTransferKey === cached) this.#dataTransferKey = undefined;
+    }
+    this.#dataTransferKey ??= this.fetchDataTransferEncryptionKey(options).catch((error: unknown) => {
+      this.#dataTransferKey = undefined;
+      throw error;
+    });
+    return this.#dataTransferKey;
+  }
+
+  async refreshDataTransferEncryptionKey(options: RpcCallOptions = {}): Promise<HdfsDataTransferEncryptionKey> {
+    this.#dataTransferKey = undefined;
+    return this.getDataTransferEncryptionKey(options);
+  }
+
+  private async fetchDataTransferEncryptionKey(options: RpcCallOptions): Promise<HdfsDataTransferEncryptionKey> {
+    const response = await this.#rpc.callProtobuf(createMethodHeader('getDataEncryptionKey'), Buffer.alloc(0), options);
+    const reader = new ProtobufReader(response.payload);
+    for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+      if (field.fieldNumber === 1) return decodeHdfsDataTransferEncryptionKey(reader.readBytes(field));
+      reader.skipField(field);
+    }
+    throw new IOException('NameNode returned no HDFS data transfer encryption key');
+  }
+
+  private getDataTransferProtection(options: RpcCallOptions = {}): Promise<HdfsDataTransferProtection | undefined> {
+    this.#dataTransferProtection ??= this.getServerDefaults(options).then((defaults) => (
+      resolveHdfsDataTransferProtection(
+        this.#configuration, defaults.encryptDataTransfer || this.#configuration.getBoolean('dfs.encrypt.data.transfer', false),
+        (refresh) => {
+          if (refresh) this.#dataTransferKey = undefined;
+          return this.getDataTransferEncryptionKey();
+        },
+      )
+    )).catch((error: unknown) => {
+      this.#dataTransferProtection = undefined;
+      throw error;
+    });
+    return this.#dataTransferProtection;
+  }
+
+  async getPreferredBlockSize(path: Path | string, options: RpcCallOptions = {}): Promise<bigint> {
+    const request = new ProtobufWriter().writeString(1, this.#resolvePath(path).toString()).toBuffer();
+    const response = await this.#rpc.callProtobuf(createMethodHeader('getPreferredBlockSize'), request, options);
+    return decodeRequiredLongResponse(response.payload, 'GetPreferredBlockSizeResponseProto', false);
+  }
+
+  async getEnclosingRoot(path: Path | string, options: RpcCallOptions = {}): Promise<Path> {
+    const request = new ProtobufWriter().writeString(1, this.#resolvePath(path).toString()).toBuffer();
+    const response = await this.#rpc.callProtobuf(createMethodHeader('getEnclosingRoot'), request, options);
+    const reader = new ProtobufReader(response.payload);
+    let root: string | undefined;
+    for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+      if (field.fieldNumber === 1) root = reader.readString(field);
+      else reader.skipField(field);
+    }
+    if (root === undefined) throw new IOException('GetEnclosingRootResponseProto is missing enclosingRootPath');
+    return new Path(root);
+  }
+
+  async getCurrentEditLogTxid(options: RpcCallOptions = {}): Promise<bigint> {
+    const response = await this.#rpc.callProtobuf(createMethodHeader('getCurrentEditLogTxid'), Buffer.alloc(0), options);
+    return decodeRequiredLongResponse(response.payload, 'GetCurrentEditLogTxidResponseProto', true);
+  }
+
+  async getHAServiceState(options: RpcCallOptions = {}): Promise<HdfsHaServiceState> {
+    const response = await this.#rpc.callProtobuf(createMethodHeader('getHAServiceState'), Buffer.alloc(0), options);
+    return decodeHaServiceStatus(response.payload);
+  }
+
+  async msync(options: RpcCallOptions = {}): Promise<void> {
+    await this.#rpc.callProtobuf(createMethodHeader('msync'), Buffer.alloc(0), options);
+  }
+
   async getBlockLocations(
     path: Path | string,
     offset: number | bigint,
@@ -490,15 +1078,22 @@ export class HdfsNameNodeClient {
   }
 
   /** @internal Creates the source state used by an opened HDFS input stream. */
-  createReadSession(path: Path | string): HdfsReadSession {
+  createReadSession(path: Path | string, options: { readonly readEncryptedDataAsIs?: boolean } = {}): HdfsReadSession {
     const sourcePath = this.#resolvePath(path);
     const sourceState: HdfsReadSourceState = {
+      ...(options.readEncryptedDataAsIs === undefined ? {} : { readEncryptedDataAsIs: options.readEncryptedDataAsIs }),
       preferredDataNodeByBlock: new Map(),
       recentBlockKeys: [],
     };
     return {
       readAt: (offset, length) => this.readRangeInternal(sourcePath, offset, length, {}, sourceState),
       seekToNewSource: (position) => this.seekToNewSourceInternal(sourcePath, position, sourceState),
+      close: async () => {
+        if (sourceState.decryption !== undefined) {
+          await sourceState.decryption.key.then((key) => key.fill(0), () => undefined);
+          delete sourceState.decryption;
+        }
+      },
     };
   }
 
@@ -509,6 +1104,66 @@ export class HdfsNameNodeClient {
     options: HdfsReadRangeOptions = {},
   ): Promise<Buffer> {
     return this.readRangeInternal(path, offset, length, options);
+  }
+
+  async getVisibleFileLength(path: Path | string, options: HdfsReadRangeOptions = {}): Promise<bigint> {
+    const located = await this.getBlockLocations(path, 0n, 0n, options.rpcCall);
+    if (located === undefined) throw new IOException(`NameNode returned no block locations for ${path}`);
+    return (await this.resolveVisibleBlocks(located, options)).fileLength;
+  }
+
+  private async resolveVisibleBlocks(
+    located: HdfsLocatedBlocks, options: HdfsReadRangeOptions,
+  ): Promise<{ readonly fileLength: bigint; readonly lastBlock?: HdfsLocatedBlock }> {
+    const last = located.lastBlock;
+    if (!located.underConstruction || located.isLastBlockComplete || last === undefined
+      || located.erasureCodingPolicy !== undefined) {
+      return { fileLength: located.fileLength, ...(last === undefined ? {} : { lastBlock: last }) };
+    }
+    if (last.locations.length === 0 && last.numBytes === 0n) return { fileLength: located.fileLength, lastBlock: last };
+    const errors: Error[] = [];
+    let missing = 0;
+    for (const location of last.locations) {
+      let rpc: HadoopRpcClient | undefined;
+      try {
+        const useHostname = options.useDataNodeHostname
+          ?? this.#configuration.getBoolean('dfs.client.use.datanode.hostname', false);
+        rpc = await HadoopRpcClient.connect({
+          host: useHostname ? location.hostName : location.ipAddress,
+          port: location.ipcPort,
+          protocolName: CLIENT_DATANODE_PROTOCOL_NAME,
+          configuration: this.#configuration,
+          ...(last.blockToken.identifier.byteLength === 0 ? {} : {
+            token: { identifier: last.blockToken.identifier, password: last.blockToken.password },
+          }),
+          connectTimeoutMs: options.dataNodeConnectTimeoutMs ?? 20_000,
+          requestTimeoutMs: options.dataNodeSocketTimeoutMs
+            ?? this.#configuration.getInt('dfs.client.socket-timeout', 60_000),
+        });
+        const request = new ProtobufWriter().writeMessage(1, encodeExtendedBlock(last)).toBuffer();
+        const response = await rpc.callProtobuf(createClientDatanodeMethodHeader('getReplicaVisibleLength'), request);
+        const reader = new ProtobufReader(response.payload);
+        let length: bigint | undefined;
+        for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+          if (field.fieldNumber === 1) length = BigInt.asIntN(64, reader.readUInt64(field));
+          else reader.skipField(field);
+        }
+        if (length === undefined || length < 0n) throw new IOException('DataNode returned no visible block length');
+        return { fileLength: located.fileLength + length, lastBlock: { ...last, numBytes: length } };
+      } catch (error) {
+        if (error instanceof RemoteRpcException
+          && error.remoteClassName.endsWith('.ReplicaNotFoundException')) missing += 1;
+        errors.push(error instanceof Error ? error : new IOException(String(error)));
+      } finally {
+        rpc?.close();
+      }
+    }
+    if (missing > 0 && missing === last.locations.length) {
+      return { fileLength: located.fileLength, lastBlock: { ...last, numBytes: 0n } };
+    }
+    throw new IOException(`Could not read the visible length of HDFS block ${last.blockId}`, {
+      cause: new AggregateError(errors),
+    });
   }
 
   private async readRangeInternal(
@@ -524,18 +1179,28 @@ export class HdfsNameNodeClient {
     const fileStatus = await this.getFileInfo(sourcePath, options.rpcCall);
     if (fileStatus === undefined) throw new IOException(`HDFS path does not exist: ${sourcePath}`);
     if (fileStatus.isDirectory()) throw new IOException(`HDFS path is a directory: ${sourcePath}`);
-    if (fileStatus.isEncrypted()) throw new IOException(`HDFS range reads for encrypted files are not available: ${sourcePath}`);
-    if (start >= fileStatus.getLen()) return Buffer.alloc(0);
-
-    const available = fileStatus.getLen() - start;
+    if (requestedLength === 0n) return Buffer.alloc(0);
+    const maximumLocationLength = BigInt(bufferConstants.MAX_LENGTH);
+    const locationLength = requestedLength === undefined || requestedLength > maximumLocationLength
+      ? maximumLocationLength : requestedLength;
+    const locatedBlocks = await this.getBlockLocations(sourcePath, start, locationLength, options.rpcCall);
+    if (locatedBlocks === undefined) throw new IOException(`NameNode returned no block locations for ${sourcePath}`);
+    const raw = isRawHdfsPath(sourcePath) || sourceState?.readEncryptedDataAsIs === true;
+    const encryptionInfo = raw ? undefined : locatedBlocks.fileEncryptionInfo;
+    if ((!raw && fileStatus.isEncrypted() && encryptionInfo === undefined)
+      || (sourceState?.decryption !== undefined && (encryptionInfo === undefined
+        || !sameHdfsFileEncryptionInfo(sourceState.decryption.info, encryptionInfo)))) {
+      throw new IOException(`HDFS encryption metadata is missing or changed for ${sourcePath}`);
+    }
+    const visible = await this.resolveVisibleBlocks(locatedBlocks, options);
+    if (start >= visible.fileLength) return Buffer.alloc(0);
+    const available = visible.fileLength - start;
     const readLength = requestedLength === undefined || requestedLength > available ? available : requestedLength;
     if (readLength > BigInt(bufferConstants.MAX_LENGTH)) {
       throw new RangeError(`HDFS range read exceeds the Node buffer limit: ${readLength}`);
     }
     if (readLength === 0n) return Buffer.alloc(0);
 
-    const locatedBlocks = await this.getBlockLocations(sourcePath, start, readLength, options.rpcCall);
-    if (locatedBlocks === undefined) throw new IOException(`NameNode returned no block locations for ${sourcePath}`);
     let erasureCodingPolicy = locatedBlocks.erasureCodingPolicy;
     if (fileStatus.isErasureCoded() && erasureCodingPolicy === undefined) {
       erasureCodingPolicy = await this.getErasureCodingPolicy(sourcePath, options.rpcCall);
@@ -544,22 +1209,37 @@ export class HdfsNameNodeClient {
       throw new IOException(`NameNode returned no erasure coding policy for ${sourcePath}`);
     }
     const end = start + readLength;
-    const blocks = [...locatedBlocks.blocks];
-    if (locatedBlocks.lastBlock !== undefined && !blocks.some((block) => (
-      block.blockPoolId === locatedBlocks.lastBlock!.blockPoolId
-      && block.blockId === locatedBlocks.lastBlock!.blockId
-      && block.generationStamp === locatedBlocks.lastBlock!.generationStamp
+    const blocks = locatedBlocks.blocks.map((block) => visible.lastBlock !== undefined
+      && block.blockId === visible.lastBlock.blockId && block.generationStamp === visible.lastBlock.generationStamp
+      ? visible.lastBlock : block);
+    if (visible.lastBlock !== undefined && !blocks.some((block) => (
+      block.blockPoolId === visible.lastBlock!.blockPoolId
+      && block.blockId === visible.lastBlock!.blockId
+      && block.generationStamp === visible.lastBlock!.generationStamp
     ))) {
-      blocks.push(locatedBlocks.lastBlock);
+      blocks.push(visible.lastBlock);
     }
     blocks.sort((left, right) => left.fileOffset < right.fileOffset ? -1 : left.fileOffset > right.fileOffset ? 1 : 0);
 
+    const dataTransferProtection = await this.getDataTransferProtection(options.rpcCall);
     const blockReadOptions = {
       clientName: this.#clientName,
+      ...(dataTransferProtection === undefined ? {} : { dataTransferProtection }),
       ...(options.verifyChecksum === undefined ? {} : { verifyChecksum: options.verifyChecksum }),
       ...(options.dataNodeConnectTimeoutMs === undefined ? {} : { connectTimeoutMs: options.dataNodeConnectTimeoutMs }),
       ...(options.dataNodeSocketTimeoutMs === undefined ? {} : { socketTimeoutMs: options.dataNodeSocketTimeoutMs }),
       ...(options.maximumPacketSize === undefined ? {} : { maximumPacketSize: options.maximumPacketSize }),
+    };
+    const reportedCorruption = new Set<string>();
+    const reportCorruption: HdfsCorruptionReporter = async (badBlocks) => {
+      const fresh = badBlocks.filter((block) => !reportedCorruption.has(`${getReadBlockKey(block)}:${block.locations[0]?.datanodeUuid}`));
+      if (fresh.length === 0) return;
+      try {
+        await this.reportBadBlocks(fresh, options.rpcCall);
+        for (const block of fresh) reportedCorruption.add(`${getReadBlockKey(block)}:${block.locations[0]?.datanodeUuid}`);
+      } catch {
+        // Reporting a failed replica must not prevent a successful read.
+      }
     };
     const output: Buffer[] = [];
     let nextFileOffset = start;
@@ -582,6 +1262,7 @@ export class HdfsNameNodeClient {
           blockReadOptions,
           options.useDataNodeHostname === true,
           sourceState,
+          reportCorruption,
         )
         : await readStripedBlockGroupRange(
           block,
@@ -591,13 +1272,60 @@ export class HdfsNameNodeClient {
           blockReadOptions,
           options.useDataNodeHostname === true,
           sourceState,
+          reportCorruption,
         );
       output.push(blockBytes);
       nextFileOffset = effectiveStart + rangeLength;
       if (nextFileOffset >= end) break;
     }
     if (nextFileOffset < end) throw new IOException(`HDFS block map ended at file offset ${nextFileOffset}, before ${end}`);
-    return Buffer.concat(output, Number(readLength));
+    const bytes = Buffer.concat(output, Number(readLength));
+    if (encryptionInfo === undefined) return bytes;
+    let key: Buffer;
+    if (sourceState === undefined) {
+      key = await this.getDataEncryptionKey(encryptionInfo, options.rpcCall);
+    } else {
+      sourceState.decryption ??= { info: encryptionInfo, key: this.getDataEncryptionKey(encryptionInfo, options.rpcCall) };
+      key = await sourceState.decryption.key;
+    }
+    try {
+      return transformHdfsCtrRange(bytes, start, encryptionInfo, key);
+    } finally {
+      if (sourceState === undefined) key.fill(0);
+    }
+  }
+
+  private async getDataEncryptionKey(info: HdfsFileEncryptionInfo, options: RpcCallOptions = {}): Promise<Buffer> {
+    this.#keyProviderUri ??= this.discoverKeyProviderUri(options).catch((error: unknown) => {
+      this.#keyProviderUri = undefined;
+      throw error;
+    });
+    return decryptHdfsDataEncryptionKey(info, await this.#keyProviderUri, this.#configuration, this.#effectiveUser);
+  }
+
+  private async discoverKeyProviderUri(options: RpcCallOptions): Promise<string> {
+    const configured = this.#configuration.getTrimmed('hadoop.security.key.provider.path');
+    if (!this.#configuration.getBoolean('dfs.client.ignore.namenode.default.kms.uri', false)) {
+      const advertised = (await this.getServerDefaults(options)).keyProviderUri?.trim();
+      if (advertised !== undefined && advertised.length > 0) return advertised;
+    }
+    if (configured === undefined || configured.length === 0) {
+      throw new IOException('Encrypted HDFS files require a configured or advertised KMS URI');
+    }
+    return configured;
+  }
+
+  private async createFileCipher(
+    path: Path, offset: bigint, options: RpcCallOptions, suppliedInfo?: HdfsFileEncryptionInfo,
+  ): Promise<Cipheriv> {
+    const info = suppliedInfo ?? (await this.getBlockLocations(path, 0n, 0n, options))?.fileEncryptionInfo;
+    if (info === undefined) throw new IOException(`NameNode returned no encryption metadata for ${path}`);
+    const key = await this.getDataEncryptionKey(info, options);
+    try {
+      return createHdfsCtrCipher(info, key, offset);
+    } finally {
+      key.fill(0);
+    }
   }
 
   private async seekToNewSourceInternal(
@@ -609,19 +1337,21 @@ export class HdfsNameNodeClient {
     const fileStatus = await this.getFileInfo(path);
     if (fileStatus === undefined) throw new IOException(`HDFS path does not exist: ${path}`);
     if (fileStatus.isDirectory()) throw new IOException(`HDFS path is a directory: ${path}`);
-    if (target >= fileStatus.getLen()) {
-      throw new IOException(`Cannot seek to a new source at or beyond end of file: ${target}`);
-    }
-
     const locatedBlocks = await this.getBlockLocations(path, target, 1n);
     if (locatedBlocks === undefined) throw new IOException(`NameNode returned no block locations for ${path}`);
-    const blocks = [...locatedBlocks.blocks];
-    if (locatedBlocks.lastBlock !== undefined && !blocks.some((block) => (
-      block.blockPoolId === locatedBlocks.lastBlock!.blockPoolId
-      && block.blockId === locatedBlocks.lastBlock!.blockId
-      && block.generationStamp === locatedBlocks.lastBlock!.generationStamp
+    const visible = await this.resolveVisibleBlocks(locatedBlocks, {});
+    if (target >= visible.fileLength) {
+      throw new IOException(`Cannot seek to a new source at or beyond end of file: ${target}`);
+    }
+    const blocks = locatedBlocks.blocks.map((block) => visible.lastBlock !== undefined
+      && block.blockId === visible.lastBlock.blockId && block.generationStamp === visible.lastBlock.generationStamp
+      ? visible.lastBlock : block);
+    if (visible.lastBlock !== undefined && !blocks.some((block) => (
+      block.blockPoolId === visible.lastBlock!.blockPoolId
+      && block.blockId === visible.lastBlock!.blockId
+      && block.generationStamp === visible.lastBlock!.generationStamp
     ))) {
-      blocks.push(locatedBlocks.lastBlock);
+      blocks.push(visible.lastBlock);
     }
     const block = blocks.find((candidate) => (
       candidate.fileOffset <= target && target < candidate.fileOffset + candidate.numBytes
@@ -656,7 +1386,52 @@ export class HdfsNameNodeClient {
       request,
       options,
     );
-    return decodeGetListingResponse(response.payload, sourcePath);
+    return decodeGetListingResponse(response.payload, sourcePath, needLocation);
+  }
+
+  async getBatchedListing(
+    paths: readonly (Path | string)[],
+    startAfter: Uint8Array = Buffer.alloc(0),
+    needLocation = false,
+    options: RpcCallOptions = {},
+  ): Promise<HdfsBatchedListing> {
+    const sourcePaths = paths.map((path) => this.#resolvePath(path));
+    const request = new ProtobufWriter();
+    for (const path of sourcePaths) request.writeString(1, path.toString());
+    request.writeBytes(2, startAfter).writeBool(3, needLocation);
+    const response = await this.#rpc.callProtobuf(createMethodHeader('getBatchedListing'), request.toBuffer(), options);
+    return decodeBatchedListingResponse(response.payload, sourcePaths, needLocation);
+  }
+
+  async *listBatchedStatus(
+    paths: readonly (Path | string)[], needLocation = false, options: RpcCallOptions = {},
+  ): AsyncGenerator<HdfsBatchedListingEntry> {
+    const sourcePaths = paths.map((path) => this.#resolvePath(path));
+    let startAfter: Uint8Array = Buffer.alloc(0);
+    while (true) {
+      const page = await this.getBatchedListing(sourcePaths, startAfter, needLocation, options);
+      for (const listing of page.listings) yield listing;
+      if (!page.hasMore) return;
+      if (page.startAfter.length === 0 || page.startAfter.equals(Buffer.from(startAfter))) {
+        throw new IOException('HDFS batched listing did not advance its pagination cursor');
+      }
+      startAfter = page.startAfter;
+    }
+  }
+
+  async *listLocatedStatus(path: Path | string, options: RpcCallOptions = {}): AsyncGenerator<HdfsLocatedFileStatus> {
+    const sourcePath = this.#resolvePath(path);
+    let startAfter: Uint8Array = Buffer.alloc(0);
+    while (true) {
+      const listing = await this.getListing(sourcePath, startAfter, true, options);
+      if (listing === undefined) throw new IOException(`HDFS path does not exist: ${sourcePath}`);
+      for (const status of listing.locatedListing ?? []) yield status;
+      if (listing.remainingEntries === 0) return;
+      if (listing.lastName.byteLength === 0 || Buffer.from(listing.lastName).equals(Buffer.from(startAfter))) {
+        throw new IOException('HDFS located listing did not advance its pagination cursor');
+      }
+      startAfter = listing.lastName;
+    }
   }
 
   async listStatus(path: Path | string, options: RpcCallOptions = {}): Promise<FileStatus[] | undefined> {
@@ -756,6 +1531,33 @@ export class HdfsNameNodeClient {
     return decodeSnapshotListingResponse(response.payload, snapshotRoot);
   }
 
+  async getSnapshotDiffReport(
+    path: Path | string, from: string, to: string, options: RpcCallOptions = {},
+  ): Promise<HdfsSnapshotDiffReport> {
+    const root = this.#resolvePath(path);
+    const withoutListing = async (): Promise<HdfsSnapshotDiffReport> => {
+      const request = new ProtobufWriter().writeString(1, root.toString())
+        .writeString(2, from).writeString(3, to).toBuffer();
+      const response = await this.#rpc.callProtobuf(createMethodHeader('getSnapshotDiffReport'), request, options);
+      return decodeSnapshotDiffReportResponse(response.payload);
+    };
+    return collectSnapshotDiffReport(root.toString(), from, to, withoutListing,
+      (cursor) => this.getSnapshotDiffReportListing(root, from, to, cursor, options),
+      (error) => error instanceof RemoteRpcException && (error.errorDetail === RpcErrorCodeProto.ERROR_NO_SUCH_METHOD
+        || error.remoteClassName.endsWith('RpcNoSuchMethodException')
+        || error.remoteClassName.endsWith('UnsupportedOperationException')));
+  }
+
+  async getSnapshotDiffReportListing(
+    path: Path | string, from: string, to: string,
+    cursor: HdfsSnapshotDiffCursor = { startPath: Buffer.alloc(0), index: -1 }, options: RpcCallOptions = {},
+  ): Promise<HdfsSnapshotDiffListing> {
+    const request = new ProtobufWriter().writeString(1, this.#resolvePath(path).toString())
+      .writeString(2, from).writeString(3, to).writeMessage(4, encodeSnapshotDiffCursor(cursor)).toBuffer();
+    const response = await this.#rpc.callProtobuf(createMethodHeader('getSnapshotDiffReportListing'), request, options);
+    return decodeSnapshotDiffListingResponse(response.payload);
+  }
+
   async getSnapshottableDirectoryListing(
     options: RpcCallOptions = {},
   ): Promise<readonly HdfsSnapshottableDirectoryListingEntry[]> {
@@ -824,6 +1626,13 @@ export class HdfsNameNodeClient {
   }
 
   async create(path: Path | string, options: HdfsCreateOptions = {}): Promise<FileStatus | undefined> {
+    const status = await this.createWithStatus(path, options);
+    return status === undefined ? undefined : toFileStatus(status);
+  }
+
+  private async createWithStatus(
+    path: Path | string, options: HdfsCreateOptions,
+  ): Promise<HdfsFileStatusWireValue | undefined> {
     const sourcePath = this.#resolvePath(path);
     const permission = (options.permission ?? FsPermission.getFileDefault())
       .applyUMask(FsPermission.getUMask(this.#configuration));
@@ -846,60 +1655,103 @@ export class HdfsNameNodeClient {
       .writeUInt32(4, createFlag)
       .writeBool(5, options.createParent ?? true)
       .writeUInt32(6, replication)
-      .writeUInt64(7, blockSize);
+      .writeUInt64(7, blockSize)
+      .writeEnum(8, 2);
     const unmaskedPermission = permission.getUnmasked();
     if (unmaskedPermission !== undefined) request.writeMessage(9, encodeFsPermission(unmaskedPermission));
     if (options.erasureCodingPolicy !== undefined) request.writeString(10, options.erasureCodingPolicy);
     if (options.storagePolicy !== undefined) request.writeString(11, options.storagePolicy);
     const response = await this.#rpc.callProtobuf(createMethodHeader('create'), request.toBuffer(), options.rpcCall);
-    return decodeGetFileInfoResponse(response.payload, sourcePath);
+    return decodeGetFileInfoWireResponse(response.payload, sourcePath);
   }
 
   async createOutputStream(
     path: Path | string,
     options: HdfsCreateOutputOptions = {},
-  ): Promise<HdfsOutputStream | HdfsStripedOutputStream> {
+  ): Promise<HdfsWritableOutputStream> {
     const sourcePath = this.#resolvePath(path);
     const settings = resolveHdfsWriteOptions(this.#configuration, this.#clientName, options);
-    const fileStatus = await this.create(sourcePath, options);
-    return this.createOutputStreamForStatus(sourcePath, fileStatus, options, settings);
+    const created = await this.createWithStatus(sourcePath, options);
+    const fileStatus = created === undefined
+      ? await this.getFileInfo(sourcePath, options.rpcCall) : toFileStatus(created);
+    if (fileStatus === undefined) throw new IOException(`NameNode returned no status for the created file ${sourcePath}`);
+    let cipher: Cipheriv | undefined;
+    try {
+      if (!isRawHdfsPath(sourcePath) && fileStatus.isEncrypted()) {
+        cipher = await this.createFileCipher(sourcePath, 0n, options.rpcCall ?? {}, created?.fileEncryptionInfo);
+      }
+      const output = await this.createOutputStreamForStatus(sourcePath, fileStatus, options, settings);
+      return cipher === undefined ? output : new HdfsEncryptedOutputStream(output, cipher);
+    } catch (error) {
+      cipher?.final();
+      try {
+        if (!await this.complete(sourcePath, { fileId: fileStatus.getFileId() }, options.rpcCall)) {
+          throw new IOException('NameNode did not release the empty file');
+        }
+      } catch (cleanupError) {
+        throw new IOException('HDFS create initialization failed and the empty file could not be closed', {
+          cause: new AggregateError([error, cleanupError]),
+        });
+      }
+      throw error;
+    }
   }
 
   async appendOutputStream(
     path: Path | string,
-    options: HdfsCreateOutputOptions = {},
-  ): Promise<HdfsOutputStream | HdfsStripedOutputStream> {
+    options: HdfsAppendOutputOptions = {},
+  ): Promise<HdfsWritableOutputStream> {
     const sourcePath = this.#resolvePath(path);
     const settings = resolveHdfsWriteOptions(this.#configuration, this.#clientName, options);
     const rpcOptions = options.rpcCall ?? {};
     const currentStatus = await this.getFileInfo(sourcePath, rpcOptions);
     if (currentStatus === undefined) throw new IOException(`HDFS path does not exist: ${sourcePath}`);
     if (currentStatus.isDirectory()) throw new IOException(`HDFS path is a directory: ${sourcePath}`);
-    if (currentStatus.isEncrypted()) {
-      throw new IOException(`HDFS append is unavailable for encrypted files: ${sourcePath}`);
+    const newBlock = options.newBlock ?? currentStatus.isErasureCoded();
+    if (currentStatus.isErasureCoded() && !newBlock) {
+      throw new IOException(`HDFS append to an erasure-coded file requires a new block group: ${sourcePath}`);
     }
-    const result = await this.append(sourcePath, { rpcCall: rpcOptions });
-    const fileStatus = result.fileStatus ?? await this.getFileInfo(sourcePath, rpcOptions);
-    if (fileStatus === undefined) throw new IOException(`HDFS path does not exist: ${sourcePath}`);
-    if (fileStatus.isDirectory()) throw new IOException(`HDFS path is a directory: ${sourcePath}`);
-    let previousBlock = result.lastBlock;
-    if (previousBlock === undefined && fileStatus.getLen() > 0n) {
-      const locatedBlocks = await this.getBlockLocations(
-        sourcePath,
-        fileStatus.getLen() - 1n,
-        1n,
-        rpcOptions,
+    const result = await this.append(sourcePath, { rpcCall: rpcOptions, newBlock });
+    let fileStatus = result.fileStatus;
+    let cipher: Cipheriv | undefined;
+    try {
+      fileStatus ??= await this.getFileInfo(sourcePath, rpcOptions);
+      if (fileStatus === undefined || fileStatus.isDirectory()) {
+        throw new IOException(`NameNode returned no regular file status for ${sourcePath}`);
+      }
+      if (fileStatus.isErasureCoded() && !newBlock) {
+        throw new IOException(`HDFS append to an erasure-coded file requires a new block group: ${sourcePath}`);
+      }
+      if (!isRawHdfsPath(sourcePath) && (fileStatus.isEncrypted() || result.fileEncryptionInfo !== undefined)) {
+        cipher = await this.createFileCipher(sourcePath, fileStatus.getLen(), rpcOptions, result.fileEncryptionInfo);
+      }
+      let previousBlock = result.lastBlock;
+      if (previousBlock === undefined && fileStatus.getLen() > 0n) {
+        const locatedBlocks = await this.getBlockLocations(sourcePath, fileStatus.getLen() - 1n, 1n, rpcOptions);
+        previousBlock = locatedBlocks?.lastBlock ?? locatedBlocks?.blocks.at(-1);
+        if (previousBlock === undefined) throw new IOException(`NameNode returned no last block for ${sourcePath}`);
+      }
+      const output = await this.createOutputStreamForStatus(
+        sourcePath, fileStatus, options, settings, fileStatus.getLen(), previousBlock,
+        !newBlock && result.lastBlock !== undefined
+          && result.lastBlock.numBytes < fileStatus.getBlockSize() ? result.lastBlock : undefined,
       );
-      previousBlock = locatedBlocks?.lastBlock ?? locatedBlocks?.blocks.at(-1);
+      return cipher === undefined ? output : new HdfsEncryptedOutputStream(output, cipher);
+    } catch (error) {
+      cipher?.final();
+      try {
+        const completed = await this.complete(sourcePath, {
+          fileId: fileStatus?.getFileId() ?? 0n,
+          ...(result.lastBlock === undefined ? {} : { lastBlock: result.lastBlock }),
+        }, rpcOptions);
+        if (!completed) throw new IOException('NameNode did not release the appended file');
+      } catch (cleanupError) {
+        throw new IOException('HDFS append initialization failed and the file could not be closed', {
+          cause: new AggregateError([error, cleanupError]),
+        });
+      }
+      throw error;
     }
-    return this.createOutputStreamForStatus(
-      sourcePath,
-      fileStatus,
-      options,
-      settings,
-      fileStatus.getLen(),
-      previousBlock,
-    );
   }
 
   async append(path: Path | string, options: HdfsAppendOptions = {}): Promise<HdfsAppendResult> {
@@ -907,7 +1759,7 @@ export class HdfsNameNodeClient {
     const request = new ProtobufWriter()
       .writeString(1, sourcePath.toString())
       .writeString(2, this.#clientName)
-      .writeUInt32(3, 0x04 | 0x20)
+      .writeUInt32(3, 0x04 | (options.newBlock === true ? 0x20 : 0))
       .toBuffer();
     const response = await this.#rpc.callProtobuf(
       createMethodHeader('append'),
@@ -917,17 +1769,93 @@ export class HdfsNameNodeClient {
     const reader = new ProtobufReader(response.payload);
     let lastBlock: HdfsLocatedBlock | undefined;
     let fileStatus: FileStatus | undefined;
+    let fileEncryptionInfo: HdfsFileEncryptionInfo | undefined;
     let field: ReturnType<ProtobufReader['nextField']>;
     while ((field = reader.nextField()) !== null) {
       if (field.fieldNumber === 1) lastBlock = decodeLocatedBlock(reader.readBytes(field));
       else if (field.fieldNumber === 2) {
-        fileStatus = toFileStatus(decodeHdfsFileStatus(reader.readMessage(field), sourcePath, false));
+        const status = decodeHdfsFileStatus(reader.readMessage(field), sourcePath, false);
+        fileStatus = toFileStatus(status);
+        fileEncryptionInfo = status.fileEncryptionInfo;
       } else reader.skipField(field);
     }
     return {
       ...(lastBlock === undefined ? {} : { lastBlock }),
       ...(fileStatus === undefined ? {} : { fileStatus }),
+      ...(fileEncryptionInfo === undefined ? {} : { fileEncryptionInfo }),
     };
+  }
+
+  async getAdditionalDatanode(
+    path: Path | string,
+    block: HdfsLocatedBlock,
+    options: HdfsAdditionalDatanodeOptions = {},
+    rpcOptions: RpcCallOptions = {},
+  ): Promise<HdfsLocatedBlock> {
+    const nodes = options.existingNodes ?? block.locations;
+    const storageIds = options.existingStorageIds ?? nodes.map((node) => {
+      const index = block.locations.findIndex((location) => location.datanodeUuid === node.datanodeUuid);
+      const storageId = block.storageIds[index];
+      if (storageId === undefined) throw new IOException(`HDFS pipeline storage is missing for ${node.datanodeUuid}`);
+      return storageId;
+    });
+    const count = options.numAdditionalNodes ?? 1;
+    if (!Number.isSafeInteger(count) || count < 0 || count > 0x7fffffff || storageIds.length !== nodes.length
+      || new Set(nodes.map((node) => node.datanodeUuid)).size !== nodes.length) {
+      throw new RangeError('Invalid HDFS additional DataNode request');
+    }
+    const request = new ProtobufWriter().writeString(1, this.#resolvePath(path).toString())
+      .writeMessage(2, encodeExtendedBlock(block));
+    for (const node of nodes) request.writeMessage(3, encodeDatanodeInfo(node));
+    for (const node of options.excludedNodes ?? []) request.writeMessage(4, encodeDatanodeInfo(node));
+    request.writeUInt32(5, count).writeString(6, this.#clientName);
+    for (const storageId of storageIds) request.writeString(7, storageId);
+    request.writeUInt64(8, toNonNegativeBigInt(options.fileId ?? 0n, 'file ID'));
+    const response = await this.#rpc.callProtobuf(createMethodHeader('getAdditionalDatanode'), request.toBuffer(), rpcOptions);
+    const reader = new ProtobufReader(response.payload);
+    let result: HdfsLocatedBlock | undefined;
+    for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+      if (field.fieldNumber === 1) result = decodeLocatedBlock(reader.readBytes(field));
+      else reader.skipField(field);
+    }
+    if (result === undefined || result.blockPoolId !== block.blockPoolId || result.blockId !== block.blockId) {
+      throw new IOException('NameNode returned an invalid HDFS pipeline block');
+    }
+    return result;
+  }
+
+  async updateBlockForPipeline(block: HdfsLocatedBlock, rpcOptions: RpcCallOptions = {}): Promise<HdfsLocatedBlock> {
+    const request = new ProtobufWriter()
+      .writeMessage(1, encodeExtendedBlock(block))
+      .writeString(2, this.#clientName)
+      .toBuffer();
+    const response = await this.#rpc.callProtobuf(createMethodHeader('updateBlockForPipeline'), request, rpcOptions);
+    const reader = new ProtobufReader(response.payload);
+    let updated: HdfsLocatedBlock | undefined;
+    let field: ReturnType<ProtobufReader['nextField']>;
+    while ((field = reader.nextField()) !== null) {
+      if (field.fieldNumber === 1) updated = decodeLocatedBlock(reader.readBytes(field));
+      else reader.skipField(field);
+    }
+    if (updated === undefined || updated.blockId !== block.blockId || updated.blockPoolId !== block.blockPoolId
+      || updated.generationStamp <= block.generationStamp) {
+      throw new IOException('NameNode returned an invalid HDFS pipeline block');
+    }
+    return updated;
+  }
+
+  async updatePipeline(
+    oldBlock: HdfsLocatedBlock,
+    newBlock: HdfsLocatedBlock,
+    rpcOptions: RpcCallOptions = {},
+  ): Promise<void> {
+    const request = new ProtobufWriter()
+      .writeString(1, this.#clientName)
+      .writeMessage(2, encodeExtendedBlock(oldBlock))
+      .writeMessage(3, encodeExtendedBlock(newBlock));
+    for (const node of newBlock.locations) request.writeMessage(4, encodeDatanodeId(node));
+    for (const storageId of newBlock.storageIds) request.writeString(5, storageId);
+    await this.#rpc.callProtobuf(createMethodHeader('updatePipeline'), request.toBuffer(), rpcOptions);
   }
 
   private async createOutputStreamForStatus(
@@ -937,29 +1865,40 @@ export class HdfsNameNodeClient {
     settings: ResolvedHdfsWriteOptions,
     initialPosition = 0n,
     previousBlock?: HdfsLocatedBlock,
+    appendBlock?: HdfsLocatedBlock,
   ): Promise<HdfsOutputStream | HdfsStripedOutputStream> {
     const fileId = fileStatus?.getFileId() ?? 0n;
     const blockSize = fileStatus !== undefined && fileStatus.getBlockSize() > 0n
       ? fileStatus.getBlockSize()
       : settings.configuredBlockSize;
-    const erasureCoded = fileStatus?.isErasureCoded() === true || options.erasureCodingPolicy !== undefined;
+    const erasureCoded = fileStatus?.isErasureCoded() === true
+      || (options.erasureCodingPolicy !== undefined && !isHdfsReplicationPolicyName(options.erasureCodingPolicy));
     const policy = erasureCoded || fileStatus === undefined
       ? await this.getErasureCodingPolicy(sourcePath, options.rpcCall)
       : undefined;
     if (erasureCoded && policy === undefined) {
       throw new IOException(`HDFS erasure coding policy is unavailable for ${sourcePath}`);
     }
+    const dataTransferProtection = await this.getDataTransferProtection(options.rpcCall);
     const releaseLeaseRenewal = this.#beginLeaseRenewal();
     const streamOptions = {
       fileId,
       blockSize,
       initialPosition,
       ...(previousBlock === undefined ? {} : { previousBlock }),
-      blockWriter: settings.blockWriter,
+      ...(appendBlock === undefined ? {} : { appendBlock }),
+      blockWriter: {
+        ...settings.blockWriter,
+        ...(dataTransferProtection === undefined ? {} : { dataTransferProtection }),
+      },
       addBlock: (previousBlock?: HdfsLocatedBlock) => this.addBlock(sourcePath, {
         fileId,
         ...(previousBlock === undefined ? {} : { previousBlock }),
       }, options.rpcCall),
+      fsync: (lastBlockLength: bigint) => this.fsync(sourcePath, { fileId, lastBlockLength }, options.rpcCall),
+      updateBlockForPipeline: (block: HdfsLocatedBlock) => this.updateBlockForPipeline(block, options.rpcCall),
+      updatePipeline: (oldBlock: HdfsLocatedBlock, newBlock: HdfsLocatedBlock) => this.updatePipeline(oldBlock, newBlock, options.rpcCall),
+      releaseLease: releaseLeaseRenewal,
       complete: async (lastBlock?: HdfsLocatedBlock) => {
         const completed = await this.complete(sourcePath, {
           fileId,
@@ -1023,6 +1962,24 @@ export class HdfsNameNodeClient {
       .writeUInt64(4, fileId)
       .toBuffer();
     await this.#rpc.callProtobuf(createMethodHeader('abandonBlock'), request, rpcOptions);
+  }
+
+  async fsync(
+    path: Path | string,
+    options: HdfsFsyncOptions = {},
+    rpcOptions: RpcCallOptions = {},
+  ): Promise<void> {
+    const sourcePath = this.#resolvePath(path);
+    const fileId = toNonNegativeBigInt(options.fileId ?? 0n, 'file ID');
+    const lastBlockLength = options.lastBlockLength ?? -1n;
+    if (lastBlockLength < -1) throw new RangeError(`Invalid synchronized block length: ${lastBlockLength}`);
+    const request = new ProtobufWriter()
+      .writeString(1, sourcePath.toString())
+      .writeString(2, this.#clientName)
+      .writeSInt64(3, lastBlockLength)
+      .writeUInt64(4, fileId)
+      .toBuffer();
+    await this.#rpc.callProtobuf(createMethodHeader('fsync'), request, rpcOptions);
   }
 
   async complete(
@@ -1137,6 +2094,53 @@ export class HdfsNameNodeClient {
 
   async setAcl(path: Path | string, aclSpec: readonly AclEntry[], options: RpcCallOptions = {}): Promise<void> {
     await this.#callAclSpec('setAcl', path, aclSpec, options);
+  }
+
+  async addCacheDirective(info: HdfsCacheDirectiveInfo, force = false, options: RpcCallOptions = {}): Promise<bigint> {
+    const request = encodeHdfsCacheDirectiveRequest(this.#resolveCacheDirective(info), force);
+    const response = await this.#rpc.callProtobuf(createMethodHeader('addCacheDirective'), request, options);
+    return decodeRequiredLongResponse(response.payload, 'AddCacheDirectiveResponseProto', true);
+  }
+
+  async modifyCacheDirective(info: HdfsCacheDirectiveInfo, force = false, options: RpcCallOptions = {}): Promise<void> {
+    const request = encodeHdfsCacheDirectiveRequest(this.#resolveCacheDirective(info), force);
+    await this.#rpc.callProtobuf(createMethodHeader('modifyCacheDirective'), request, options);
+  }
+
+  async removeCacheDirective(id: bigint, options: RpcCallOptions = {}): Promise<void> {
+    const request = new ProtobufWriter().writeInt64(1, id).toBuffer();
+    await this.#rpc.callProtobuf(createMethodHeader('removeCacheDirective'), request, options);
+  }
+
+  async listCacheDirectives(
+    filter: HdfsCacheDirectiveInfo = {}, previous = 0n, options: RpcCallOptions = {},
+  ): Promise<HdfsCachePage<HdfsCacheDirectiveEntry>> {
+    const request = encodeHdfsCacheDirectiveListRequest(previous, this.#resolveCacheDirective(filter));
+    const response = await this.#rpc.callProtobuf(createMethodHeader('listCacheDirectives'), request, options);
+    return decodeHdfsCacheDirectivePage(response.payload);
+  }
+
+  async addCachePool(info: HdfsCachePoolInfo, options: RpcCallOptions = {}): Promise<void> {
+    await this.#rpc.callProtobuf(createMethodHeader('addCachePool'), encodeHdfsCachePoolRequest(info), options);
+  }
+
+  async modifyCachePool(info: HdfsCachePoolInfo, options: RpcCallOptions = {}): Promise<void> {
+    await this.#rpc.callProtobuf(createMethodHeader('modifyCachePool'), encodeHdfsCachePoolRequest(info), options);
+  }
+
+  async removeCachePool(poolName: string, options: RpcCallOptions = {}): Promise<void> {
+    const request = new ProtobufWriter().writeString(1, poolName).toBuffer();
+    await this.#rpc.callProtobuf(createMethodHeader('removeCachePool'), request, options);
+  }
+
+  async listCachePools(previous = '', options: RpcCallOptions = {}): Promise<HdfsCachePage<HdfsCachePoolEntry>> {
+    const request = new ProtobufWriter().writeString(1, previous).toBuffer();
+    const response = await this.#rpc.callProtobuf(createMethodHeader('listCachePools'), request, options);
+    return decodeHdfsCachePoolPage(response.payload);
+  }
+
+  #resolveCacheDirective(info: HdfsCacheDirectiveInfo): HdfsCacheDirectiveInfo {
+    return info.path === undefined ? info : { ...info, path: this.#resolvePath(info.path).toString() };
   }
 
   async getAclStatus(path: Path | string, options: RpcCallOptions = {}): Promise<AclStatus> {
@@ -1304,7 +2308,17 @@ function createMethodHeader(methodName: string) {
   };
 }
 
+function isRawHdfsPath(path: Path): boolean {
+  const value = path.toUri().path;
+  return value === '/.reserved/raw' || value.startsWith('/.reserved/raw/');
+}
+
 function decodeGetFileInfoResponse(data: Uint8Array, path: Path): FileStatus | undefined {
+  const status = decodeGetFileInfoWireResponse(data, path);
+  return status === undefined ? undefined : toFileStatus(status);
+}
+
+function decodeGetFileInfoWireResponse(data: Uint8Array, path: Path): HdfsFileStatusWireValue | undefined {
   const reader = new ProtobufReader(data);
   let status: HdfsFileStatusWireValue | undefined;
   let field: ReturnType<ProtobufReader['nextField']>;
@@ -1312,7 +2326,7 @@ function decodeGetFileInfoResponse(data: Uint8Array, path: Path): FileStatus | u
     if (field.fieldNumber === 1) status = decodeHdfsFileStatus(reader.readMessage(field), path, false);
     else reader.skipField(field);
   }
-  return status === undefined ? undefined : toFileStatus(status);
+  return status;
 }
 
 function decodeGetServerDefaultsResponse(data: Uint8Array): HdfsServerDefaults {
@@ -1385,6 +2399,8 @@ function decodeChecksumTypeProto(value: number): ChecksumType {
   throw new IOException(`FsServerDefaultsProto has unknown checksum type ${value}`);
 }
 
+type HdfsCorruptionReporter = (blocks: readonly HdfsLocatedBlock[]) => Promise<void>;
+
 async function readContiguousBlockRange(
   block: HdfsLocatedBlock,
   start: bigint,
@@ -1392,13 +2408,14 @@ async function readContiguousBlockRange(
   options: HdfsBlockReadOptions,
   useDataNodeHostname: boolean,
   sourceState?: HdfsReadSourceState,
+  reportCorruption?: HdfsCorruptionReporter,
 ): Promise<Buffer> {
-  const read = await readAnyBlockReplica(block, start, length, options, useDataNodeHostname, sourceState);
+  const read = await readAnyBlockReplica(block, start, length, options, useDataNodeHostname, sourceState, reportCorruption);
   if (read.bytes !== undefined) return read.bytes;
   throw new IOException(`Could not read block ${block.blockId} from any DataNode replica`, { cause: read.lastError });
 }
 
-async function readStripedBlockGroupRange(
+export async function readStripedBlockGroupRange(
   blockGroup: HdfsLocatedBlock,
   policy: HdfsErasureCodingPolicy,
   start: bigint,
@@ -1406,6 +2423,7 @@ async function readStripedBlockGroupRange(
   options: HdfsBlockReadOptions,
   useDataNodeHostname: boolean,
   sourceState?: HdfsReadSourceState,
+  reportCorruption?: HdfsCorruptionReporter,
 ): Promise<Buffer> {
   if (start < 0n || length < 0n || start + length > blockGroup.numBytes) {
     throw new RangeError(`HDFS striped read range exceeds block group ${blockGroup.blockId}`);
@@ -1429,6 +2447,8 @@ async function readStripedBlockGroupRange(
         options,
         useDataNodeHostname,
         sourceState,
+        reportCorruption,
+        true,
       )).bytes;
     }
     if (data === undefined) {
@@ -1459,6 +2479,8 @@ async function readStripedBlockGroupRange(
           options,
           useDataNodeHostname,
           sourceState,
+          reportCorruption,
+          true,
         )).bytes;
         availableShards.push(shard);
       }
@@ -1484,8 +2506,16 @@ async function readAnyBlockReplica(
   options: HdfsBlockReadOptions,
   useDataNodeHostname: boolean,
   sourceState?: HdfsReadSourceState,
+  reportCorruption?: HdfsCorruptionReporter,
+  striped = false,
 ): Promise<{ readonly bytes?: Buffer; readonly lastError?: unknown }> {
   let lastError: unknown;
+  const corruptReplicas: HdfsLocatedBlock[] = [];
+  const reportFailures = async (): Promise<void> => {
+    if (reportCorruption !== undefined && corruptReplicas.length > 0) {
+      await reportCorruption(corruptReplicas).catch(() => undefined);
+    }
+  };
   const key = getReadBlockKey(block);
   const preferredDataNodeUuid = sourceState?.preferredDataNodeByBlock.get(key);
   const locations = preferredDataNodeUuid === undefined
@@ -1507,11 +2537,14 @@ async function readAnyBlockReplica(
         options,
       );
       if (sourceState !== undefined) rememberReadSource(sourceState, key, datanode.datanodeUuid);
+      await reportFailures();
       return { bytes };
     } catch (error) {
       lastError = error;
+      if (error instanceof ChecksumException) corruptReplicas.push(getBlockReplicaForRead(block, replicaIndex));
     }
   }
+  if (striped || block.locations.length === 1 || corruptReplicas.length < block.locations.length) await reportFailures();
   return { lastError };
 }
 
@@ -1561,19 +2594,72 @@ function minBigInt(left: bigint, right: bigint): bigint {
   return left < right ? left : right;
 }
 
-function decodeGetListingResponse(data: Uint8Array, parentPath: Path): HdfsDirectoryListing | undefined {
+function decodeGetListingResponse(data: Uint8Array, parentPath: Path, needLocation: boolean): HdfsDirectoryListing | undefined {
   const reader = new ProtobufReader(data);
   let listing: HdfsDirectoryListing | undefined;
   let field: ReturnType<ProtobufReader['nextField']>;
   while ((field = reader.nextField()) !== null) {
-    if (field.fieldNumber === 1) listing = decodeDirectoryListing(reader.readMessage(field), parentPath);
+    if (field.fieldNumber === 1) listing = decodeDirectoryListing(reader.readMessage(field), parentPath, needLocation);
     else reader.skipField(field);
   }
   return listing;
 }
 
-function decodeDirectoryListing(reader: ProtobufReader, parentPath: Path): HdfsDirectoryListing {
+function decodeBatchedListingResponse(data: Uint8Array, paths: readonly Path[], needLocation: boolean): HdfsBatchedListing {
+  const reader = new ProtobufReader(data);
+  const listings: HdfsBatchedListingEntry[] = [];
+  let hasMore: boolean | undefined;
+  let startAfter: Buffer | undefined;
+  let field: ReturnType<ProtobufReader['nextField']>;
+  while ((field = reader.nextField()) !== null) {
+    if (field.fieldNumber === 1) listings.push(decodeBatchedListingEntry(reader.readMessage(field), paths, needLocation));
+    else if (field.fieldNumber === 2) hasMore = reader.readBool(field);
+    else if (field.fieldNumber === 3) startAfter = Buffer.from(reader.readBytes(field));
+    else reader.skipField(field);
+  }
+  if (hasMore === undefined || startAfter === undefined) {
+    throw new IOException('GetBatchedListingResponseProto is missing required fields');
+  }
+  return { listings, hasMore, startAfter };
+}
+
+function decodeBatchedListingEntry(reader: ProtobufReader, paths: readonly Path[], needLocation: boolean): HdfsBatchedListingEntry {
+  const statuses: Buffer[] = [];
+  let parentIndex: number | undefined;
+  let exception: HdfsBatchedListingEntry['exception'];
+  let field: ReturnType<ProtobufReader['nextField']>;
+  while ((field = reader.nextField()) !== null) {
+    if (field.fieldNumber === 1) statuses.push(Buffer.from(reader.readBytes(field)));
+    else if (field.fieldNumber === 2) parentIndex = reader.readUInt32(field);
+    else if (field.fieldNumber === 3) {
+      const remote = reader.readMessage(field);
+      let className: string | undefined;
+      let message: string | undefined;
+      let remoteField: ReturnType<ProtobufReader['nextField']>;
+      while ((remoteField = remote.nextField()) !== null) {
+        if (remoteField.fieldNumber === 1) className = remote.readString(remoteField);
+        else if (remoteField.fieldNumber === 2) message = remote.readString(remoteField);
+        else remote.skipField(remoteField);
+      }
+      if (className === undefined) throw new IOException('RemoteExceptionProto is missing className');
+      exception = { className, ...(message === undefined ? {} : { message }) };
+    } else reader.skipField(field);
+  }
+  if (parentIndex === undefined || paths[parentIndex] === undefined) {
+    throw new IOException('BatchedDirectoryListingProto has an invalid parent index');
+  }
+  const decoded = statuses.map((status) => decodeHdfsFileStatus(new ProtobufReader(status), paths[parentIndex!]!, true));
+  return {
+    parentIndex,
+    partialListing: decoded.map(toFileStatus),
+    ...(needLocation ? { locatedListing: decoded.map(toLocatedFileStatus) } : {}),
+    ...(exception === undefined ? {} : { exception }),
+  };
+}
+
+function decodeDirectoryListing(reader: ProtobufReader, parentPath: Path, needLocation: boolean): HdfsDirectoryListing {
   const partialListing: FileStatus[] = [];
+  const locatedListing: HdfsLocatedFileStatus[] = [];
   let remainingEntries: number | undefined;
   let lastName = Buffer.alloc(0);
   let field: ReturnType<ProtobufReader['nextField']>;
@@ -1581,6 +2667,7 @@ function decodeDirectoryListing(reader: ProtobufReader, parentPath: Path): HdfsD
     if (field.fieldNumber === 1) {
       const status = decodeHdfsFileStatus(reader.readMessage(field), parentPath, true);
       partialListing.push(toFileStatus(status));
+      if (needLocation) locatedListing.push(toLocatedFileStatus(status));
       lastName = Buffer.from(status.localNameBytes);
     } else if (field.fieldNumber === 2) {
       remainingEntries = reader.readUInt32(field);
@@ -1589,7 +2676,7 @@ function decodeDirectoryListing(reader: ProtobufReader, parentPath: Path): HdfsD
     }
   }
   if (remainingEntries === undefined) throw new IOException('DirectoryListingProto is missing required field remainingEntries');
-  return { partialListing, remainingEntries, lastName };
+  return { partialListing, remainingEntries, lastName, ...(needLocation ? { locatedListing } : {}) };
 }
 
 function decodeSnapshotListingResponse(data: Uint8Array, snapshotRoot: Path): HdfsSnapshotListingEntry[] {
@@ -1676,7 +2763,7 @@ function decodeSnapshottableDirectoryListingResponse(data: Uint8Array): HdfsSnap
             snapshotNumber = directory.readUInt32(directoryField);
             break;
           case 4:
-            parentPath = new Path(Buffer.from(directory.readBytes(directoryField)).toString('utf8'));
+            parentPath = new Path(Buffer.from(directory.readBytes(directoryField)).toString('utf8') || '/');
             break;
           default:
             directory.skipField(directoryField);
@@ -1711,10 +2798,14 @@ function toFileStatus(status: HdfsFileStatusWireValue): FileStatus {
     group: status.group,
     ...(status.symlink === undefined ? {} : { symlink: status.symlink }),
     hasAcl: (status.flags & 0x01) !== 0,
-    encrypted: (status.flags & 0x02) !== 0,
+    encrypted: (status.flags & 0x02) !== 0 || status.fileEncryptionInfo !== undefined,
     erasureCoded: (status.flags & 0x04) !== 0,
     snapshotEnabled: (status.flags & 0x08) !== 0,
   });
+}
+
+function toLocatedFileStatus(status: HdfsFileStatusWireValue): HdfsLocatedFileStatus {
+  return { status: toFileStatus(status), ...(status.locations === undefined ? {} : { locations: status.locations }) };
 }
 
 function decodeHdfsFileStatus(reader: ProtobufReader, requestedPath: Path, appendLocalName: boolean): HdfsFileStatusWireValue {
@@ -1731,6 +2822,8 @@ function decodeHdfsFileStatus(reader: ProtobufReader, requestedPath: Path, appen
   let replication = 0;
   let blockSize = 0n;
   let flags = 0;
+  let fileEncryptionInfo: HdfsFileEncryptionInfo | undefined;
+  let locations: HdfsLocatedBlocks | undefined;
   let field: ReturnType<ProtobufReader['nextField']>;
   while ((field = reader.nextField()) !== null) {
     switch (field.fieldNumber) {
@@ -1745,7 +2838,9 @@ function decodeHdfsFileStatus(reader: ProtobufReader, requestedPath: Path, appen
       case 9: symlinkBytes = reader.readBytes(field); break;
       case 10: replication = reader.readUInt32(field); break;
       case 11: blockSize = reader.readUInt64(field); break;
+      case 12: locations = decodeLocatedBlocks(reader.readMessage(field)); break;
       case 13: fileId = reader.readUInt64(field); break;
+      case 15: fileEncryptionInfo = decodeHdfsFileEncryptionInfo(reader.readBytes(field)); break;
       case 18: flags = reader.readUInt32(field); break;
       default: reader.skipField(field);
     }
@@ -1765,7 +2860,7 @@ function decodeHdfsFileStatus(reader: ProtobufReader, requestedPath: Path, appen
     ? new Path(decodeUtf8(symlinkBytes ?? missingSymlink(), 'HdfsFileStatusProto.symlink'))
     : undefined;
   return {
-    path: appendLocalName ? new Path(requestedPath, localName) : requestedPath,
+    path: appendLocalName && localName.length > 0 ? new Path(requestedPath, localName) : requestedPath,
     localName,
     localNameBytes: pathBytes,
     fileType,
@@ -1780,6 +2875,8 @@ function decodeHdfsFileStatus(reader: ProtobufReader, requestedPath: Path, appen
     replication,
     blockSize,
     flags,
+    ...(fileEncryptionInfo === undefined ? {} : { fileEncryptionInfo }),
+    ...(locations === undefined ? {} : { locations }),
   };
 }
 
@@ -1808,6 +2905,17 @@ function decodeRequiredBooleanResponse(data: Uint8Array, messageName: string): b
   }
   if (result === undefined) throw new IOException(`${messageName} is missing required field result`);
   return result;
+}
+
+function decodeRequiredLongResponse(data: Uint8Array, messageName: string, signed: boolean): bigint {
+  const reader = new ProtobufReader(data);
+  let value: bigint | undefined;
+  for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+    if (field.fieldNumber === 1) value = signed ? reader.readInt64(field) : reader.readUInt64(field);
+    else reader.skipField(field);
+  }
+  if (value === undefined) throw new IOException(`${messageName} is missing its required value`);
+  return value;
 }
 
 function decodeSaveNamespaceResponse(data: Uint8Array): boolean {

@@ -1,13 +1,17 @@
-import { createConnection, type Socket } from 'node:net';
+import type { Duplex } from 'node:stream';
 import { ChecksumType, DataChecksum, IOException, ProtobufReader, ProtobufWriter } from '../../common/io/index.js';
 import {
-  DataNodeSocketReader,
-  connectDataNodeSocket,
+  type DataNodeSocketReader,
+  finishDataNodeTransfer,
+  readDataNodeTransferResponse,
   validateDataNodeTimeout,
   writeDataNodeSocket,
 } from '../protocol/data-node-transport.js';
+import { openHdfsDataTransfer, type HdfsDataTransferProtection } from '../protocol/data-transfer-sasl.js';
 import {
   encodeExtendedBlock,
+  encodeDatanodeId,
+  encodeDatanodeInfo,
   HdfsStorageType,
   type HdfsDataNodeInfo,
   type HdfsLocatedBlock,
@@ -15,22 +19,28 @@ import {
 
 const dataTransferVersion = 28;
 const writeBlockOpcode = 80;
+const pipelineSetupAppend = 0;
 const pipelineSetupCreate = 6;
 const maximumPacketHeaderLength = 33;
 const maximumResponseLength = 1024 * 1024;
 
 export interface HdfsDataNodeBlockWriterOptions {
   readonly clientName: string;
+  readonly sourceDataNode?: HdfsDataNodeInfo;
+  readonly signal?: AbortSignal;
   readonly blockSize: bigint;
   readonly checksum: DataChecksum;
   readonly packetSize: number;
   readonly connectTimeoutMs?: number;
   readonly socketTimeoutMs?: number;
   readonly useDataNodeHostname?: boolean;
+  readonly dataTransferProtection?: HdfsDataTransferProtection;
 }
 
 export function validateHdfsDataNodeBlockWriterOptions(options: HdfsDataNodeBlockWriterOptions): void {
-  if (options.clientName.length === 0) throw new RangeError('HDFS client name must not be empty');
+  if ((options.clientName.length === 0) !== (options.sourceDataNode !== undefined)) {
+    throw new RangeError('HDFS DataNode transfers require a source DataNode and an empty client name');
+  }
   if (options.blockSize <= 0n) throw new RangeError(`Invalid HDFS block size: ${options.blockSize}`);
   validateDataNodeTimeout(options.connectTimeoutMs ?? 20_000, 'DataNode connect timeout');
   validateDataNodeTimeout(options.socketTimeoutMs ?? 60_000, 'DataNode socket timeout');
@@ -48,36 +58,49 @@ export function validateHdfsDataNodeBlockWriterOptions(options: HdfsDataNodeBloc
 
 /** Writes one block through the NameNode-selected DataNode pipeline. */
 export class HdfsDataNodeBlockWriter {
-  readonly #socket: Socket;
+  readonly #socket: Duplex;
   readonly #input: DataNodeSocketReader;
   readonly #block: HdfsLocatedBlock;
   readonly #options: HdfsDataNodeBlockWriterOptions;
   readonly #maximumDataLength: number;
+  readonly #transferResponse: Promise<Buffer | undefined> | undefined;
   #pending = Buffer.alloc(0);
   #bytesWritten = 0n;
   #nextSequenceNumber = 0n;
   #finished = false;
 
   private constructor(
-    socket: Socket,
+    socket: Duplex,
     input: DataNodeSocketReader,
     block: HdfsLocatedBlock,
     options: HdfsDataNodeBlockWriterOptions,
     maximumDataLength: number,
+    initialBytes: bigint,
   ) {
     this.#socket = socket;
     this.#input = input;
     this.#block = block;
     this.#options = options;
     this.#maximumDataLength = maximumDataLength;
+    this.#bytesWritten = initialBytes;
+    this.#transferResponse = options.sourceDataNode === undefined
+      ? undefined : readDataNodeTransferResponse(input, maximumResponseLength);
   }
 
   static async connect(
     block: HdfsLocatedBlock,
     options: HdfsDataNodeBlockWriterOptions,
+    appendGenerationStamp?: bigint,
   ): Promise<HdfsDataNodeBlockWriter> {
     if (block.locations.length === 0) throw new IOException(`Block ${block.blockId} has no DataNode locations`);
     if (block.corrupt) throw new IOException(`NameNode marked block ${block.blockId} as corrupt`);
+    if (options.sourceDataNode !== undefined && (block.locations.length !== 1 || appendGenerationStamp !== undefined)) {
+      throw new IOException('HDFS DataNode transfers require one target and cannot append');
+    }
+    if (appendGenerationStamp !== undefined
+      && (appendGenerationStamp <= block.generationStamp || block.numBytes >= options.blockSize)) {
+      throw new IOException(`Invalid HDFS append block ${block.blockId}`);
+    }
     validateHdfsDataNodeBlockWriterOptions(options);
     const checksumSize = options.checksum.getChecksumSize();
     const chunksPerPacket = Math.floor(
@@ -90,18 +113,20 @@ export class HdfsDataNodeBlockWriter {
     if (host.length === 0) throw new IOException(`Block ${block.blockId} has an empty DataNode host`);
     validateDataNodePort(firstNode.xferPort);
 
-    const socket = createConnection({ host, port: firstNode.xferPort });
-    socket.setNoDelay(true);
+    const { socket, input } = await openHdfsDataTransfer({
+      host, port: firstNode.xferPort, connectTimeoutMs: options.connectTimeoutMs ?? 20_000,
+      socketTimeoutMs: options.socketTimeoutMs ?? 60_000,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    }, block.blockToken, options.dataTransferProtection);
     try {
-      await connectDataNodeSocket(socket, options.connectTimeoutMs ?? 20_000);
-      const socketTimeout = options.socketTimeoutMs ?? 60_000;
-      if (socketTimeout > 0) {
-        socket.setTimeout(socketTimeout, () => socket.destroy(new IOException(`DataNode write timed out after ${socketTimeout} ms`)));
+      await writeDataNodeSocket(socket, encodeWriteBlockRequest(block, options, appendGenerationStamp));
+      if (options.sourceDataNode === undefined) {
+        decodeBlockOpResponse(await input.readDelimitedMessage(maximumResponseLength), 'WRITE_BLOCK');
       }
-      const input = new DataNodeSocketReader(socket);
-      await writeDataNodeSocket(socket, encodeWriteBlockRequest(block, options));
-      decodeBlockOpResponse(await input.readDelimitedMessage(maximumResponseLength), 'WRITE_BLOCK');
-      return new HdfsDataNodeBlockWriter(socket, input, block, options, maximumDataLength);
+      const writerBlock = appendGenerationStamp === undefined ? block : { ...block, generationStamp: appendGenerationStamp };
+      return new HdfsDataNodeBlockWriter(
+        socket, input, writerBlock, options, maximumDataLength, appendGenerationStamp === undefined ? 0n : block.numBytes,
+      );
     } catch (error) {
       socket.destroy();
       throw error;
@@ -151,11 +176,15 @@ export class HdfsDataNodeBlockWriter {
     }
   }
 
-  async finish(): Promise<HdfsLocatedBlock> {
+  async finish(syncBlock = false): Promise<HdfsLocatedBlock> {
     this.ensureOpen();
     try {
       await this.flush();
-      await this.sendPacket(Buffer.alloc(0), true, false);
+      await this.sendPacket(Buffer.alloc(0), true, syncBlock);
+      if (this.#transferResponse !== undefined) {
+        const response = await finishDataNodeTransfer(this.#socket, this.#transferResponse);
+        if (response !== undefined) decodeBlockOpResponse(response, 'WRITE_BLOCK');
+      }
       this.#finished = true;
       this.#socket.end();
       return { ...this.#block, numBytes: this.#bytesWritten };
@@ -183,6 +212,11 @@ export class HdfsDataNodeBlockWriter {
       syncBlock,
     );
     await writeDataNodeSocket(this.#socket, packet);
+    if (this.#options.sourceDataNode !== undefined) {
+      this.#bytesWritten += BigInt(data.byteLength);
+      this.#nextSequenceNumber += 1n;
+      return;
+    }
     const ack = decodePipelineAck(await this.#input.readDelimitedMessage(maximumResponseLength));
     if (ack.seqno !== this.#nextSequenceNumber) {
       throw new IOException(`Unexpected HDFS pipeline ack sequence ${ack.seqno}; expected ${this.#nextSequenceNumber}`);
@@ -212,7 +246,11 @@ export class HdfsDataNodeBlockWriter {
   }
 }
 
-function encodeWriteBlockRequest(block: HdfsLocatedBlock, options: HdfsDataNodeBlockWriterOptions): Buffer {
+function encodeWriteBlockRequest(
+  block: HdfsLocatedBlock,
+  options: HdfsDataNodeBlockWriterOptions,
+  appendGenerationStamp?: bigint,
+): Buffer {
   const extendedBlock = encodeExtendedBlock({ ...block, numBytes: options.blockSize });
   const token = new ProtobufWriter()
     .writeBytes(1, block.blockToken.identifier)
@@ -235,12 +273,13 @@ function encodeWriteBlockRequest(block: HdfsLocatedBlock, options: HdfsDataNodeB
   const request = new ProtobufWriter()
     .writeMessage(1, clientOperationHeader);
   for (const node of block.locations.slice(1)) request.writeMessage(2, encodeDatanodeInfo(node));
+  if (options.sourceDataNode !== undefined) request.writeMessage(3, encodeDatanodeInfo(options.sourceDataNode));
   request
-    .writeEnum(4, pipelineSetupCreate)
-    .writeUInt32(5, block.locations.length)
-    .writeUInt64(6, 0n)
-    .writeUInt64(7, 0n)
-    .writeUInt64(8, block.generationStamp)
+    .writeEnum(4, appendGenerationStamp === undefined ? pipelineSetupCreate : pipelineSetupAppend)
+    .writeUInt32(5, options.sourceDataNode === undefined ? block.locations.length : 0)
+    .writeUInt64(6, appendGenerationStamp === undefined ? 0n : block.numBytes)
+    .writeUInt64(7, appendGenerationStamp === undefined ? 0n : block.numBytes)
+    .writeUInt64(8, options.sourceDataNode === undefined ? appendGenerationStamp ?? block.generationStamp : 0n)
     .writeMessage(9, checksum)
     .writeMessage(10, new ProtobufWriter().toBuffer());
   request.writeEnum(11, block.storageTypes[0] ?? HdfsStorageType.DISK);
@@ -258,21 +297,6 @@ function encodeWriteBlockRequest(block: HdfsLocatedBlock, options: HdfsDataNodeB
   operationHeader.writeUInt16BE(dataTransferVersion, 0);
   operationHeader[2] = writeBlockOpcode;
   return Buffer.concat([operationHeader, request.toDelimitedBuffer()]);
-}
-
-function encodeDatanodeInfo(node: HdfsDataNodeInfo): Buffer {
-  const id = new ProtobufWriter()
-    .writeString(1, node.ipAddress)
-    .writeString(2, node.hostName)
-    .writeString(3, node.datanodeUuid)
-    .writeUInt32(4, node.xferPort)
-    .writeUInt32(5, node.infoPort)
-    .writeUInt32(6, node.ipcPort)
-    .toBuffer();
-  const datanodeInfo = new ProtobufWriter().writeMessage(1, id);
-  if (node.networkLocation !== undefined) datanodeInfo.writeString(8, node.networkLocation);
-  if (node.upgradeDomain !== undefined) datanodeInfo.writeString(14, node.upgradeDomain);
-  return datanodeInfo.toBuffer();
 }
 
 function encodePacket(

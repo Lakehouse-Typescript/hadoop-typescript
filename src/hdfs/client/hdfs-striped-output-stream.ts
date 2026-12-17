@@ -7,6 +7,7 @@ import {
   encodeHdfsErasureCodingStripe,
 } from '../protocol/erasure-coding-codec.js';
 import { validateHdfsErasureCodingPolicy, type HdfsErasureCodingPolicy } from '../protocol/erasure-coding-policy.js';
+import { type HdfsSyncFlag, hdfsSyncFlags } from '../protocol/sync-flag.js';
 
 export interface HdfsStripedOutputStreamOptions {
   readonly fileId: bigint;
@@ -17,6 +18,7 @@ export interface HdfsStripedOutputStreamOptions {
   readonly blockWriter: Omit<HdfsDataNodeBlockWriterOptions, 'blockSize'>;
   readonly addBlock: (previousBlock?: HdfsLocatedBlock) => Promise<HdfsLocatedBlock>;
   readonly abandonBlock: (block: HdfsLocatedBlock) => Promise<void>;
+  readonly releaseLease?: () => void;
   readonly complete: (lastBlock?: HdfsLocatedBlock) => Promise<boolean>;
   readonly completeRetries?: number;
   readonly completeRetryDelayMs?: number;
@@ -130,18 +132,18 @@ export class HdfsStripedOutputStream {
   }
 
   hflush(): Promise<void> {
-    return this.flush();
+    return this.runSerially(async () => { this.ensureWritable(); });
   }
 
-  hsync(): Promise<void> {
+  hsync(flags: Iterable<HdfsSyncFlag> = []): Promise<void> {
+    hdfsSyncFlags(flags);
     return this.runSerially(async () => {
       this.ensureWritable();
-      try {
-        await Promise.all((this.#writers ?? []).flatMap((writer) => writer === undefined ? [] : [writer.sync()]));
-      } catch (error) {
-        throw await this.captureFailure(error);
-      }
     });
+  }
+
+  hasCapability(_capability: string): boolean {
+    return false;
   }
 
   close(): Promise<void> {
@@ -156,6 +158,21 @@ export class HdfsStripedOutputStream {
       }
       await this.completeFile();
       this.#closed = true;
+    });
+  }
+
+  abort(): Promise<void> {
+    return this.runSerially(async () => {
+      if (this.#closed) return;
+      this.#closed = true;
+      for (const writer of this.#writers ?? []) writer?.close();
+      this.#writers = undefined;
+      this.#stripeBuffer = undefined;
+      try {
+        if (this.#currentBlock !== undefined) await this.#options.abandonBlock(this.#currentBlock);
+      } finally {
+        this.#options.releaseLease?.();
+      }
     });
   }
 

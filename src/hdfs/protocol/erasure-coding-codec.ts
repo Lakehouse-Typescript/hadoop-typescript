@@ -11,6 +11,13 @@ const maximumUInt64 = 0xffff_ffff_ffff_ffffn;
 const stripedBlockTypeMask = 0x8000_0000_0000_0000n;
 const blockGroupIndexMask = 0xfn;
 
+/** Coder names advertised by the TypeScript NameNode. */
+export const HDFS_ERASURE_CODING_CODERS: Readonly<Record<string, string>> = Object.freeze({
+  rs: 'rs_typescript',
+  'rs-legacy': 'rs-legacy_typescript',
+  xor: 'xor_typescript',
+});
+
 export interface HdfsEncodedErasureCodingStripe {
   readonly dataShards: readonly Buffer[];
   readonly parityShards: readonly Buffer[];
@@ -22,6 +29,20 @@ export interface HdfsStripedLogicalOffset {
   readonly internalBlockOffset: bigint;
   readonly stripeIndex: bigint;
   readonly offsetWithinCell: number;
+}
+
+/** Calculates the weighted transfer count reported for an EC reconstruction. */
+export function getHdfsErasureCodingReconstructionXmits(
+  dataSize: bigint, policy: HdfsErasureCodingPolicy, targetCount: number, weight: number,
+): number {
+  policy = validateHdfsErasureCodingPolicy(policy);
+  if (dataSize < 0n || !Number.isSafeInteger(targetCount) || targetCount < 0
+    || !Number.isFinite(weight) || weight < 0) {
+    throw new RangeError('Invalid HDFS erasure coding transfer count');
+  }
+  const cells = dataSize === 0n ? 0n : (dataSize - 1n) / BigInt(policy.cellSize) + 1n;
+  const sources = Number(cells < BigInt(policy.schema.dataUnits) ? cells : BigInt(policy.schema.dataUnits));
+  return Math.max(1, Math.min(0x7fffffff, Math.floor(Math.max(sources, targetCount) * weight)));
 }
 
 export function encodeHdfsErasureCodingStripe(
@@ -214,8 +235,8 @@ function validateCodecPolicy(policyValue: HdfsErasureCodingPolicy): HdfsErasureC
     return policy;
   }
   if (policy.schema.codecName === 'xor') {
-    if (policy.schema.dataUnits !== 2 || policy.schema.parityUnits !== 1) {
-      throw new RangeError('HDFS XOR erasure coding requires two data shards and one parity shard');
+    if (policy.schema.parityUnits !== 1) {
+      throw new RangeError('HDFS XOR erasure coding requires one parity shard');
     }
     return policy;
   }
@@ -231,8 +252,7 @@ function createCodingMatrix(policy: HdfsErasureCodingPolicy): Uint8Array {
   const matrix = new Uint8Array(totalUnits * dataUnits);
   for (let index = 0; index < dataUnits; index += 1) matrix[index * dataUnits + index] = 1;
   if (policy.schema.codecName === 'xor') {
-    matrix[2 * dataUnits] = 1;
-    matrix[2 * dataUnits + 1] = 1;
+    matrix.fill(1, dataUnits * dataUnits, totalUnits * dataUnits);
     return matrix;
   }
   for (let row = dataUnits; row < totalUnits; row += 1) {

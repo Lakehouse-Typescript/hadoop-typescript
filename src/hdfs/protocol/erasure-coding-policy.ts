@@ -24,8 +24,37 @@ export interface HdfsErasureCodingPolicy {
   readonly state: HdfsErasureCodingPolicyState;
 }
 
+export type HdfsErasureCodingPolicyDefinition = Pick<HdfsErasureCodingPolicy, 'schema' | 'cellSize'>;
+
+export interface HdfsAddErasureCodingPolicyResult {
+  readonly policy: HdfsErasureCodingPolicy;
+  readonly succeed: boolean;
+  readonly errorMessage?: string;
+}
+
+export interface HdfsErasureCodingTopologyResult {
+  readonly isSupported: boolean;
+  readonly resultMessage: string;
+}
+
 const defaultCellSize = 1024 * 1024;
 export const HDFS_ERASURE_CODING_POLICY_XATTR_NAME = 'hdfs.erasurecoding.policy';
+export const HDFS_REPLICATION_POLICY_NAME = 'replication';
+
+export function isHdfsReplicationPolicyName(name: string): boolean {
+  return name.toLowerCase() === HDFS_REPLICATION_POLICY_NAME;
+}
+
+export function createHdfsErasureCodingPolicyDefinition(
+  definition: HdfsErasureCodingPolicyDefinition,
+  id = 64,
+): HdfsErasureCodingPolicy {
+  const { schema, cellSize } = definition;
+  return validateHdfsErasureCodingPolicy({
+    name: `${schema.codecName.toUpperCase()}-${schema.dataUnits}-${schema.parityUnits}-${cellSize / 1024}k`,
+    schema, cellSize, id, state: HdfsErasureCodingPolicyState.DISABLED,
+  });
+}
 
 export const HDFS_SYSTEM_ERASURE_CODING_POLICIES: readonly HdfsErasureCodingPolicy[] = [
   createPolicy('RS-6-3-1024k', 'rs', 6, 3, 1),
@@ -90,6 +119,10 @@ export function encodeHdfsErasureCodingPolicyProto(
   policyValue: HdfsErasureCodingPolicy,
 ): Buffer {
   const policy = validateHdfsErasureCodingPolicy(policyValue);
+  if (HDFS_SYSTEM_ERASURE_CODING_POLICIES.some((system) => system.id === policy.id
+    && system.name === policy.name)) {
+    return new ProtobufWriter().writeUInt32(4, policy.id).writeEnum(5, policy.state).toBuffer();
+  }
   const schema = new ProtobufWriter()
     .writeString(1, policy.schema.codecName)
     .writeUInt32(2, policy.schema.dataUnits)
@@ -106,7 +139,10 @@ export function encodeHdfsErasureCodingPolicyProto(
     .toBuffer();
 }
 
-export function decodeHdfsErasureCodingPolicyProto(data: Uint8Array): HdfsErasureCodingPolicy {
+export function decodeHdfsErasureCodingPolicyProto(
+  data: Uint8Array,
+  options: { readonly unassignedId?: boolean } = {},
+): HdfsErasureCodingPolicy {
   const reader = new ProtobufReader(data);
   let name: string | undefined;
   let schema: HdfsErasureCodingSchema | undefined;
@@ -120,6 +156,17 @@ export function decodeHdfsErasureCodingPolicyProto(data: Uint8Array): HdfsErasur
     else if (tag.fieldNumber === 4) id = reader.readUInt32(tag);
     else if (tag.fieldNumber === 5) state = reader.readEnum(tag) as HdfsErasureCodingPolicyState;
     else reader.skipField(tag);
+  }
+  if (options.unassignedId && schema !== undefined && cellSize !== undefined) {
+    try { return createHdfsErasureCodingPolicyDefinition({ schema, cellSize }); }
+    catch (error) { throw new IOException('HDFS erasure coding policy definition is invalid', { cause: error }); }
+  }
+  if (id !== undefined) {
+    const systemPolicy = getHdfsErasureCodingPolicyById(id);
+    if (systemPolicy !== undefined) {
+      try { return validateHdfsErasureCodingPolicy({ ...systemPolicy, state }); }
+      catch (error) { throw new IOException('HDFS erasure coding policy proto is invalid', { cause: error }); }
+    }
   }
   if (name === undefined || schema === undefined || cellSize === undefined || id === undefined) {
     throw new IOException('HDFS erasure coding policy proto is missing required fields');

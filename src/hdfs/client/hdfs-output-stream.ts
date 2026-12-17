@@ -1,14 +1,21 @@
 import { IOException } from '../../common/io/index.js';
+import { UnsupportedOperationException } from '../../common/fs/errors.js';
 import { HdfsDataNodeBlockWriter, type HdfsDataNodeBlockWriterOptions } from './data-node-writer.js';
 import type { HdfsLocatedBlock } from '../protocol/block-locations.js';
+import { HdfsSyncFlag, hdfsSyncFlags } from '../protocol/sync-flag.js';
 
 export interface HdfsOutputStreamOptions {
   readonly fileId: bigint;
   readonly blockSize: bigint;
   readonly initialPosition?: bigint;
   readonly previousBlock?: HdfsLocatedBlock;
+  readonly appendBlock?: HdfsLocatedBlock;
   readonly blockWriter: Omit<HdfsDataNodeBlockWriterOptions, 'blockSize'>;
   readonly addBlock: (previousBlock?: HdfsLocatedBlock) => Promise<HdfsLocatedBlock>;
+  readonly fsync?: (lastBlockLength: bigint) => Promise<void>;
+  readonly updateBlockForPipeline?: (block: HdfsLocatedBlock) => Promise<HdfsLocatedBlock>;
+  readonly updatePipeline?: (oldBlock: HdfsLocatedBlock, newBlock: HdfsLocatedBlock) => Promise<void>;
+  readonly releaseLease?: () => void;
   readonly abandonBlock: (block: HdfsLocatedBlock) => Promise<void>;
   readonly complete: (lastBlock?: HdfsLocatedBlock) => Promise<boolean>;
   readonly completeRetries?: number;
@@ -23,6 +30,10 @@ export class HdfsOutputStream {
   #currentBlock: HdfsLocatedBlock | undefined;
   #currentBlockBytes = 0n;
   #lastBlock: HdfsLocatedBlock | undefined;
+  #appendBlock: HdfsLocatedBlock | undefined;
+  #appendingExistingBlock = false;
+  #blockNeedsPersistence = false;
+  #hasAllocatedBlock = false;
   #position = 0n;
   #closed = false;
   #failure: Error | undefined;
@@ -43,6 +54,12 @@ export class HdfsOutputStream {
     this.#options = options;
     this.#position = options.initialPosition ?? 0n;
     this.#lastBlock = options.previousBlock;
+    this.#appendBlock = options.appendBlock;
+    if (this.#appendBlock !== undefined && (options.updateBlockForPipeline === undefined || options.updatePipeline === undefined
+      || this.#appendBlock.numBytes >= options.blockSize
+      || this.#appendBlock.fileOffset + this.#appendBlock.numBytes !== this.#position)) {
+      throw new IOException('Invalid HDFS append block or pipeline callbacks');
+    }
   }
 
   getPos(): bigint {
@@ -87,16 +104,44 @@ export class HdfsOutputStream {
   }
 
   hflush(): Promise<void> {
-    return this.flush();
+    return this.flushOrSync(false, new Set());
   }
 
-  hsync(): Promise<void> {
+  hsync(flags: Iterable<HdfsSyncFlag> = []): Promise<void> {
+    return this.flushOrSync(true, hdfsSyncFlags(flags));
+  }
+
+  hasCapability(capability: string): boolean {
+    return capability.toLowerCase() === 'hflush' || capability.toLowerCase() === 'hsync';
+  }
+
+  private flushOrSync(sync: boolean, flags: ReadonlySet<HdfsSyncFlag>): Promise<void> {
     return this.runSerially(async () => {
       this.ensureWritable();
       try {
-        await this.#writer?.sync();
+        if (flags.has(HdfsSyncFlag.END_BLOCK) && this.#writer !== undefined) {
+          await this.finishCurrentBlock(true);
+        } else if (sync) {
+          await this.#writer?.sync();
+        } else {
+          await this.#writer?.flush();
+        }
       } catch (error) {
         throw await this.captureFailure(error);
+      }
+      if (this.#blockNeedsPersistence || flags.has(HdfsSyncFlag.UPDATE_LENGTH)) {
+        if (this.#options.fsync === undefined) {
+          if (flags.has(HdfsSyncFlag.UPDATE_LENGTH)) {
+            throw new UnsupportedOperationException('Updating the HDFS file length requires an fsync callback');
+          }
+          this.#blockNeedsPersistence = false;
+          return;
+        }
+        const length = this.#hasAllocatedBlock
+          ? this.#currentBlock === undefined ? this.#lastBlock?.numBytes ?? -1n : this.#currentBlockBytes
+          : -1n;
+        await this.#options.fsync(length);
+        this.#blockNeedsPersistence = false;
       }
     });
   }
@@ -117,7 +162,40 @@ export class HdfsOutputStream {
     });
   }
 
+  abort(): Promise<void> {
+    return this.runSerially(async () => {
+      if (this.#closed) return;
+      this.#closed = true;
+      this.#writer?.close();
+      this.#writer = undefined;
+      try {
+        if (this.#currentBlock !== undefined && !this.#appendingExistingBlock) {
+          await this.#options.abandonBlock(this.#currentBlock);
+        }
+      } finally {
+        this.#options.releaseLease?.();
+      }
+    });
+  }
+
   private async openNextBlock(): Promise<void> {
+    if (this.#appendBlock !== undefined) {
+      const previous = this.#appendBlock;
+      this.#appendingExistingBlock = true;
+      const reserved = await this.#options.updateBlockForPipeline!(previous);
+      const updated = { ...previous, generationStamp: reserved.generationStamp, blockToken: reserved.blockToken };
+      this.#currentBlock = updated;
+      this.#currentBlockBytes = previous.numBytes;
+      this.#writer = await HdfsDataNodeBlockWriter.connect(previousWithToken(previous, reserved), {
+        ...this.#options.blockWriter,
+        blockSize: this.#options.blockSize,
+      }, reserved.generationStamp);
+      await this.#options.updatePipeline!(previous, updated);
+      this.#appendBlock = undefined;
+      this.#hasAllocatedBlock = true;
+      this.#blockNeedsPersistence = true;
+      return;
+    }
     const block = await this.#options.addBlock(this.#lastBlock);
     this.#currentBlock = block;
     if (block.fileOffset !== this.#position) {
@@ -128,16 +206,19 @@ export class HdfsOutputStream {
       ...this.#options.blockWriter,
       blockSize: this.#options.blockSize,
     });
+    this.#hasAllocatedBlock = true;
+    this.#blockNeedsPersistence = true;
   }
 
-  private async finishCurrentBlock(): Promise<void> {
+  private async finishCurrentBlock(syncBlock = false): Promise<void> {
     if (this.#writer === undefined || this.#currentBlock === undefined) return;
     const writer = this.#writer;
     try {
-      this.#lastBlock = await writer.finish();
+      this.#lastBlock = await writer.finish(syncBlock);
       this.#writer = undefined;
       this.#currentBlock = undefined;
       this.#currentBlockBytes = 0n;
+      this.#appendingExistingBlock = false;
     } catch (error) {
       this.#failure = asError(error);
       writer.close();
@@ -155,6 +236,11 @@ export class HdfsOutputStream {
     if (this.#failure === undefined) this.#failure = asError(error);
     this.#writer?.close();
     this.#writer = undefined;
+    if (this.#appendingExistingBlock) {
+      this.#options.releaseLease?.();
+      this.#failure = new IOException('HDFS append failed and the existing block requires lease recovery', { cause: this.#failure });
+      return this.#failure;
+    }
     if (this.#currentBlock !== undefined) {
       try {
         await this.#options.abandonBlock(this.#currentBlock);
@@ -173,6 +259,7 @@ export class HdfsOutputStream {
         cause: new AggregateError([this.#failure, asError(completionError)]),
       });
     }
+    this.#options.releaseLease?.();
     return this.#failure;
   }
 
@@ -194,6 +281,10 @@ export class HdfsOutputStream {
     this.#tail = result.then(() => undefined, () => undefined);
     return result;
   }
+}
+
+function previousWithToken(previous: HdfsLocatedBlock, reserved: HdfsLocatedBlock): HdfsLocatedBlock {
+  return { ...previous, blockToken: reserved.blockToken };
 }
 
 function validateBufferRange(buffer: Uint8Array, offset: number, length: number): void {

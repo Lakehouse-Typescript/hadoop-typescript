@@ -1,13 +1,12 @@
 import { constants as bufferConstants } from 'node:buffer';
-import { createConnection } from 'node:net';
 import { ChecksumType, DataChecksum, EOFException, IOException, ProtobufReader, ProtobufWriter } from '../../common/io/index.js';
 import type { HdfsLocatedBlock } from '../protocol/block-locations.js';
 import {
-  DataNodeSocketReader,
-  connectDataNodeSocket,
+  type DataNodeSocketReader,
   validateDataNodeTimeout,
   writeDataNodeSocket,
 } from '../protocol/data-node-transport.js';
+import { openHdfsDataTransfer, type HdfsDataTransferProtection } from '../protocol/data-transfer-sasl.js';
 
 const dataTransferVersion = 28;
 const readBlockOpcode = 81;
@@ -15,13 +14,38 @@ const defaultMaximumPacketSize = 16 * 1024 * 1024;
 
 export interface HdfsBlockReadOptions {
   readonly clientName: string;
+  readonly signal?: AbortSignal;
   readonly verifyChecksum?: boolean;
   readonly connectTimeoutMs?: number;
   readonly socketTimeoutMs?: number;
   readonly maximumPacketSize?: number;
+  readonly dataTransferProtection?: HdfsDataTransferProtection;
 }
 
-interface BlockPacket {
+/** Reads the checksum type advertised by an older DataNode. */
+export async function readDataNodeChecksumType(
+  block: HdfsLocatedBlock,
+  host: string,
+  port: number,
+  options: HdfsBlockReadOptions,
+): Promise<ChecksumType> {
+  const connectTimeout = options.connectTimeoutMs ?? 20_000;
+  const socketTimeout = options.socketTimeoutMs ?? 60_000;
+  validateDataNodeTimeout(connectTimeout, 'DataNode connect timeout');
+  validateDataNodeTimeout(socketTimeout, 'DataNode socket timeout');
+  const { socket, input } = await openHdfsDataTransfer({
+    host, port, connectTimeoutMs: connectTimeout, socketTimeoutMs: socketTimeout,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  }, block.blockToken, options.dataTransferProtection);
+  try {
+    await writeDataNodeSocket(socket, encodeReadBlockRequest(block, 0n, 1n, options.clientName, true));
+    return decodeBlockReadResponse(await input.readDelimitedMessage(1024 * 1024)).checksum.getChecksumType();
+  } finally {
+    socket.destroy();
+  }
+}
+
+export interface BlockPacket {
   readonly offsetInBlock: bigint;
   readonly seqno: bigint;
   readonly lastPacketInBlock: boolean;
@@ -29,7 +53,7 @@ interface BlockPacket {
   readonly checksums: Buffer;
 }
 
-interface BlockReadResponse {
+export interface BlockReadResponse {
   readonly checksum: DataChecksum;
   readonly chunkOffset: bigint;
 }
@@ -43,14 +67,31 @@ export async function readDataNodeBlock(
   datanodePort: number,
   options: HdfsBlockReadOptions,
 ): Promise<Buffer> {
-  const blockOffset = toNonNegativeBigInt(startOffset, 'block offset');
   const byteLength = toNonNegativeBigInt(length, 'read length');
-  if (byteLength === 0n) return Buffer.alloc(0);
-  if (blockOffset + byteLength > block.numBytes) {
-    throw new RangeError(`HDFS block read ends past block length ${block.numBytes}`);
-  }
   if (byteLength > BigInt(bufferConstants.MAX_LENGTH)) {
     throw new RangeError(`HDFS block read exceeds the Node buffer limit: ${byteLength}`);
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of readDataNodeBlockChunks(block, startOffset, byteLength, datanodeHost, datanodePort, options)) {
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, Number(byteLength));
+}
+
+/** Streams a verified block range, closing the connection when iteration ends. */
+export async function* readDataNodeBlockChunks(
+  block: HdfsLocatedBlock,
+  startOffset: number | bigint,
+  length: number | bigint,
+  datanodeHost: string,
+  datanodePort: number,
+  options: HdfsBlockReadOptions,
+): AsyncGenerator<Buffer, void, unknown> {
+  const blockOffset = toNonNegativeBigInt(startOffset, 'block offset');
+  const byteLength = toNonNegativeBigInt(length, 'read length');
+  if (byteLength === 0n) return;
+  if (blockOffset + byteLength > block.numBytes) {
+    throw new RangeError(`HDFS block read ends past block length ${block.numBytes}`);
   }
   if (datanodeHost.length === 0) throw new RangeError('DataNode host must not be empty');
   if (!Number.isInteger(datanodePort) || datanodePort < 1 || datanodePort > 0xffff) {
@@ -63,22 +104,18 @@ export async function readDataNodeBlock(
     throw new RangeError(`Invalid DataNode packet size limit: ${maximumPacketSize}`);
   }
 
-  const socket = createConnection({ host: datanodeHost, port: datanodePort });
-  socket.setNoDelay(true);
+  const { socket, input } = await openHdfsDataTransfer({
+    host: datanodeHost, port: datanodePort, connectTimeoutMs: options.connectTimeoutMs ?? 20_000,
+    socketTimeoutMs: options.socketTimeoutMs ?? 60_000,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  }, block.blockToken, options.dataTransferProtection);
   try {
-    await connectDataNodeSocket(socket, options.connectTimeoutMs ?? 20_000);
-    const input = new DataNodeSocketReader(socket);
-    const socketTimeout = options.socketTimeoutMs ?? 60_000;
-    if (socketTimeout > 0) {
-      socket.setTimeout(socketTimeout, () => socket.destroy(new IOException(`DataNode read timed out after ${socketTimeout} ms`)));
-    }
     const verifyChecksum = options.verifyChecksum ?? true;
     await writeDataNodeSocket(socket, encodeReadBlockRequest(block, blockOffset, byteLength, options.clientName, verifyChecksum));
 
     const response = decodeBlockReadResponse(await input.readDelimitedMessage(1024 * 1024));
     validateChunkOffset(response.chunkOffset, blockOffset, response.checksum.getBytesPerChecksum());
 
-    const output: Buffer[] = [];
     let nextExpectedPacketOffset = response.chunkOffset;
     let nextReadOffset = blockOffset;
     let expectedSequenceNumber = 0n;
@@ -113,8 +150,8 @@ export async function readDataNodeBlock(
         if (copyEnd > nextReadOffset) {
           const sliceStart = Number(nextReadOffset > copyStart ? nextReadOffset - packet.offsetInBlock : copyStart - packet.offsetInBlock);
           const sliceEnd = Number(copyEnd - packet.offsetInBlock);
-          output.push(Buffer.from(packet.data.subarray(sliceStart, sliceEnd)));
           nextReadOffset = copyEnd;
+          yield Buffer.from(packet.data.subarray(sliceStart, sliceEnd));
         }
       }
     }
@@ -123,7 +160,6 @@ export async function readDataNodeBlock(
     }
     await writeDataNodeSocket(socket, encodeClientReadStatus(verifyChecksum));
     socket.end();
-    return Buffer.concat(output, Number(byteLength));
   } finally {
     socket.destroy();
   }
@@ -170,7 +206,7 @@ function encodeReadBlockRequest(
   return Buffer.concat([header, request]);
 }
 
-function decodeBlockReadResponse(data: Uint8Array): BlockReadResponse {
+export function decodeBlockReadResponse(data: Uint8Array): BlockReadResponse {
   const reader = new ProtobufReader(data);
   let status: number | undefined;
   let message: string | undefined;
@@ -185,7 +221,7 @@ function decodeBlockReadResponse(data: Uint8Array): BlockReadResponse {
     }
   }
   if (status === undefined) throw new IOException('BlockOpResponseProto is missing required field status');
-  if (status !== 0) throw new IOException(`DataNode rejected READ_BLOCK with status ${status}${message === undefined ? '' : `: ${message}`}`);
+  if (status !== 0) throw new IOException(`DataNode rejected the block transfer with status ${status}${message === undefined ? '' : `: ${message}`}`);
   if (checksumInfo === undefined) throw new IOException('BlockOpResponseProto is missing read checksum information');
 
   let checksum: DataChecksum | undefined;
@@ -230,7 +266,7 @@ function validateChunkOffset(chunkOffset: bigint, requestedOffset: bigint, bytes
   }
 }
 
-async function readBlockPacket(input: DataNodeSocketReader, maximumPacketSize: number): Promise<BlockPacket> {
+export async function readBlockPacket(input: DataNodeSocketReader, maximumPacketSize: number): Promise<BlockPacket> {
   const fixedHeader = await input.readExactly(6);
   const payloadLength = fixedHeader.readInt32BE(0);
   const protobufHeaderLength = fixedHeader.readInt16BE(4);

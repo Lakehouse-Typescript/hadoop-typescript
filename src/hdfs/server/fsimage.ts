@@ -22,6 +22,7 @@ import {
   encodeHdfsErasureCodingPolicyProto,
   HDFS_ERASURE_CODING_POLICY_XATTR_NAME,
   HDFS_SYSTEM_ERASURE_CODING_POLICIES,
+  isHdfsReplicationPolicyName,
   type HdfsErasureCodingPolicy,
   validateHdfsErasureCodingPolicy,
 } from '../protocol/erasure-coding-policy.js';
@@ -56,10 +57,16 @@ interface FsImageSection {
 export interface HdfsFsImageSnapshot {
   readonly metadata: HdfsFsImageMetadata;
   readonly entries: readonly HdfsNamespaceEntry[];
+  readonly managerSections: HdfsFsImageManagerSections;
   readonly erasureCodingPolicies: readonly HdfsErasureCodingPolicy[];
   readonly snapshotCounter: number;
   readonly snapshottableDirectories: readonly bigint[];
   readonly snapshots: readonly HdfsFsImageDirectorySnapshot[];
+}
+
+export interface HdfsFsImageManagerSections {
+  readonly secretManager: Buffer;
+  readonly cacheManager: Buffer;
 }
 
 export interface HdfsFsImageDirectorySnapshot {
@@ -69,6 +76,7 @@ export interface HdfsFsImageDirectorySnapshot {
   readonly name: string;
   readonly modificationTime: bigint;
   readonly entries: readonly HdfsNamespaceEntry[];
+  readonly followingOpenFileIds?: readonly bigint[];
 }
 
 export interface HdfsFsImageSnapshotHistory {
@@ -80,6 +88,9 @@ export interface HdfsFsImageSnapshotHistory {
 export interface HdfsFsImageSerializationOptions {
   readonly compressionCodec?: CompressionCodec;
   readonly erasureCodingPolicies?: readonly HdfsErasureCodingPolicy[];
+  readonly managerSections?: HdfsFsImageManagerSections;
+  readonly secretManager?: Buffer;
+  readonly cacheManager?: Buffer;
 }
 
 interface ParsedFsImageInode {
@@ -261,15 +272,15 @@ export function serializeHdfsFsImage(
   const snapshotSection = serializeSnapshotSection(serializedHistory, users, groups, xAttrNames);
   const snapshotDiffSection = serializeSnapshotDiffSection(serializedHistory, users, groups, xAttrNames);
   const inodeReferenceSection = serializeSnapshotReferences(serializedHistory);
-  const secretManagerSection = new ProtobufWriter()
-    .writeUInt32(1, 0)
-    .writeUInt32(2, 0)
-    .writeUInt32(3, 0)
-    .writeUInt32(4, 0);
-  const cacheManagerSection = new ProtobufWriter()
-    .writeUInt64(1, 1n)
-    .writeUInt32(2, 0)
-    .writeUInt32(3, 0);
+  const managerSections = options.managerSections ?? {
+    secretManager: new ProtobufWriter().writeUInt32(1, 0).writeUInt32(2, 0)
+      .writeUInt32(3, 0).writeUInt32(4, 0).toDelimitedBuffer(),
+    cacheManager: new ProtobufWriter().writeUInt64(1, 1n).writeUInt32(2, 0).writeUInt32(3, 0).toDelimitedBuffer(),
+  };
+  const secretManager = options.secretManager ?? managerSections.secretManager;
+  const cacheManager = options.cacheManager ?? managerSections.cacheManager;
+  validateManagerSection(secretManager, 'SECRET_MANAGER');
+  validateManagerSection(cacheManager, 'CACHE_MANAGER');
   const stringTableRecords = serializeStringTable(users, groups, xAttrNames);
 
   const sections: FsImageSection[] = [
@@ -281,8 +292,8 @@ export function serializeHdfsFsImage(
     { name: 'SNAPSHOT', data: snapshotSection },
     { name: 'SNAPSHOT_DIFF', data: snapshotDiffSection },
     { name: 'INODE_REFERENCE', data: inodeReferenceSection },
-    { name: 'SECRET_MANAGER', data: secretManagerSection.toDelimitedBuffer() },
-    { name: 'CACHE_MANAGER', data: cacheManagerSection.toDelimitedBuffer() },
+    { name: 'SECRET_MANAGER', data: secretManager },
+    { name: 'CACHE_MANAGER', data: cacheManager },
     { name: 'STRING_TABLE', data: stringTableRecords },
   ];
   const compressionCodec = options.compressionCodec;
@@ -414,7 +425,12 @@ export function parseHdfsFsImage(
   const snapshotSection = parseSnapshotSection(requireSection(sections, 'SNAPSHOT'));
   const erasureCodingPolicies = parseErasureCodingSection(requireSection(sections, 'ERASURE_CODING'));
   const snapshotDiffs = parseSnapshotDiffSections(Buffer.concat(orderedSnapshotDiffParts), references);
-  verifyFeatureSections(sections);
+  const managerSections = {
+    secretManager: requireSection(sections, 'SECRET_MANAGER'),
+    cacheManager: requireSection(sections, 'CACHE_MANAGER'),
+  };
+  validateManagerSection(managerSections.secretManager, 'SECRET_MANAGER');
+  validateManagerSection(managerSections.cacheManager, 'CACHE_MANAGER');
   const entries = reconstructNamespace(
     inodeSection.inodes,
     directories,
@@ -435,6 +451,7 @@ export function parseHdfsFsImage(
   return {
     metadata,
     entries,
+    managerSections,
     erasureCodingPolicies,
     snapshotCounter: snapshotSection.snapshotCounter,
     snapshottableDirectories: snapshotSection.snapshottableDirectories,
@@ -593,7 +610,7 @@ function validateSnapshotHistory(history: HdfsFsImageSnapshotHistory, entries: r
 function normalizeFsImagePath(path: string): string {
   if (path.length === 0 || path[0] !== '/' || path.includes('\0')) return '';
   if (path === '/') return path;
-  if (path.endsWith('/') || path.split('/').some((component) => component.length === 0 || component === '.' || component === '..')) {
+  if (path.endsWith('/') || path.slice(1).split('/').some((component) => component.length === 0 || component === '.' || component === '..')) {
     return '';
   }
   return path;
@@ -626,7 +643,7 @@ function prepareSnapshotHistory(
     const futureById = new Map(currentLocations);
     for (let index = snapshots.length - 1; index >= 0; index--) {
       const snapshot = snapshots[index]!;
-      const sourceById = indexSnapshotEntryLocations(snapshot.entries);
+      const sourceById = indexSnapshotEntryLocations(snapshot.entries, snapshot.rootPath);
       for (const [fileId, location] of sourceById) {
         const entry = location.entry;
         if (entry.path === snapshot.rootPath) continue;
@@ -680,12 +697,13 @@ function prepareSnapshotHistory(
 
 function indexSnapshotEntryLocations(
   entries: readonly HdfsNamespaceEntry[],
+  rootPath = '/',
 ): ReadonlyMap<bigint, { readonly entry: HdfsNamespaceEntry; readonly parentId?: bigint; readonly name: Buffer }> {
   const byPath = new Map(entries.map((entry) => [entry.path, entry]));
   const locations = new Map<bigint, { readonly entry: HdfsNamespaceEntry; readonly parentId?: bigint; readonly name: Buffer }>();
   for (const entry of entries) {
-    const parent = entry.path === '/' ? undefined : byPath.get(parentOf(entry.path));
-    if (entry.path !== '/' && (parent === undefined || !parent.directory)) {
+    const parent = entry.path === rootPath ? undefined : byPath.get(parentOf(entry.path));
+    if (entry.path !== rootPath && (parent === undefined || !parent.directory)) {
       throw new RangeError(`HDFS FSImage snapshot has no parent directory for ${entry.path}`);
     }
     locations.set(entry.fileId, {
@@ -762,8 +780,9 @@ function serializeSnapshotDiffSection(
   const records: Buffer[] = [];
   const fileDiffs = new Map<bigint, { snapshot: HdfsFsImageDirectorySnapshot; entry: HdfsNamespaceEntry }[]>();
   for (const snapshot of history.snapshots) {
+    const following = new Set(snapshot.followingOpenFileIds ?? []);
     for (const entry of snapshot.entries) {
-      if (entry.directory || entry.symlink !== undefined) continue;
+      if (entry.directory || entry.symlink !== undefined || following.has(entry.fileId)) continue;
       const diffs = fileDiffs.get(entry.fileId) ?? [];
       diffs.push({ snapshot, entry });
       fileDiffs.set(entry.fileId, diffs);
@@ -1807,11 +1826,27 @@ function parseSnapshotDirectoryDiff(
   };
 }
 
-function verifyFeatureSections(sections: ReadonlyMap<string, Buffer>): void {
-  if (readDelimitedMessages(requireSection(sections, 'SECRET_MANAGER')).length !== 1
-    || readDelimitedMessages(requireSection(sections, 'CACHE_MANAGER')).length !== 1) {
-    throw new IOException('HDFS FSImage manager state is not supported');
+function validateManagerSection(data: Buffer, name: 'SECRET_MANAGER' | 'CACHE_MANAGER'): void {
+  const sequence = new ProtobufReader(data);
+  const header = sequence.readDelimitedMessage();
+  let firstCount = 0;
+  let secondCount = 0;
+  let hasNextDirectiveId = false;
+  let hasPoolCount = false;
+  let hasDirectiveCount = false;
+  for (let field = header.nextField(); field !== null; field = header.nextField()) {
+    if (name === 'SECRET_MANAGER' && field.fieldNumber === 3) firstCount = header.readUInt32(field);
+    else if (name === 'SECRET_MANAGER' && field.fieldNumber === 4) secondCount = header.readUInt32(field);
+    else if (name === 'CACHE_MANAGER' && field.fieldNumber === 1) { header.readUInt64(field); hasNextDirectiveId = true; }
+    else if (name === 'CACHE_MANAGER' && field.fieldNumber === 2) { firstCount = header.readUInt32(field); hasPoolCount = true; }
+    else if (name === 'CACHE_MANAGER' && field.fieldNumber === 3) { secondCount = header.readUInt32(field); hasDirectiveCount = true; }
+    else header.skipField(field);
   }
+  const count = firstCount + secondCount;
+  if ((name === 'CACHE_MANAGER' && (!hasNextDirectiveId || !hasPoolCount || !hasDirectiveCount))
+    || count > sequence.remaining) throw new IOException(`Invalid HDFS FSImage ${name} header`);
+  for (let index = 0; index < count; index += 1) sequence.readDelimitedMessage();
+  if (!sequence.isAtEnd) throw new IOException(`HDFS FSImage ${name} section has extra records`);
 }
 
 function reconstructSnapshots(
@@ -1851,6 +1886,7 @@ function reconstructSnapshots(
     }
     const rootAttrs = stored.root;
     const entries: HdfsNamespaceEntry[] = [];
+    const followingOpenFileIds: bigint[] = [];
     const visited = new Set<bigint>();
     const visit = (inodeId: bigint, path: string, isRoot: boolean): void => {
       const inode = inodeById.get(inodeId);
@@ -1867,6 +1903,10 @@ function reconstructSnapshots(
         stringTable,
       );
       entries.push(entry);
+      if (inode.clientName !== undefined && currentById.has(inodeId)
+        && !(diffs.files.get(inodeId) ?? []).some((diff) => diff.snapshotId >= stored.id)) {
+        followingOpenFileIds.push(inodeId);
+      }
       if (!entry.directory) return;
       const children = snapshotChildren(inodeId, stored.id, inodeById, currentDirectories, diffs);
       const exactDiff = (diffs.directories.get(inodeId) ?? []).find((diff) => diff.snapshotId === stored.id);
@@ -1886,6 +1926,7 @@ function reconstructSnapshots(
       name,
       modificationTime: stored.root.modificationTime,
       entries,
+      ...(followingOpenFileIds.length === 0 ? {} : { followingOpenFileIds }),
     });
   }
   return snapshots.sort((left, right) => left.id - right.id);
@@ -2213,7 +2254,7 @@ function reconstructNamespace(
     const blocks = inode.blocks.map((block, index) => {
       const complete = !underConstruction || index < inode.blocks.length - 1;
       const fileOffset = length;
-      if (complete) length += block.numBytes;
+      length += block.numBytes;
       return {
         blockId: block.blockId,
         generationStamp: block.generationStamp,
@@ -2248,13 +2289,6 @@ function reconstructNamespace(
     }];
   });
   return result;
-}
-
-function readDelimitedMessages(data: Buffer): ProtobufReader[] {
-  const sequence = new ProtobufReader(data);
-  const records: ProtobufReader[] = [];
-  while (!sequence.isAtEnd) records.push(sequence.readDelimitedMessage());
-  return records;
 }
 
 function readOnlyDelimitedMessage(data: Buffer, sectionName: string): ProtobufReader {
@@ -2357,7 +2391,7 @@ function validateErasureCodingReferences(
         throw new IOException(`HDFS FSImage entry has an invalid erasure coding policy XAttr: ${entry.path}`);
       }
       const policyName = decodeHdfsErasureCodingPolicyXAttrValue(policyXAttr.value);
-      if (!policyNames.has(policyName)) {
+      if (!policyNames.has(policyName) && !isHdfsReplicationPolicyName(policyName)) {
         throw new IOException(`HDFS FSImage entry has an unknown erasure coding policy: ${entry.path} (${policyName})`);
       }
     }

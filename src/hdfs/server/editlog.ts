@@ -5,6 +5,17 @@ import { AclEntryScope, AclEntryType, validateAclEntries, type AclEntry } from '
 import { validateXAttr, type XAttr, type XAttrName } from '../../common/fs/xattr.js';
 import { xAttrKey } from '../../common/fs/xattr.js';
 import { decodeXAttrEditLogProto, encodeXAttrEditLogProto } from '../protocol/xattr.js';
+import {
+  readHdfsDelegationKey, readHdfsDelegationTokenIdentifier, writeHdfsDelegationKey, writeHdfsDelegationTokenIdentifier,
+} from '../protocol/delegation-token.js';
+import type { HdfsDelegationTokenEdit } from './delegation-token-manager.js';
+import type { HdfsCacheManagerEdit } from './cache-manager.js';
+import type { HdfsRpcId } from './rpc-retry-cache.js';
+import type { HdfsCacheDirectiveInfo, HdfsCachePoolInfo } from '../protocol/cache-directives.js';
+import {
+  createHdfsErasureCodingPolicyDefinition,
+  type HdfsErasureCodingPolicy,
+} from '../protocol/erasure-coding-policy.js';
 
 const layoutVersion = -67;
 const opcode = {
@@ -15,6 +26,10 @@ const opcode = {
   mkdir: 3,
   setReplication: 4,
   symlink: 17,
+  getDelegationToken: 18,
+  renewDelegationToken: 19,
+  cancelDelegationToken: 20,
+  updateDelegationKey: 21,
   concatDelete: 16,
   createSnapshot: 26,
   deleteSnapshot: 27,
@@ -32,6 +47,12 @@ const opcode = {
   setGenerationStampV2: 31,
   allocateBlockId: 32,
   addBlock: 33,
+  addCacheDirective: 34,
+  removeCacheDirective: 35,
+  addCachePool: 36,
+  modifyCachePool: 37,
+  removeCachePool: 38,
+  modifyCacheDirective: 39,
   append: 47,
   setAcl: 40,
   setXAttr: 41,
@@ -39,6 +60,10 @@ const opcode = {
   setStoragePolicy: 45,
   truncate: 46,
   setQuotaByStorageType: 48,
+  addErasureCodingPolicy: 49,
+  enableErasureCodingPolicy: 50,
+  disableErasureCodingPolicy: 51,
+  removeErasureCodingPolicy: 52,
 } as const;
 
 export interface HdfsEditBlock {
@@ -47,7 +72,7 @@ export interface HdfsEditBlock {
   readonly numBytes: bigint;
 }
 
-export type HdfsNamespaceEdit =
+export type HdfsNamespaceEdit = (HdfsDelegationTokenEdit | HdfsCacheManagerEdit
   | {
       readonly kind: 'mkdir';
       readonly inodeId: bigint;
@@ -88,6 +113,8 @@ export type HdfsNamespaceEdit =
   | { readonly kind: 'setQuota'; readonly path: string; readonly namespaceQuota: bigint; readonly spaceQuota: bigint }
   | { readonly kind: 'setQuotaByStorageType'; readonly path: string; readonly storageType: number; readonly quota: bigint }
   | { readonly kind: 'setStoragePolicy'; readonly path: string; readonly policyId: number }
+  | { readonly kind: 'addErasureCodingPolicy'; readonly policy: HdfsErasureCodingPolicy }
+  | { readonly kind: 'enableErasureCodingPolicy' | 'disableErasureCodingPolicy' | 'removeErasureCodingPolicy'; readonly name: string }
   | { readonly kind: 'setAcl'; readonly path: string; readonly entries: readonly AclEntry[] }
   | { readonly kind: 'setXAttr'; readonly path: string; readonly xAttrs: readonly XAttr[] }
   | { readonly kind: 'removeXAttr'; readonly path: string; readonly xAttrs: readonly XAttrName[] }
@@ -158,7 +185,7 @@ export type HdfsNamespaceEdit =
       readonly penultimateBlock: HdfsEditBlock | undefined;
       readonly lastBlock: HdfsEditBlock;
     }
-  | { readonly kind: 'updateBlocks'; readonly path: string; readonly blocks: readonly HdfsEditBlock[] };
+  | { readonly kind: 'updateBlocks'; readonly path: string; readonly blocks: readonly HdfsEditBlock[] }) & { readonly rpc?: HdfsRpcId };
 
 export interface HdfsEditSnapshotEntry {
   readonly path: string;
@@ -220,6 +247,40 @@ export function encodeHdfsEditLogSegmentStart(transactionId: bigint): Buffer {
 
 export function encodeHdfsEditLogOperation(transactionId: bigint, operation: HdfsNamespaceEdit): Buffer {
   switch (operation.kind) {
+    case 'addCacheDirective':
+    case 'modifyCacheDirective':
+      return encodeRecord(opcode[operation.kind], transactionId, (out) => {
+        writeCacheDirectiveInfo(out, operation.info);
+        writeRpcIds(out, operation.rpc);
+      });
+    case 'removeCacheDirective':
+      return encodeRecord(opcode.removeCacheDirective, transactionId, (out) => {
+        out.writeLong(operation.id);
+        writeRpcIds(out, operation.rpc);
+      });
+    case 'addCachePool':
+    case 'modifyCachePool':
+      return encodeRecord(opcode[operation.kind], transactionId, (out) => {
+        writeCachePoolInfo(out, operation.info);
+        writeRpcIds(out, operation.rpc);
+      });
+    case 'removeCachePool':
+      return encodeRecord(opcode.removeCachePool, transactionId, (out) => {
+        writeHdfsString(out, operation.poolName);
+        writeRpcIds(out, operation.rpc);
+      });
+    case 'getDelegationToken':
+    case 'renewDelegationToken':
+      return encodeRecord(opcode[operation.kind], transactionId, (out) => {
+        writeHdfsDelegationTokenIdentifier(out, operation.identifier);
+        out.writeLong(operation.expiryDate);
+      });
+    case 'cancelDelegationToken':
+      return encodeRecord(opcode.cancelDelegationToken, transactionId, (out) => {
+        writeHdfsDelegationTokenIdentifier(out, operation.identifier);
+      });
+    case 'updateDelegationKey':
+      return encodeRecord(opcode.updateDelegationKey, transactionId, (out) => writeHdfsDelegationKey(out, operation.key));
     case 'mkdir':
       return encodeRecord(opcode.mkdir, transactionId, (out) => {
         out.writeLong(operation.inodeId);
@@ -240,20 +301,20 @@ export function encodeHdfsEditLogOperation(transactionId: bigint, operation: Hdf
         out.writeLong(operation.modificationTime);
         out.writeLong(operation.accessTime);
         writePermissionStatus(out, operation.owner, operation.group, operation.permission);
-        writeDummyRpcIds(out);
+        writeRpcIds(out, operation.rpc);
       });
     case 'delete':
       return encodeRecord(opcode.delete, transactionId, (out) => {
         writeHdfsString(out, operation.path);
         out.writeLong(operation.timestamp);
-        writeDummyRpcIds(out);
+        writeRpcIds(out, operation.rpc);
       });
     case 'rename':
       return encodeRecord(opcode.renameOld, transactionId, (out) => {
         writeHdfsString(out, operation.source);
         writeHdfsString(out, operation.destination);
         out.writeLong(operation.timestamp);
-        writeDummyRpcIds(out);
+        writeRpcIds(out, operation.rpc);
       });
     case 'rename2':
       return encodeRecord(opcode.rename, transactionId, (out) => {
@@ -267,7 +328,7 @@ export function encodeHdfsEditLogOperation(transactionId: bigint, operation: Hdf
         if (options.length === 0) options.push(0);
         out.writeInt(options.length);
         for (const option of options) out.writeByte(option);
-        writeDummyRpcIds(out);
+        writeRpcIds(out, operation.rpc);
       });
     case 'concat':
       if (operation.sources.length === 0 || operation.sources.length > 1_048_576) {
@@ -278,7 +339,7 @@ export function encodeHdfsEditLogOperation(transactionId: bigint, operation: Hdf
         out.writeInt(operation.sources.length);
         for (const source of operation.sources) writeHdfsString(out, source);
         out.writeLong(operation.timestamp);
-        writeDummyRpcIds(out);
+        writeRpcIds(out, operation.rpc);
       });
     case 'setPermission':
       return encodeRecord(opcode.setPermissions, transactionId, (out) => {
@@ -319,6 +380,28 @@ export function encodeHdfsEditLogOperation(transactionId: bigint, operation: Hdf
         writeHdfsString(out, operation.path);
         out.writeByte(operation.policyId);
       });
+    case 'addErasureCodingPolicy':
+      return encodeRecord(opcode.addErasureCodingPolicy, transactionId, (out) => {
+        const { schema, cellSize } = operation.policy;
+        writeHdfsString(out, schema.codecName);
+        out.writeInt(schema.dataUnits);
+        out.writeInt(schema.parityUnits);
+        out.writeInt(cellSize);
+        const options = Object.entries(schema.options ?? {});
+        out.writeInt(options.length);
+        for (const [key, value] of options) {
+          writeHdfsString(out, key);
+          writeHdfsString(out, value);
+        }
+        writeRpcIds(out, operation.rpc);
+      });
+    case 'enableErasureCodingPolicy':
+    case 'disableErasureCodingPolicy':
+    case 'removeErasureCodingPolicy':
+      return encodeRecord(opcode[operation.kind], transactionId, (out) => {
+        writeHdfsString(out, operation.name);
+        writeRpcIds(out, operation.rpc);
+      });
     case 'setAcl':
       return encodeRecord(opcode.setAcl, transactionId, (out) => {
         const aclEdit = new ProtobufWriter().writeString(1, operation.path);
@@ -328,12 +411,12 @@ export function encodeHdfsEditLogOperation(transactionId: bigint, operation: Hdf
     case 'setXAttr':
       return encodeRecord(opcode.setXAttr, transactionId, (out) => {
         out.write(encodeXAttrEditLogProto(operation.path, operation.xAttrs));
-        writeDummyRpcIds(out);
+        writeRpcIds(out, operation.rpc);
       });
     case 'removeXAttr':
       return encodeRecord(opcode.removeXAttr, transactionId, (out) => {
         out.write(encodeXAttrEditLogProto(operation.path, operation.xAttrs.map((xAttr) => ({ ...xAttr }))));
-        writeDummyRpcIds(out);
+        writeRpcIds(out, operation.rpc);
       });
     case 'truncate':
       return encodeRecord(opcode.truncate, transactionId, (out) => {
@@ -353,14 +436,14 @@ export function encodeHdfsEditLogOperation(transactionId: bigint, operation: Hdf
         writeHdfsString(out, operation.snapshotRoot);
         writeHdfsString(out, operation.snapshotName);
         out.writeLong(operation.modificationTime);
-        writeDummyRpcIds(out);
+        writeRpcIds(out, operation.rpc);
       });
     case 'deleteSnapshot':
       return encodeRecord(opcode.deleteSnapshot, transactionId, (out) => {
         writeHdfsString(out, operation.snapshotRoot);
         writeHdfsString(out, operation.snapshotName);
         out.writeLong(operation.modificationTime);
-        writeDummyRpcIds(out);
+        writeRpcIds(out, operation.rpc);
       });
     case 'renameSnapshot':
       return encodeRecord(opcode.renameSnapshot, transactionId, (out) => {
@@ -368,7 +451,7 @@ export function encodeHdfsEditLogOperation(transactionId: bigint, operation: Hdf
         writeHdfsString(out, operation.oldName);
         writeHdfsString(out, operation.newName);
         out.writeLong(operation.modificationTime);
-        writeDummyRpcIds(out);
+        writeRpcIds(out, operation.rpc);
       });
     case 'add':
       return encodeRecord(opcode.add, transactionId, (out) => {
@@ -387,7 +470,7 @@ export function encodeHdfsEditLogOperation(transactionId: bigint, operation: Hdf
         out.writeBoolean(operation.overwrite);
         out.writeByte(operation.storagePolicyId ?? 0);
         out.writeByte(operation.erasureCodingPolicyId ?? 0);
-        writeDummyRpcIds(out);
+        writeRpcIds(out, operation.rpc);
       });
     case 'close':
       return encodeRecord(opcode.close, transactionId, (out) => {
@@ -406,10 +489,10 @@ export function encodeHdfsEditLogOperation(transactionId: bigint, operation: Hdf
         writeHdfsString(out, operation.clientName);
         writeHdfsString(out, operation.clientMachine);
         out.writeBoolean(operation.newBlock);
-        writeDummyRpcIds(out);
+        writeRpcIds(out, operation.rpc);
       });
     case 'allocateBlockId':
-      return encodeRecord(opcode.allocateBlockId, transactionId, (out) => out.writeLong(operation.blockId));
+      return encodeRecord(opcode.allocateBlockId, transactionId, (out) => writeBlockId(out, operation.blockId));
     case 'setGenerationStampV2':
       return encodeRecord(opcode.setGenerationStampV2, transactionId, (out) => out.writeLong(operation.generationStamp));
     case 'addBlock':
@@ -418,13 +501,13 @@ export function encodeHdfsEditLogOperation(transactionId: bigint, operation: Hdf
         writeCompactBlockArray(out, operation.penultimateBlock === undefined
           ? [operation.lastBlock]
           : [operation.penultimateBlock, operation.lastBlock]);
-        writeDummyRpcIds(out);
+        writeRpcIds(out, operation.rpc);
       });
     case 'updateBlocks':
       return encodeRecord(opcode.updateBlocks, transactionId, (out) => {
         writeHdfsString(out, operation.path);
         writeCompactBlockArray(out, operation.blocks);
-        writeDummyRpcIds(out);
+        writeRpcIds(out, operation.rpc);
       });
   }
 }
@@ -730,15 +813,106 @@ function encodeRecord(recordOpcode: number, transactionId: bigint, writePayload:
   return output.toBuffer();
 }
 
-function writeDummyRpcIds(output: DataOutputBuffer): void {
-  output.writeShort(0);
-  output.writeInt(-2);
+function writeCacheDirectiveInfo(output: DataOutputBuffer, info: HdfsCacheDirectiveInfo): void {
+  if (info.id === undefined) throw new IOException('A cache directive edit requires an ID');
+  output.writeLong(info.id);
+  const flags = (info.path === undefined ? 0 : 1) | (info.replication === undefined ? 0 : 2)
+    | (info.pool === undefined ? 0 : 4) | (info.expiration === undefined ? 0 : 8);
+  output.writeInt(flags);
+  if (info.path !== undefined) writeHdfsString(output, info.path);
+  if (info.replication !== undefined) output.writeShort(info.replication);
+  if (info.pool !== undefined) writeHdfsString(output, info.pool);
+  if (info.expiration !== undefined) {
+    if (info.expiration.relative) throw new IOException('A cache directive edit requires an absolute expiration');
+    output.writeLong(info.expiration.millis);
+  }
+}
+
+function readCacheDirectiveInfo(input: DataInputBuffer): HdfsCacheDirectiveInfo {
+  const id = input.readLong();
+  const flags = input.readInt();
+  if ((flags & ~15) !== 0) throw new IOException('Unknown cache directive edit flags');
+  return {
+    id, ...((flags & 1) === 0 ? {} : { path: readHdfsString(input) }),
+    ...((flags & 2) === 0 ? {} : { replication: input.readShort() }),
+    ...((flags & 4) === 0 ? {} : { pool: readHdfsString(input) }),
+    ...((flags & 8) === 0 ? {} : { expiration: { millis: input.readLong(), relative: false } }),
+  };
+}
+
+function writeCachePoolInfo(output: DataOutputBuffer, info: HdfsCachePoolInfo): void {
+  writeHdfsString(output, info.poolName);
+  const flags = (info.ownerName === undefined ? 0 : 1) | (info.groupName === undefined ? 0 : 2)
+    | (info.mode === undefined ? 0 : 4) | (info.limit === undefined ? 0 : 8)
+    | (info.maxRelativeExpiryMs === undefined ? 0 : 16) | (info.defaultReplication === undefined ? 0 : 32);
+  output.writeInt(flags);
+  if (info.ownerName !== undefined) writeHdfsString(output, info.ownerName);
+  if (info.groupName !== undefined) writeHdfsString(output, info.groupName);
+  if (info.mode !== undefined) output.writeShort(info.mode);
+  if (info.limit !== undefined) output.writeLong(info.limit);
+  if (info.maxRelativeExpiryMs !== undefined) output.writeLong(info.maxRelativeExpiryMs);
+  if (info.defaultReplication !== undefined) output.writeShort(info.defaultReplication);
+}
+
+function readCachePoolInfo(input: DataInputBuffer): HdfsCachePoolInfo {
+  const poolName = readHdfsString(input);
+  const flags = input.readInt();
+  if ((flags & ~63) !== 0) throw new IOException('Unknown cache pool edit flags');
+  return {
+    poolName, ...((flags & 1) === 0 ? {} : { ownerName: readHdfsString(input) }),
+    ...((flags & 2) === 0 ? {} : { groupName: readHdfsString(input) }),
+    ...((flags & 4) === 0 ? {} : { mode: input.readUnsignedShort() }),
+    ...((flags & 8) === 0 ? {} : { limit: input.readLong() }),
+    ...((flags & 16) === 0 ? {} : { maxRelativeExpiryMs: input.readLong() }),
+    ...((flags & 32) === 0 ? {} : { defaultReplication: input.readShort() }),
+  };
+}
+
+function writeRpcIds(output: DataOutputBuffer, rpc: HdfsRpcId | undefined): void {
+  output.writeShort(rpc?.clientId.length ?? 0);
+  if (rpc !== undefined) output.write(rpc.clientId);
+  output.writeInt(rpc?.callId ?? -2);
 }
 
 function readRecord(recordOpcode: number, transactionId: bigint, input: DataInputBuffer): HdfsEditLogRecord {
   if (recordOpcode === opcode.startLogSegment) return { transactionId, opcode: recordOpcode, kind: 'startLogSegment' };
   if (recordOpcode === opcode.endLogSegment) return { transactionId, opcode: recordOpcode, kind: 'endLogSegment' };
   switch (recordOpcode) {
+    case opcode.addCacheDirective:
+    case opcode.modifyCacheDirective: {
+      const info = readCacheDirectiveInfo(input);
+      const rpc = readRpcIds(input);
+      const kind = recordOpcode === opcode.addCacheDirective ? 'addCacheDirective' : 'modifyCacheDirective';
+      return { transactionId, opcode: recordOpcode, operation: { kind, info, ...(rpc === undefined ? {} : { rpc }) } };
+    }
+    case opcode.removeCacheDirective: {
+      const id = input.readLong();
+      const rpc = readRpcIds(input);
+      return { transactionId, opcode: recordOpcode, operation: { kind: 'removeCacheDirective', id, ...(rpc === undefined ? {} : { rpc }) } };
+    }
+    case opcode.addCachePool:
+    case opcode.modifyCachePool: {
+      const info = readCachePoolInfo(input);
+      const rpc = readRpcIds(input);
+      const kind = recordOpcode === opcode.addCachePool ? 'addCachePool' : 'modifyCachePool';
+      return { transactionId, opcode: recordOpcode, operation: { kind, info, ...(rpc === undefined ? {} : { rpc }) } };
+    }
+    case opcode.removeCachePool: {
+      const poolName = readHdfsString(input);
+      const rpc = readRpcIds(input);
+      return { transactionId, opcode: recordOpcode, operation: { kind: 'removeCachePool', poolName, ...(rpc === undefined ? {} : { rpc }) } };
+    }
+    case opcode.getDelegationToken:
+    case opcode.renewDelegationToken: {
+      const identifier = readHdfsDelegationTokenIdentifier(input);
+      const expiryDate = input.readLong();
+      const kind = recordOpcode === opcode.getDelegationToken ? 'getDelegationToken' : 'renewDelegationToken';
+      return { transactionId, opcode: recordOpcode, operation: { kind, identifier, expiryDate } };
+    }
+    case opcode.cancelDelegationToken:
+      return { transactionId, opcode: recordOpcode, operation: { kind: 'cancelDelegationToken', identifier: readHdfsDelegationTokenIdentifier(input) } };
+    case opcode.updateDelegationKey:
+      return { transactionId, opcode: recordOpcode, operation: { kind: 'updateDelegationKey', key: readHdfsDelegationKey(input) } };
     case opcode.mkdir: {
       const inodeId = input.readLong();
       const path = readHdfsString(input);
@@ -768,25 +942,25 @@ function readRecord(recordOpcode: number, transactionId: bigint, input: DataInpu
       const owner = readTextString(input);
       const group = readTextString(input);
       const permission = input.readShort() & 0xffff;
-      readRpcIds(input);
+      const rpc = readRpcIds(input);
       return {
         transactionId,
         opcode: recordOpcode,
-        operation: { kind: 'symlink', inodeId, path, target, modificationTime, accessTime, permission, owner, group },
+        operation: { kind: 'symlink', inodeId, path, target, modificationTime, accessTime, permission, owner, group, ...(rpc === undefined ? {} : { rpc }) },
       };
     }
     case opcode.delete: {
       const path = readHdfsString(input);
       const timestamp = input.readLong();
-      readDummyRpcIds(input);
-      return { transactionId, opcode: recordOpcode, operation: { kind: 'delete', path, timestamp } };
+      const rpc = readRpcIds(input);
+      return { transactionId, opcode: recordOpcode, operation: { kind: 'delete', path, timestamp, ...(rpc === undefined ? {} : { rpc }) } };
     }
     case opcode.renameOld: {
       const source = readHdfsString(input);
       const destination = readHdfsString(input);
       const timestamp = input.readLong();
-      readDummyRpcIds(input);
-      return { transactionId, opcode: recordOpcode, operation: { kind: 'rename', source, destination, timestamp } };
+      const rpc = readRpcIds(input);
+      return { transactionId, opcode: recordOpcode, operation: { kind: 'rename', source, destination, timestamp, ...(rpc === undefined ? {} : { rpc }) } };
     }
     case opcode.rename: {
       const source = readHdfsString(input);
@@ -797,7 +971,7 @@ function readRecord(recordOpcode: number, transactionId: bigint, input: DataInpu
         throw new IOException(`Invalid HDFS edit log RENAME option count: ${optionsLength}`);
       }
       const options = Array.from({ length: optionsLength }, () => input.readUnsignedByte());
-      readDummyRpcIds(input);
+      const rpc = readRpcIds(input);
       return {
         transactionId,
         opcode: recordOpcode,
@@ -808,6 +982,7 @@ function readRecord(recordOpcode: number, transactionId: bigint, input: DataInpu
           timestamp,
           overwrite: options.includes(1),
           moveToTrash: options.includes(2),
+          ...(rpc === undefined ? {} : { rpc }),
         },
       };
     }
@@ -819,8 +994,8 @@ function readRecord(recordOpcode: number, transactionId: bigint, input: DataInpu
       }
       const sources = Array.from({ length: sourceCount }, () => readHdfsString(input));
       const timestamp = input.readLong();
-      readDummyRpcIds(input);
-      return { transactionId, opcode: recordOpcode, operation: { kind: 'concat', target, sources, timestamp } };
+      const rpc = readRpcIds(input);
+      return { transactionId, opcode: recordOpcode, operation: { kind: 'concat', target, sources, timestamp, ...(rpc === undefined ? {} : { rpc }) } };
     }
     case opcode.setPermissions: {
       const path = readHdfsString(input);
@@ -869,6 +1044,41 @@ function readRecord(recordOpcode: number, transactionId: bigint, input: DataInpu
       const policyId = input.readByte();
       return { transactionId, opcode: recordOpcode, operation: { kind: 'setStoragePolicy', path, policyId } };
     }
+    case opcode.addErasureCodingPolicy: {
+      const codecName = readHdfsString(input);
+      const dataUnits = input.readInt();
+      const parityUnits = input.readInt();
+      const cellSize = input.readInt();
+      const optionCount = input.readInt();
+      if (optionCount < 0 || optionCount > 1024) throw new IOException('Invalid HDFS erasure coding schema option count');
+      const options = Object.create(null) as Record<string, string>;
+      for (let index = 0; index < optionCount; index += 1) {
+        const key = readHdfsString(input);
+        if (Object.hasOwn(options, key)) throw new IOException(`Duplicate HDFS erasure coding schema option: ${key}`);
+        options[key] = readHdfsString(input);
+      }
+      const rpc = readRpcIds(input);
+      try {
+        const policy = createHdfsErasureCodingPolicyDefinition({
+          schema: { codecName, dataUnits, parityUnits, ...(optionCount === 0 ? {} : { options }) }, cellSize,
+        });
+        return {
+          transactionId, opcode: recordOpcode,
+          operation: { kind: 'addErasureCodingPolicy', policy, ...(rpc === undefined ? {} : { rpc }) },
+        };
+      } catch (error) {
+        throw new IOException('Invalid HDFS erasure coding policy in edit log', { cause: error });
+      }
+    }
+    case opcode.enableErasureCodingPolicy:
+    case opcode.disableErasureCodingPolicy:
+    case opcode.removeErasureCodingPolicy: {
+      const name = readHdfsString(input);
+      const rpc = readRpcIds(input);
+      const kind = recordOpcode === opcode.enableErasureCodingPolicy ? 'enableErasureCodingPolicy'
+        : recordOpcode === opcode.disableErasureCodingPolicy ? 'disableErasureCodingPolicy' : 'removeErasureCodingPolicy';
+      return { transactionId, opcode: recordOpcode, operation: { kind, name, ...(rpc === undefined ? {} : { rpc }) } };
+    }
     case opcode.setAcl: {
       const aclEdit = readDelimitedProtobuf(input, 'ACL edit log record');
       let path: string | undefined;
@@ -887,13 +1097,13 @@ function readRecord(recordOpcode: number, transactionId: bigint, input: DataInpu
       if (parsed.src === undefined || parsed.src.length === 0 || parsed.xAttrs.length === 0) {
         throw new IOException('HDFS edit log XAttr operation is missing src or XAttrs');
       }
-      readRpcIds(input);
+      const rpc = readRpcIds(input);
       return {
         transactionId,
         opcode: recordOpcode,
         operation: recordOpcode === opcode.setXAttr
-          ? { kind: 'setXAttr', path: parsed.src, xAttrs: parsed.xAttrs }
-          : { kind: 'removeXAttr', path: parsed.src, xAttrs: parsed.xAttrs.map(({ namespace, name }) => ({ namespace, name })) },
+          ? { kind: 'setXAttr', path: parsed.src, xAttrs: parsed.xAttrs, ...(rpc === undefined ? {} : { rpc }) }
+          : { kind: 'removeXAttr', path: parsed.src, xAttrs: parsed.xAttrs.map(({ namespace, name }) => ({ namespace, name })), ...(rpc === undefined ? {} : { rpc }) },
       };
     }
     case opcode.truncate: {
@@ -934,22 +1144,22 @@ function readRecord(recordOpcode: number, transactionId: bigint, input: DataInpu
       const snapshotRoot = readHdfsString(input);
       const snapshotName = readHdfsString(input);
       const modificationTime = input.readLong();
-      readRpcIds(input);
+      const rpc = readRpcIds(input);
       return {
         transactionId,
         opcode: recordOpcode,
-        operation: { kind: 'createSnapshot', snapshotRoot, snapshotName, modificationTime },
+        operation: { kind: 'createSnapshot', snapshotRoot, snapshotName, modificationTime, ...(rpc === undefined ? {} : { rpc }) },
       };
     }
     case opcode.deleteSnapshot: {
       const snapshotRoot = readHdfsString(input);
       const snapshotName = readHdfsString(input);
       const modificationTime = input.readLong();
-      readRpcIds(input);
+      const rpc = readRpcIds(input);
       return {
         transactionId,
         opcode: recordOpcode,
-        operation: { kind: 'deleteSnapshot', snapshotRoot, snapshotName, modificationTime },
+        operation: { kind: 'deleteSnapshot', snapshotRoot, snapshotName, modificationTime, ...(rpc === undefined ? {} : { rpc }) },
       };
     }
     case opcode.renameSnapshot: {
@@ -957,11 +1167,11 @@ function readRecord(recordOpcode: number, transactionId: bigint, input: DataInpu
       const oldName = readHdfsString(input);
       const newName = readHdfsString(input);
       const modificationTime = input.readLong();
-      readRpcIds(input);
+      const rpc = readRpcIds(input);
       return {
         transactionId,
         opcode: recordOpcode,
-        operation: { kind: 'renameSnapshot', snapshotRoot, oldName, newName, modificationTime },
+        operation: { kind: 'renameSnapshot', snapshotRoot, oldName, newName, modificationTime, ...(rpc === undefined ? {} : { rpc }) },
       };
     }
     case opcode.add: {
@@ -990,13 +1200,14 @@ function readRecord(recordOpcode: number, transactionId: bigint, input: DataInpu
       if (erasureCodingPolicyId < 0 || erasureCodingPolicyId > 0x7f) {
         throw new IOException(`HDFS edit log ADD has an invalid erasure coding policy ID: ${erasureCodingPolicyId}`);
       }
-      readRpcIds(input);
+      const rpc = readRpcIds(input);
       return {
         transactionId,
         opcode: recordOpcode,
         operation: {
           kind: 'add', inodeId, path, replication, modificationTime, accessTime, blockSize,
           blocks, owner, group, permission, clientName, clientMachine, overwrite,
+          ...(rpc === undefined ? {} : { rpc }),
           ...(storagePolicyId === 0 ? {} : { storagePolicyId }),
           ...(erasureCodingPolicyId === 0 ? {} : { erasureCodingPolicyId }),
           ...(aclEntries === undefined ? {} : { aclEntries }),
@@ -1026,11 +1237,14 @@ function readRecord(recordOpcode: number, transactionId: bigint, input: DataInpu
       const clientName = readHdfsString(input);
       const clientMachine = readHdfsString(input);
       const newBlock = input.readBoolean();
-      readRpcIds(input);
-      return { transactionId, opcode: recordOpcode, operation: { kind: 'append', path, clientName, clientMachine, newBlock } };
+      const rpc = readRpcIds(input);
+      return {
+        transactionId, opcode: recordOpcode,
+        operation: { kind: 'append', path, clientName, clientMachine, newBlock, ...(rpc === undefined ? {} : { rpc }) },
+      };
     }
     case opcode.allocateBlockId:
-      return { transactionId, opcode: recordOpcode, operation: { kind: 'allocateBlockId', blockId: input.readLong() } };
+      return { transactionId, opcode: recordOpcode, operation: { kind: 'allocateBlockId', blockId: readBlockId(input) } };
     case opcode.setGenerationStampV2:
       return { transactionId, opcode: recordOpcode, operation: { kind: 'setGenerationStampV2', generationStamp: input.readLong() } };
     case opcode.addBlock: {
@@ -1047,8 +1261,11 @@ function readRecord(recordOpcode: number, transactionId: bigint, input: DataInpu
     case opcode.updateBlocks: {
       const path = readHdfsString(input);
       const blocks = readCompactBlockArray(input);
-      readRpcIds(input);
-      return { transactionId, opcode: recordOpcode, operation: { kind: 'updateBlocks', path, blocks } };
+      const rpc = readRpcIds(input);
+      return {
+        transactionId, opcode: recordOpcode,
+        operation: { kind: 'updateBlocks', path, blocks, ...(rpc === undefined ? {} : { rpc }) },
+      };
     }
     default:
       return { transactionId, opcode: recordOpcode };
@@ -1074,15 +1291,13 @@ function storageTypeFromEditLogOrdinal(ordinal: number): number {
   return type;
 }
 
-function readDummyRpcIds(input: DataInputBuffer): void {
-  readRpcIds(input);
-}
-
-function readRpcIds(input: DataInputBuffer): void {
+function readRpcIds(input: DataInputBuffer): HdfsRpcId | undefined {
   const length = input.readShort() & 0xffff;
-  if (length < 0 || length > 1024) throw new IOException(`Invalid edit log RPC client ID length: ${length}`);
-  WritableUtils.skipFully(input, length);
-  input.readInt();
+  if (length > 1024) throw new IOException(`Invalid edit log RPC client ID length: ${length}`);
+  const clientId = Buffer.alloc(length);
+  input.readFully(clientId);
+  const callId = input.readInt();
+  return length === 16 && callId >= 0 ? { clientId, callId } : undefined;
 }
 
 function readHdfsString(input: DataInputBuffer): string {
@@ -1161,10 +1376,21 @@ function writePermissionStatus(output: DataOutputBuffer, owner: string, group: s
   output.writeShort(permission);
 }
 
+function writeBlockId(output: DataOutputBuffer, blockId: bigint): void {
+  if (blockId < -(1n << 63n) || blockId > (1n << 64n) - 1n) {
+    throw new RangeError(`HDFS block ID is outside the 64-bit range: ${blockId}`);
+  }
+  output.writeLong(BigInt.asIntN(64, blockId));
+}
+
+function readBlockId(input: DataInputBuffer): bigint {
+  return BigInt.asUintN(64, input.readLong());
+}
+
 function writeRawBlockArray(output: DataOutputBuffer, blocks: readonly HdfsEditBlock[]): void {
   output.writeInt(blocks.length);
   for (const block of blocks) {
-    output.writeLong(block.blockId);
+    writeBlockId(output, block.blockId);
     output.writeLong(block.numBytes);
     output.writeLong(block.generationStamp);
   }
@@ -1175,7 +1401,7 @@ function writeCompactBlockArray(output: DataOutputBuffer, blocks: readonly HdfsE
   let previousSize = 0n;
   let previousGenerationStamp = 0n;
   for (const block of blocks) {
-    output.writeLong(block.blockId);
+    writeBlockId(output, block.blockId);
     WritableUtils.writeVLong(output, block.numBytes - previousSize);
     WritableUtils.writeVLong(output, block.generationStamp - previousGenerationStamp);
     previousSize = block.numBytes;
@@ -1190,7 +1416,7 @@ function readRawBlockArray(input: DataInputBuffer): HdfsEditBlock[] {
   }
   const blocks: HdfsEditBlock[] = [];
   for (let index = 0; index < count; index += 1) {
-    blocks.push({ blockId: input.readLong(), numBytes: input.readLong(), generationStamp: input.readLong() });
+    blocks.push({ blockId: readBlockId(input), numBytes: input.readLong(), generationStamp: input.readLong() });
   }
   return blocks;
 }
@@ -1204,7 +1430,7 @@ function readCompactBlockArray(input: DataInputBuffer): HdfsEditBlock[] {
   let previousSize = 0n;
   let previousGenerationStamp = 0n;
   for (let index = 0; index < count; index += 1) {
-    const blockId = input.readLong();
+    const blockId = readBlockId(input);
     previousSize += WritableUtils.readVLong(input);
     previousGenerationStamp += WritableUtils.readVLong(input);
     blocks.push({ blockId, numBytes: previousSize, generationStamp: previousGenerationStamp });
@@ -1236,7 +1462,7 @@ function deriveFileLifecycleEdits(
 
   if (!previous.underConstruction && current.underConstruction) {
     if (previous.clientName !== undefined || current.clientName === undefined
-      || previous.length !== current.length || !sameBlocks(previous.blocks, current.blocks)) return undefined;
+      || previous.length !== current.length || !isValidAppendTransition(previous, current)) return undefined;
     return [{
       kind: 'append',
       path: current.path,
@@ -1286,6 +1512,19 @@ function deriveFileLifecycleEdits(
   return undefined;
 }
 
+function isValidAppendTransition(previous: HdfsEditSnapshotEntry, current: HdfsEditSnapshotEntry): boolean {
+  if (sameBlocks(previous.blocks, current.blocks)) return true;
+  const oldLast = previous.blocks.at(-1);
+  const newLast = current.blocks.at(-1);
+  return current.clientNewBlock !== true && oldLast !== undefined && newLast !== undefined
+    && previous.blocks.length === current.blocks.length
+    && sameBlocks(previous.blocks.slice(0, -1), current.blocks.slice(0, -1))
+    && oldLast.complete && !newLast.complete
+    && oldLast.blockId === newLast.blockId && oldLast.generationStamp === newLast.generationStamp
+    && oldLast.fileOffset === newLast.fileOffset && oldLast.numBytes === newLast.numBytes
+    && BigInt(oldLast.numBytes) < BigInt(previous.blockSize);
+}
+
 function sameFileConfiguration(left: HdfsEditSnapshotEntry, right: HdfsEditSnapshotEntry): boolean {
   return !left.directory && !right.directory && left.symlink === undefined && right.symlink === undefined
     && left.path === right.path
@@ -1326,7 +1565,7 @@ function isValidAbandonBlockTransition(previous: HdfsEditSnapshotEntry, current:
   return previousLast !== undefined
     && !previousLast.complete
     && current.blocks.length === previous.blocks.length - 1
-    && current.length === previous.length
+    && BigInt(current.length) === BigInt(previous.length) - BigInt(previousLast.numBytes)
     && sameBlocks(previous.blocks.slice(0, -1), current.blocks)
     && hasValidBlockLayout(previous)
     && hasValidBlockLayout(current);

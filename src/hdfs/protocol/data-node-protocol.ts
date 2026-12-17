@@ -1,6 +1,16 @@
-import { IOException, ProtobufReader, ProtobufWriter } from '../../common/io/index.js';
+import { IOException, ProtobufReader, ProtobufWireType, ProtobufWriter } from '../../common/io/index.js';
 import type { ProtobufRpcRequestHeader } from '../../common/ipc/index.js';
-import { HdfsStorageType, type HdfsDataNodeInfo } from './block-locations.js';
+import {
+  decodeHdfsExportedBlockKeys, encodeHdfsExportedBlockKeys, type HdfsExportedBlockKeys,
+} from './block-token.js';
+import {
+  decodeExtendedBlock, encodeExtendedBlock, encodeLocatedBlockProto, HdfsStorageType,
+  type HdfsDataNodeInfo, type HdfsLocatedBlock,
+} from './block-locations.js';
+import {
+  decodeHdfsErasureCodingPolicyProto, encodeHdfsErasureCodingPolicyProto, type HdfsErasureCodingPolicy,
+} from './erasure-coding-policy.js';
+import { getHdfsStripedInternalBlockLength } from './erasure-coding-codec.js';
 import {
   decodeRecoveringBlockProto,
   encodeRecoveringBlockProto,
@@ -9,6 +19,8 @@ import {
 
 export const DATA_NODE_PROTOCOL_NAME = 'org.apache.hadoop.hdfs.server.protocol.DatanodeProtocol';
 export const DATA_NODE_PROTOCOL_VERSION = 28n;
+export const DATA_NODE_LIFELINE_PROTOCOL_NAME = 'org.apache.hadoop.hdfs.server.protocol.DatanodeLifelineProtocol';
+export const DATA_NODE_LIFELINE_PROTOCOL_VERSION = 1n;
 export const HDFS_SOFTWARE_VERSION = '3.5.0';
 export const HDFS_NAMENODE_LAYOUT_VERSION = -67;
 export const HDFS_DATANODE_LAYOUT_VERSION = -57;
@@ -36,18 +48,32 @@ export interface HdfsDataNodeStorageReport {
   readonly dfsUsed: bigint;
   readonly remaining: bigint;
   readonly blockPoolUsed: bigint;
+  readonly failed?: boolean;
+  readonly storageState?: HdfsDataNodeStorageState;
+  readonly nonDfsUsed?: bigint;
+  readonly mount?: string;
+}
+
+export enum HdfsDataNodeStorageState {
+  NORMAL = 0,
+  READ_ONLY_SHARED = 1,
 }
 
 export interface HdfsDataNodeHeartbeat {
   readonly info: HdfsDataNodeInfo;
   readonly storageInfo: HdfsStorageInfo;
   readonly reports: readonly HdfsDataNodeStorageReport[];
+  readonly xceiverCount: number;
+  readonly xmitsInProgress: number;
+  readonly cacheCapacity: bigint;
+  readonly cacheUsed: bigint;
 }
 
 export interface HdfsDataNodeRegistration {
   readonly info: HdfsDataNodeInfo;
   readonly storageInfo: HdfsStorageInfo;
   readonly softwareVersion: string;
+  readonly blockKeys: HdfsExportedBlockKeys;
 }
 
 export interface HdfsDataNodeBlockReport {
@@ -69,9 +95,43 @@ export interface HdfsDataNodeFullBlockReport {
   readonly info: HdfsDataNodeInfo;
   readonly storageInfo: HdfsStorageInfo;
   readonly blockPoolId: string;
+  readonly reports: readonly HdfsDataNodeStorageBlockReport[];
+}
+
+export interface HdfsDataNodeStorageBlockReport {
   readonly storageUuid: string;
   readonly storageType: HdfsStorageType;
+  readonly storageState?: HdfsDataNodeStorageState;
   readonly blocks: readonly HdfsDataNodeBlockReport[];
+}
+
+export enum HdfsReceivedDeletedBlockStatus {
+  RECEIVING = 1,
+  RECEIVED = 2,
+  DELETED = 3,
+}
+
+export enum HdfsDataNodeErrorCode {
+  NOTIFY = 0,
+  DISK_ERROR = 1,
+  INVALID_BLOCK = 2,
+  FATAL_DISK_ERROR = 3,
+}
+
+export interface HdfsDataNodeIncrementalBlockReport {
+  readonly info: HdfsDataNodeInfo;
+  readonly storageInfo: HdfsStorageInfo;
+  readonly blockPoolId: string;
+  readonly reports: readonly {
+    readonly storageUuid: string;
+    readonly storageType?: HdfsStorageType;
+    readonly storageState?: HdfsDataNodeStorageState;
+    readonly blocks: readonly {
+      readonly block: HdfsDataNodeBlockReport;
+      readonly status: HdfsReceivedDeletedBlockStatus;
+      readonly deleteHint?: string;
+    }[];
+  }[];
 }
 
 export interface HdfsDataNodeInvalidation {
@@ -95,6 +155,16 @@ export interface HdfsDataNodeBlockTransfer {
   readonly blocks: readonly HdfsDataNodeTransferBlock[];
 }
 
+export interface HdfsDataNodeErasureCodingReconstruction {
+  readonly blockPoolId: string;
+  readonly blockId: bigint;
+  readonly generationStamp: bigint;
+  readonly numBytes: bigint;
+  readonly policy: HdfsErasureCodingPolicy;
+  readonly sources: readonly { readonly index: number; readonly info: HdfsDataNodeInfo }[];
+  readonly targets: readonly (HdfsDataNodeTransferTarget & { readonly index: number })[];
+}
+
 export interface HdfsDataNodeRecoveryTarget {
   readonly info: HdfsDataNodeInfo;
   readonly storageUuid: string;
@@ -113,9 +183,79 @@ export interface HdfsCommitBlockSynchronizationRequest {
 }
 
 export interface HdfsDataNodeHeartbeatCommands {
+  readonly register: boolean;
   readonly invalidations: readonly HdfsDataNodeInvalidation[];
   readonly transfers: readonly HdfsDataNodeBlockTransfer[];
   readonly recoveries: readonly HdfsRecoveringBlock[];
+  readonly reconstructions: readonly HdfsDataNodeErasureCodingReconstruction[];
+  readonly cacheCommands: readonly HdfsDataNodeCacheCommand[];
+  readonly blockKeys?: HdfsExportedBlockKeys;
+}
+
+export interface HdfsDataNodeCacheCommand {
+  readonly action: 'CACHE' | 'UNCACHE';
+  readonly blockPoolId: string;
+  readonly blockIds: readonly bigint[];
+}
+
+export function encodeDataNodeCacheReportRequest(
+  info: HdfsDataNodeInfo, blockPoolId: string, blockIds: readonly bigint[], namespaceInfo: HdfsNamespaceInfo,
+): Buffer {
+  const request = new ProtobufWriter().writeMessage(1, encodeDatanodeRegistration(info, namespaceInfo))
+    .writeString(2, blockPoolId);
+  writePackedBlockIds(request, 3, blockIds);
+  return request.toBuffer();
+}
+
+export function decodeDataNodeCacheReportRequest(data: Uint8Array): {
+  readonly registration: HdfsDataNodeRegistration; readonly blockPoolId: string; readonly blockIds: readonly bigint[];
+} {
+  const reader = new ProtobufReader(data);
+  let registration: HdfsDataNodeRegistration | undefined, blockPoolId: string | undefined;
+  const blockIds: bigint[] = [];
+  for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+    if (field.fieldNumber === 1) registration = decodeDatanodeRegistration(reader.readMessage(field));
+    else if (field.fieldNumber === 2) blockPoolId = reader.readString(field);
+    else if (field.fieldNumber === 3) readPackedBlockIds(reader, field, blockIds);
+    else reader.skipField(field);
+  }
+  if (registration === undefined || blockPoolId === undefined) throw new IOException('CacheReportRequestProto is incomplete');
+  return { registration, blockPoolId, blockIds };
+}
+
+export function decodeDataNodeCacheReportResponse(data: Uint8Array): HdfsDataNodeCacheCommand | undefined {
+  const reader = new ProtobufReader(data);
+  let command: HdfsDataNodeCacheCommand | undefined;
+  for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+    if (field.fieldNumber === 1) {
+      const decoded = decodeDatanodeCommand(reader.readMessage(field));
+      if (decoded?.kind === 'CACHE_COMMAND') command = decoded.value;
+    } else reader.skipField(field);
+  }
+  return command;
+}
+
+function writePackedBlockIds(writer: ProtobufWriter, field: number, ids: readonly bigint[]): void {
+  if (ids.length === 0) return;
+  const bytes: number[] = [];
+  for (const id of ids) {
+    let value = BigInt.asUintN(64, id);
+    while (value > 0x7fn) {
+      bytes.push(Number(value & 0x7fn) | 0x80);
+      value >>= 7n;
+    }
+    bytes.push(Number(value));
+  }
+  writer.writeBytes(field, Buffer.from(bytes));
+}
+
+function readPackedBlockIds(
+  reader: ProtobufReader, field: NonNullable<ReturnType<ProtobufReader['nextField']>>, ids: bigint[],
+): void {
+  if (field.wireType === ProtobufWireType.LENGTH_DELIMITED) {
+    const packed = reader.readMessage(field);
+    while (!packed.isAtEnd) ids.push(packed.readRawVarint());
+  } else ids.push(reader.readUInt64(field));
 }
 
 export function createDataNodeProtocolMethodHeader(methodName: string): ProtobufRpcRequestHeader {
@@ -124,6 +264,12 @@ export function createDataNodeProtocolMethodHeader(methodName: string): Protobuf
     declaringClassProtocolName: DATA_NODE_PROTOCOL_NAME,
     clientProtocolVersion: DATA_NODE_PROTOCOL_VERSION,
   };
+}
+
+export function encodeDataNodeReportBadBlocksRequest(blocks: readonly HdfsLocatedBlock[]): Buffer {
+  const request = new ProtobufWriter();
+  for (const block of blocks) request.writeMessage(1, encodeLocatedBlockProto(block));
+  return request.toBuffer();
 }
 
 export function encodeVersionRequest(): Buffer {
@@ -193,20 +339,19 @@ export function encodeSendHeartbeatRequest(
   info: HdfsDataNodeInfo,
   reports: readonly HdfsDataNodeStorageReport[],
   namespaceInfo: HdfsNamespaceInfo,
+  metrics: {
+    readonly xceiverCount?: number; readonly xmitsInProgress?: number;
+    readonly cacheCapacity?: bigint; readonly cacheUsed?: bigint;
+  } = {},
 ): Buffer {
   const request = new ProtobufWriter().writeMessage(1, encodeDatanodeRegistration(info, namespaceInfo));
   for (const report of reports) {
-    const storage = new ProtobufWriter()
-      .writeString(1, report.storageUuid)
-      .writeEnum(3, report.storageType);
-    request.writeMessage(2, new ProtobufWriter()
-      .writeString(1, report.storageUuid)
-      .writeUInt64(3, report.capacity)
-      .writeUInt64(4, report.dfsUsed)
-      .writeUInt64(5, report.remaining)
-      .writeUInt64(6, report.blockPoolUsed)
-      .writeMessage(7, storage));
+    request.writeMessage(2, encodeStorageReport(report));
   }
+  if (metrics.xmitsInProgress !== undefined) request.writeUInt32(3, metrics.xmitsInProgress);
+  if (metrics.xceiverCount !== undefined) request.writeUInt32(4, metrics.xceiverCount);
+  if (metrics.cacheCapacity !== undefined) request.writeUInt64(6, metrics.cacheCapacity);
+  if (metrics.cacheUsed !== undefined) request.writeUInt64(7, metrics.cacheUsed);
   return request.toBuffer();
 }
 
@@ -266,36 +411,71 @@ export function decodeBlockReportRequest(data: Uint8Array): HdfsDataNodeFullBloc
   let registration: ProtobufReader | undefined;
   let decodedRegistration: HdfsDataNodeRegistration | undefined;
   let blockPoolId: string | undefined;
-  let storageUuid: string | undefined;
-  let storageType: HdfsStorageType | undefined;
-  let blocks: readonly HdfsDataNodeBlockReport[] | undefined;
+  const reports: HdfsDataNodeStorageBlockReport[] = [];
   let field: ReturnType<ProtobufReader['nextField']>;
   while ((field = root.nextField()) !== null) {
     switch (field.fieldNumber) {
       case 1: registration = root.readMessage(field); decodedRegistration = decodeDatanodeRegistration(registration); break;
       case 2: blockPoolId = root.readString(field); break;
       case 3: {
-        const report = decodeStorageBlockReport(root.readMessage(field));
-        storageUuid = report.storageUuid;
-        storageType = report.storageType;
-        blocks = report.blocks;
+        reports.push(decodeStorageBlockReport(root.readMessage(field)));
         break;
       }
       default: root.skipField(field);
     }
   }
-  if (registration === undefined || decodedRegistration === undefined || blockPoolId === undefined
-    || storageUuid === undefined || storageType === undefined || blocks === undefined) {
+  if (registration === undefined || decodedRegistration === undefined || blockPoolId === undefined || reports.length === 0) {
     throw new IOException('BlockReportRequestProto is missing required fields');
+  }
+  if (new Set(reports.map((report) => report.storageUuid)).size !== reports.length) {
+    throw new IOException('BlockReportRequestProto repeats a storage UUID');
   }
   return {
     info: decodedRegistration.info,
     storageInfo: decodedRegistration.storageInfo,
     blockPoolId,
-    storageUuid,
-    storageType,
-    blocks,
+    reports,
   };
+}
+
+export function encodeBlockReceivedAndDeletedRequest(
+  info: HdfsDataNodeInfo, namespaceInfo: HdfsNamespaceInfo, blockPoolId: string,
+  reports: HdfsDataNodeIncrementalBlockReport['reports'],
+): Buffer {
+  const request = new ProtobufWriter().writeMessage(1, encodeDatanodeRegistration(info, namespaceInfo))
+    .writeString(2, blockPoolId);
+  for (const report of reports) {
+    const storage = new ProtobufWriter().writeString(1, report.storageUuid);
+    if (report.storageState !== undefined) storage.writeEnum(2, report.storageState);
+    if (report.storageType !== undefined) storage.writeEnum(3, report.storageType);
+    const entry = new ProtobufWriter().writeString(1, report.storageUuid).writeMessage(3, storage);
+    for (const change of report.blocks) {
+      const block = new ProtobufWriter().writeUInt64(1, change.block.blockId)
+        .writeUInt64(2, change.block.generationStamp).writeUInt64(3, change.block.numBytes);
+      const info = new ProtobufWriter().writeMessage(1, block).writeEnum(3, change.status);
+      if (change.deleteHint !== undefined) info.writeString(2, change.deleteHint);
+      entry.writeMessage(2, info);
+    }
+    request.writeMessage(3, entry);
+  }
+  return request.toBuffer();
+}
+
+export function decodeBlockReceivedAndDeletedRequest(data: Uint8Array): HdfsDataNodeIncrementalBlockReport {
+  const root = new ProtobufReader(data);
+  let registration: HdfsDataNodeRegistration | undefined;
+  let blockPoolId: string | undefined;
+  const reports: HdfsDataNodeIncrementalBlockReport['reports'][number][] = [];
+  for (let field = root.nextField(); field !== null; field = root.nextField()) {
+    if (field.fieldNumber === 1) registration = decodeDatanodeRegistration(root.readMessage(field));
+    else if (field.fieldNumber === 2) blockPoolId = root.readString(field);
+    else if (field.fieldNumber === 3) reports.push(decodeStorageReceivedDeletedBlocks(root.readMessage(field)));
+    else root.skipField(field);
+  }
+  if (registration === undefined || blockPoolId === undefined) {
+    throw new IOException('BlockReceivedAndDeletedRequestProto is missing required fields');
+  }
+  return { info: registration.info, storageInfo: registration.storageInfo, blockPoolId, reports };
 }
 
 export function decodeRegisterDatanodeRequest(data: Uint8Array): HdfsDataNodeRegistration {
@@ -310,11 +490,36 @@ export function decodeRegisterDatanodeRequest(data: Uint8Array): HdfsDataNodeReg
   return decodeDatanodeRegistration(registration);
 }
 
+export function decodeDataNodeErrorReportRequest(data: Uint8Array): {
+  readonly registration: HdfsDataNodeRegistration;
+  readonly errorCode: number;
+  readonly message: string;
+} {
+  const root = new ProtobufReader(data);
+  let registration: HdfsDataNodeRegistration | undefined;
+  let errorCode: number | undefined;
+  let message: string | undefined;
+  for (let field = root.nextField(); field !== null; field = root.nextField()) {
+    if (field.fieldNumber === 1) registration = decodeDatanodeRegistration(root.readMessage(field));
+    else if (field.fieldNumber === 2) errorCode = root.readUInt32(field);
+    else if (field.fieldNumber === 3) message = root.readString(field);
+    else root.skipField(field);
+  }
+  if (registration === undefined || errorCode === undefined || message === undefined) {
+    throw new IOException('ErrorReportRequestProto is missing required fields');
+  }
+  return { registration, errorCode, message };
+}
+
 export function decodeSendHeartbeatRequest(data: Uint8Array): HdfsDataNodeHeartbeat {
   const root = new ProtobufReader(data);
   let registration: ProtobufReader | undefined;
   let decodedRegistration: HdfsDataNodeRegistration | undefined;
   const reports: HdfsDataNodeStorageReport[] = [];
+  let xceiverCount = 0;
+  let xmitsInProgress = 0;
+  let cacheCapacity = 0n;
+  let cacheUsed = 0n;
   let field: ReturnType<ProtobufReader['nextField']>;
   while ((field = root.nextField()) !== null) {
     if (field.fieldNumber === 1) {
@@ -322,15 +527,28 @@ export function decodeSendHeartbeatRequest(data: Uint8Array): HdfsDataNodeHeartb
       decodedRegistration = decodeDatanodeRegistration(registration);
     }
     else if (field.fieldNumber === 2) reports.push(decodeStorageReport(root.readMessage(field)));
+    else if (field.fieldNumber === 3) xmitsInProgress = root.readUInt32(field);
+    else if (field.fieldNumber === 4) xceiverCount = root.readUInt32(field);
+    else if (field.fieldNumber === 6) cacheCapacity = root.readUInt64(field);
+    else if (field.fieldNumber === 7) cacheUsed = root.readUInt64(field);
     else root.skipField(field);
   }
   if (registration === undefined || decodedRegistration === undefined) {
     throw new IOException('HeartbeatRequestProto is missing registration');
   }
-  return { info: decodedRegistration.info, storageInfo: decodedRegistration.storageInfo, reports };
+  return {
+    info: decodedRegistration.info, storageInfo: decodedRegistration.storageInfo, reports,
+    xceiverCount, xmitsInProgress, cacheCapacity, cacheUsed,
+  };
 }
 
-export function encodeRegisterDatanodeResponse(data: Uint8Array): Buffer {
+export function encodeRegisterDatanodeResponse(data: Uint8Array, keys?: HdfsExportedBlockKeys): Buffer {
+  if (keys !== undefined) {
+    const registration = decodeRegisterDatanodeRequest(data);
+    return new ProtobufWriter().writeMessage(1, encodeDatanodeRegistration(
+      registration.info, { storageInfo: registration.storageInfo }, keys, registration.softwareVersion,
+    )).toBuffer();
+  }
   const request = new ProtobufReader(data);
   let registration: Buffer | undefined;
   let field: ReturnType<ProtobufReader['nextField']>;
@@ -345,16 +563,24 @@ export function encodeRegisterDatanodeResponse(data: Uint8Array): Buffer {
 export function decodeSendHeartbeatResponse(data: Uint8Array): HdfsDataNodeHeartbeatCommands {
   const root = new ProtobufReader(data);
   let hasHaStatus = false;
+  let register = false;
   const invalidations: HdfsDataNodeInvalidation[] = [];
   const transfers: HdfsDataNodeBlockTransfer[] = [];
   const recoveries: HdfsRecoveringBlock[] = [];
+  const reconstructions: HdfsDataNodeErasureCodingReconstruction[] = [];
+  const cacheCommands: HdfsDataNodeCacheCommand[] = [];
+  let blockKeys: HdfsExportedBlockKeys | undefined;
   let field: ReturnType<ProtobufReader['nextField']>;
   while ((field = root.nextField()) !== null) {
     if (field.fieldNumber === 1) {
       const command = decodeDatanodeCommand(root.readMessage(field));
-      if (command?.kind === 'INVALIDATE') invalidations.push(command.value);
+      if (command?.kind === 'REGISTER') register = true;
+      else if (command?.kind === 'INVALIDATE') invalidations.push(command.value);
       else if (command?.kind === 'TRANSFER') transfers.push(command.value);
       else if (command?.kind === 'RECOVERY') recoveries.push(...command.value);
+      else if (command?.kind === 'RECONSTRUCT') reconstructions.push(...command.value);
+      else if (command?.kind === 'CACHE_COMMAND') cacheCommands.push(command.value);
+      else if (command?.kind === 'KEY_UPDATE') blockKeys = command.value;
     } else if (field.fieldNumber === 2) {
       const haStatus = root.readMessage(field);
       let hasState = false;
@@ -370,16 +596,35 @@ export function decodeSendHeartbeatResponse(data: Uint8Array): HdfsDataNodeHeart
     } else root.skipField(field);
   }
   if (!hasHaStatus) throw new IOException('HeartbeatResponseProto is missing haStatus');
-  return { invalidations, transfers, recoveries };
+  return { register, invalidations, transfers, recoveries, reconstructions, cacheCommands, ...(blockKeys === undefined ? {} : { blockKeys }) };
 }
 
 export function encodeSendHeartbeatResponse(
   invalidations: readonly HdfsDataNodeInvalidation[] = [],
   transfers: readonly HdfsDataNodeBlockTransfer[] = [],
   recoveries: readonly HdfsRecoveringBlock[] = [],
+  register = false,
+  reconstructions: readonly HdfsDataNodeErasureCodingReconstruction[] = [],
+  blockKeys?: HdfsExportedBlockKeys,
+  cacheCommands: readonly HdfsDataNodeCacheCommand[] = [],
 ): Buffer {
   const haStatus = new ProtobufWriter().writeEnum(1, 0).writeUInt64(2, 0n);
   const response = new ProtobufWriter().writeMessage(2, haStatus);
+  if (register) {
+    return response.writeMessage(1, new ProtobufWriter()
+      .writeEnum(1, 5)
+      .writeMessage(6, Buffer.alloc(0))).toBuffer();
+  }
+  if (blockKeys !== undefined) {
+    response.writeMessage(1, new ProtobufWriter().writeEnum(1, 4)
+      .writeMessage(6, new ProtobufWriter().writeMessage(1, encodeHdfsExportedBlockKeys(blockKeys))));
+  }
+  for (const command of cacheCommands) {
+    const blockIds = new ProtobufWriter().writeEnum(1, command.action === 'CACHE' ? 1 : 2)
+      .writeString(2, command.blockPoolId);
+    writePackedBlockIds(blockIds, 3, command.blockIds);
+    response.writeMessage(1, new ProtobufWriter().writeEnum(1, 8).writeMessage(8, blockIds));
+  }
   for (const invalidation of invalidations) {
     const blockCommand = new ProtobufWriter()
       .writeEnum(1, 2)
@@ -428,6 +673,13 @@ export function encodeSendHeartbeatResponse(
     response.writeMessage(1, new ProtobufWriter()
       .writeEnum(1, 2)
       .writeMessage(4, recoveryCommand));
+  }
+  if (reconstructions.length > 0) {
+    const command = new ProtobufWriter();
+    for (const reconstruction of reconstructions) {
+      command.writeMessage(1, encodeErasureCodingReconstruction(reconstruction));
+    }
+    response.writeMessage(1, new ProtobufWriter().writeEnum(1, 9).writeMessage(9, command));
   }
   return response.toBuffer();
 }
@@ -487,23 +739,24 @@ function decodeStorageInfo(message: ProtobufReader): HdfsStorageInfo {
   return { layoutVersion, namespaceId, clusterId, cTime };
 }
 
-function encodeDatanodeRegistration(info: HdfsDataNodeInfo, namespaceInfo: HdfsNamespaceInfo): Buffer {
+function encodeDatanodeRegistration(
+  info: HdfsDataNodeInfo, namespaceInfo: Pick<HdfsNamespaceInfo, 'storageInfo'>,
+  blockKeys?: HdfsExportedBlockKeys, softwareVersion = HDFS_SOFTWARE_VERSION,
+): Buffer {
   const storageInfo = new ProtobufWriter()
     .writeUInt32(1, HDFS_DATANODE_LAYOUT_VERSION >>> 0)
     .writeUInt32(2, namespaceInfo.storageInfo.namespaceId)
     .writeString(3, namespaceInfo.storageInfo.clusterId)
     .writeUInt64(4, namespaceInfo.storageInfo.cTime);
-  const currentKey = new ProtobufWriter().writeUInt32(1, 0).writeUInt64(2, 0n);
-  const keys = new ProtobufWriter()
-    .writeBool(1, false)
-    .writeUInt64(2, 0n)
-    .writeUInt64(3, 0n)
-    .writeMessage(4, currentKey);
+  const keys = encodeHdfsExportedBlockKeys(blockKeys ?? {
+    enabled: false, updateInterval: 0n, tokenLifetime: 0n,
+    currentKey: { id: 0, expiryDate: 0n, key: Buffer.alloc(0) }, allKeys: [],
+  });
   return new ProtobufWriter()
     .writeMessage(1, encodeDatanodeId(info))
     .writeMessage(2, storageInfo)
     .writeMessage(3, keys)
-    .writeString(4, HDFS_SOFTWARE_VERSION)
+    .writeString(4, softwareVersion)
     .toBuffer();
 }
 
@@ -522,21 +775,21 @@ function decodeDatanodeRegistration(registration: ProtobufReader): HdfsDataNodeR
   let info: HdfsDataNodeInfo | undefined;
   let storageInfo: HdfsStorageInfo | undefined;
   let softwareVersion: string | undefined;
-  let hasKeys = false;
+  let blockKeys: HdfsExportedBlockKeys | undefined;
   let field: ReturnType<ProtobufReader['nextField']>;
   while ((field = registration.nextField()) !== null) {
     switch (field.fieldNumber) {
       case 1: info = decodeDatanodeIdMessage(registration.readMessage(field)); break;
       case 2: storageInfo = decodeStorageInfo(registration.readMessage(field)); break;
-      case 3: registration.skipField(field); hasKeys = true; break;
+      case 3: blockKeys = decodeHdfsExportedBlockKeys(registration.readBytes(field)); break;
       case 4: softwareVersion = registration.readString(field); break;
       default: registration.skipField(field);
     }
   }
-  if (info === undefined || storageInfo === undefined || !hasKeys || softwareVersion === undefined) {
+  if (info === undefined || storageInfo === undefined || blockKeys === undefined || softwareVersion === undefined) {
     throw new IOException('DatanodeRegistrationProto is missing required fields');
   }
-  return { info, storageInfo, softwareVersion };
+  return { info, storageInfo, softwareVersion, blockKeys };
 }
 
 function decodeDatanodeIdMessage(message: ProtobufReader): HdfsDataNodeInfo {
@@ -565,17 +818,40 @@ function decodeDatanodeIdMessage(message: ProtobufReader): HdfsDataNodeInfo {
   return { ipAddress, hostName, datanodeUuid, xferPort, infoPort, ipcPort };
 }
 
-function decodeStorageReport(message: ProtobufReader): HdfsDataNodeStorageReport {
+export function encodeStorageReport(report: HdfsDataNodeStorageReport): Buffer {
+  const storage = new ProtobufWriter()
+    .writeString(1, report.storageUuid)
+    .writeEnum(3, report.storageType);
+  if (report.storageState !== undefined) storage.writeEnum(2, report.storageState);
+  const writer = new ProtobufWriter()
+    .writeString(1, report.storageUuid)
+    .writeUInt64(3, report.capacity)
+    .writeUInt64(4, report.dfsUsed)
+    .writeUInt64(5, report.remaining)
+    .writeUInt64(6, report.blockPoolUsed)
+    .writeMessage(7, storage);
+  if (report.failed !== undefined) writer.writeBool(2, report.failed);
+  if (report.nonDfsUsed !== undefined) writer.writeUInt64(8, report.nonDfsUsed);
+  if (report.mount !== undefined) writer.writeString(9, report.mount);
+  return writer.toBuffer();
+}
+
+export function decodeStorageReport(message: ProtobufReader): HdfsDataNodeStorageReport {
   let storageUuid: string | undefined;
   let capacity = 0n;
   let dfsUsed = 0n;
   let remaining = 0n;
   let blockPoolUsed = 0n;
   let storageType = HdfsStorageType.DISK;
+  let failed: boolean | undefined;
+  let storageState: HdfsDataNodeStorageState | undefined;
+  let nonDfsUsed: bigint | undefined;
+  let mount: string | undefined;
   let field: ReturnType<ProtobufReader['nextField']>;
   while ((field = message.nextField()) !== null) {
     switch (field.fieldNumber) {
       case 1: storageUuid = message.readString(field); break;
+      case 2: failed = message.readBool(field); break;
       case 3: capacity = message.readUInt64(field); break;
       case 4: dfsUsed = message.readUInt64(field); break;
       case 5: remaining = message.readUInt64(field); break;
@@ -584,40 +860,83 @@ function decodeStorageReport(message: ProtobufReader): HdfsDataNodeStorageReport
         const storage = decodeStorageDescriptor(message.readMessage(field));
         storageUuid = storage.storageUuid;
         storageType = storage.storageType;
+        storageState = storage.storageState;
         break;
       }
+      case 8: nonDfsUsed = message.readUInt64(field); break;
+      case 9: mount = message.readString(field); break;
       default: message.skipField(field);
     }
   }
   if (storageUuid === undefined || storageUuid.length === 0) {
     throw new IOException('StorageReportProto is missing storageUuid');
   }
-  return { storageUuid, storageType, capacity, dfsUsed, remaining, blockPoolUsed };
+  return {
+    storageUuid, storageType, capacity, dfsUsed, remaining, blockPoolUsed,
+    ...(failed === undefined ? {} : { failed }),
+    ...(storageState === undefined ? {} : { storageState }),
+    ...(nonDfsUsed === undefined ? {} : { nonDfsUsed }),
+    ...(mount === undefined ? {} : { mount }),
+  };
 }
 
 function decodeStorageBlockReport(message: ProtobufReader): {
   readonly storageUuid: string;
   readonly storageType: HdfsStorageType;
+  readonly storageState?: HdfsDataNodeStorageState;
   readonly blocks: readonly HdfsDataNodeBlockReport[];
 } {
   let storageUuid: string | undefined;
   let storageType = HdfsStorageType.DISK;
+  let storageState: HdfsDataNodeStorageState | undefined;
   const encodedBlocks: bigint[] = [];
+  const blockBuffers: Buffer[] = [];
+  let numberOfBlocks: bigint | undefined;
   let field: ReturnType<ProtobufReader['nextField']>;
   while ((field = message.nextField()) !== null) {
     if (field.fieldNumber === 1) {
       const storage = decodeStorageDescriptor(message.readMessage(field));
       storageUuid = storage.storageUuid;
       storageType = storage.storageType;
+      storageState = storage.storageState;
     }
     else if (field.fieldNumber === 2) {
-      if (field.wireType === 2) encodedBlocks.push(...decodePackedUInt64(message.readBytes(field)));
+      if (field.wireType === 2) {
+        for (const value of decodePackedUInt64(message.readBytes(field))) encodedBlocks.push(value);
+      }
       else encodedBlocks.push(message.readUInt64(field));
-    } else message.skipField(field);
+    } else if (field.fieldNumber === 3) numberOfBlocks = message.readUInt64(field);
+    else if (field.fieldNumber === 4) blockBuffers.push(message.readBytes(field));
+    else message.skipField(field);
   }
   if (storageUuid === undefined || storageUuid.length === 0) {
     throw new IOException('StorageBlockReportProto is missing storageUuid');
   }
+  if (numberOfBlocks !== undefined) {
+    if (encodedBlocks.length !== 0 || numberOfBlocks > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new IOException('Storage block report has inconsistent buffer fields');
+    }
+    const values = decodePackedUInt64(Buffer.concat(blockBuffers));
+    if (BigInt(values.length) !== numberOfBlocks * 4n) {
+      throw new IOException('Storage block report buffer has an invalid block count');
+    }
+    const blocks: HdfsDataNodeBlockReport[] = [];
+    for (let index = 0; index < values.length; index += 4) {
+      const encodedId = values[index]!;
+      const state = values[index + 3]! & 0xfn;
+      if (state > BigInt(HdfsDataNodeReplicaState.TEMPORARY)) {
+        throw new IOException(`Storage block report has an invalid replica state: ${state}`);
+      }
+      blocks.push({
+        blockId: BigInt.asUintN(64, (encodedId >> 1n) ^ -(encodedId & 1n)),
+        numBytes: values[index + 1]! & 0xffff_ffff_ffffn,
+        generationStamp: values[index + 2]!,
+        state: Number(state) as HdfsDataNodeReplicaState,
+      });
+    }
+    return { storageUuid, storageType, blocks, ...(storageState === undefined ? {} : { storageState }) };
+  }
+  if (blockBuffers.length !== 0) throw new IOException('Storage block report is missing numberOfBlocks');
   if (encodedBlocks.length < 2) throw new IOException('Storage block report is missing finalized and under-construction counts');
   const finalizedCountValue = BigInt.asIntN(64, encodedBlocks[0]!);
   const underConstructionCountValue = BigInt.asIntN(64, encodedBlocks[1]!);
@@ -642,7 +961,7 @@ function decodeStorageBlockReport(message: ProtobufReader): {
     });
   }
   const delimiterOffset = 2 + finalizedCount * 3;
-  if (emptyReport) return { storageUuid, storageType, blocks };
+  if (emptyReport) return { storageUuid, storageType, blocks, ...(storageState === undefined ? {} : { storageState }) };
   if (BigInt.asIntN(64, encodedBlocks[delimiterOffset]!) !== -1n
     || BigInt.asIntN(64, encodedBlocks[delimiterOffset + 1]!) !== -1n
     || BigInt.asIntN(64, encodedBlocks[delimiterOffset + 2]!) !== -1n) {
@@ -661,23 +980,179 @@ function decodeStorageBlockReport(message: ProtobufReader): {
       state: Number(state) as HdfsDataNodeReplicaState,
     });
   }
-  return { storageUuid, storageType, blocks };
+  return { storageUuid, storageType, blocks, ...(storageState === undefined ? {} : { storageState }) };
+}
+
+function decodeStorageReceivedDeletedBlocks(message: ProtobufReader): HdfsDataNodeIncrementalBlockReport['reports'][number] {
+  let legacyStorageUuid: string | undefined;
+  let storageUuid: string | undefined;
+  let storageType: HdfsStorageType | undefined;
+  let storageState: HdfsDataNodeStorageState | undefined;
+  const blocks: HdfsDataNodeIncrementalBlockReport['reports'][number]['blocks'][number][] = [];
+  for (let field = message.nextField(); field !== null; field = message.nextField()) {
+    if (field.fieldNumber === 1) legacyStorageUuid = message.readString(field);
+    else if (field.fieldNumber === 2) {
+      const entry = message.readMessage(field);
+      let block: HdfsDataNodeBlockReport | undefined;
+      let status: HdfsReceivedDeletedBlockStatus | undefined;
+      let deleteHint: string | undefined;
+      for (let tag = entry.nextField(); tag !== null; tag = entry.nextField()) {
+        if (tag.fieldNumber === 1) block = decodeBlockProto(entry.readMessage(tag));
+        else if (tag.fieldNumber === 2) deleteHint = entry.readString(tag);
+        else if (tag.fieldNumber === 3) status = entry.readEnum(tag) as HdfsReceivedDeletedBlockStatus;
+        else entry.skipField(tag);
+      }
+      if (block === undefined || status === undefined || ![1, 2, 3].includes(status)) {
+        throw new IOException('ReceivedDeletedBlockInfoProto is missing a valid block or status');
+      }
+      blocks.push({ block, status, ...(deleteHint === undefined ? {} : { deleteHint }) });
+    } else if (field.fieldNumber === 3) {
+      const storage = decodeStorageDescriptor(message.readMessage(field));
+      storageUuid = storage.storageUuid;
+      storageType = storage.storageType;
+      storageState = storage.storageState;
+    } else message.skipField(field);
+  }
+  storageUuid ??= legacyStorageUuid;
+  if (storageUuid === undefined || storageUuid.length === 0) throw new IOException('Incremental report is missing storage UUID');
+  return {
+    storageUuid, blocks,
+    ...(storageType === undefined ? {} : { storageType }),
+    ...(storageState === undefined ? {} : { storageState }),
+  };
+}
+
+function encodeErasureCodingReconstruction(value: HdfsDataNodeErasureCodingReconstruction): Buffer {
+  const sources = new ProtobufWriter();
+  const targets = new ProtobufWriter();
+  const storageUuids = new ProtobufWriter();
+  const storageTypes = new ProtobufWriter();
+  for (const source of value.sources) sources.writeMessage(1, encodeDatanodeInfo(source.info));
+  const orderedTargets = [...value.targets].sort((left, right) => left.index - right.index);
+  for (const target of orderedTargets) {
+    targets.writeMessage(1, encodeDatanodeInfo(target.info));
+    storageUuids.writeString(1, target.storageUuid);
+    storageTypes.writeEnum(1, target.storageType);
+  }
+  const live = new Set(value.sources.map((source) => source.index));
+  const targetIndices = new Set(orderedTargets.map((target) => target.index));
+  const excluded: number[] = [];
+  for (let index = 0; index < value.policy.schema.dataUnits + value.policy.schema.parityUnits; index += 1) {
+    if (!live.has(index) && !targetIndices.has(index)) excluded.push(index);
+  }
+  return new ProtobufWriter()
+    .writeMessage(1, encodeExtendedBlock(value))
+    .writeMessage(2, sources)
+    .writeMessage(3, targets)
+    .writeMessage(4, storageUuids)
+    .writeMessage(5, storageTypes)
+    .writeBytes(6, Buffer.from(value.sources.map((source) => source.index)))
+    .writeMessage(7, encodeHdfsErasureCodingPolicyProto(value.policy))
+    .writeBytes(8, Buffer.from(excluded))
+    .toBuffer();
+}
+
+function decodeErasureCodingReconstruction(message: ProtobufReader): HdfsDataNodeErasureCodingReconstruction {
+  let block: ReturnType<typeof decodeExtendedBlock> | undefined;
+  let policy: HdfsErasureCodingPolicy | undefined;
+  let sources: HdfsDataNodeInfo[] | undefined;
+  let targets: HdfsDataNodeInfo[] | undefined;
+  let storageUuids: string[] | undefined;
+  let storageTypes: number[] | undefined;
+  let liveIndices: Buffer | undefined;
+  let excludedIndices: Buffer = Buffer.alloc(0);
+  for (let field = message.nextField(); field !== null; field = message.nextField()) {
+    if (field.fieldNumber === 1) block = decodeExtendedBlock(message.readMessage(field));
+    else if (field.fieldNumber === 2) sources = decodeDatanodeInfoGroup(message.readMessage(field));
+    else if (field.fieldNumber === 3) targets = decodeDatanodeInfoGroup(message.readMessage(field));
+    else if (field.fieldNumber === 4) storageUuids = decodeStorageUuidGroup(message.readMessage(field));
+    else if (field.fieldNumber === 5) storageTypes = decodeStorageTypeGroup(message.readMessage(field));
+    else if (field.fieldNumber === 6) liveIndices = message.readBytes(field);
+    else if (field.fieldNumber === 7) policy = decodeHdfsErasureCodingPolicyProto(message.readBytes(field));
+    else if (field.fieldNumber === 8) excludedIndices = message.readBytes(field);
+    else message.skipField(field);
+  }
+  if (block === undefined || policy === undefined || sources === undefined || targets === undefined
+    || storageUuids === undefined || storageTypes === undefined || liveIndices === undefined
+    || sources.length !== liveIndices.length || targets.length !== storageUuids.length
+    || targets.length !== storageTypes.length || targets.length === 0) {
+    throw new IOException('BlockECReconstructionInfoProto has inconsistent required fields');
+  }
+  const totalUnits = policy.schema.dataUnits + policy.schema.parityUnits;
+  if ([...liveIndices, ...excludedIndices].some((index) => index >= totalUnits)) {
+    throw new IOException('BlockECReconstructionInfoProto contains an invalid block index');
+  }
+  const unavailable = new Set([...liveIndices, ...excludedIndices]);
+  const targetIndices: number[] = [];
+  for (let index = 0; index < totalUnits && targetIndices.length < targets.length; index += 1) {
+    if (!unavailable.has(index) && getHdfsStripedInternalBlockLength(block.numBytes, policy, index) > 0n) {
+      targetIndices.push(index);
+    }
+  }
+  if (targetIndices.length !== targets.length) {
+    throw new IOException('BlockECReconstructionInfoProto has too few missing block indices');
+  }
+  return {
+    ...block, policy,
+    sources: sources.map((info, index) => ({ info, index: liveIndices![index]! })),
+    targets: targets.map((info, index) => ({
+      info, index: targetIndices[index]!, storageUuid: storageUuids![index]!, storageType: storageTypes![index]!,
+    })),
+  };
 }
 
 function decodeDatanodeCommand(message: ProtobufReader):
+  | { readonly kind: 'REGISTER' }
   | { readonly kind: 'INVALIDATE'; readonly value: HdfsDataNodeInvalidation }
   | { readonly kind: 'TRANSFER'; readonly value: HdfsDataNodeBlockTransfer }
   | { readonly kind: 'RECOVERY'; readonly value: readonly HdfsRecoveringBlock[] }
+  | { readonly kind: 'RECONSTRUCT'; readonly value: readonly HdfsDataNodeErasureCodingReconstruction[] }
+  | { readonly kind: 'KEY_UPDATE'; readonly value: HdfsExportedBlockKeys }
+  | { readonly kind: 'CACHE_COMMAND'; readonly value: HdfsDataNodeCacheCommand }
   | undefined {
   let commandType: number | undefined;
   let blockCommand: ProtobufReader | undefined;
   let recoveryCommand: ProtobufReader | undefined;
+  let reconstructionCommand: ProtobufReader | undefined;
+  let keyUpdate: ProtobufReader | undefined;
+  let blockIdCommand: ProtobufReader | undefined;
   let field: ReturnType<ProtobufReader['nextField']>;
   while ((field = message.nextField()) !== null) {
     if (field.fieldNumber === 1) commandType = message.readEnum(field);
     else if (field.fieldNumber === 3) blockCommand = message.readMessage(field);
     else if (field.fieldNumber === 4) recoveryCommand = message.readMessage(field);
+    else if (field.fieldNumber === 6) keyUpdate = message.readMessage(field);
+    else if (field.fieldNumber === 8) blockIdCommand = message.readMessage(field);
+    else if (field.fieldNumber === 9) reconstructionCommand = message.readMessage(field);
     else message.skipField(field);
+  }
+  if (commandType === 5) return { kind: 'REGISTER' };
+  if (commandType === 8 && blockIdCommand !== undefined) {
+    let action: number | undefined, blockPoolId: string | undefined;
+    const blockIds: bigint[] = [];
+    for (let tag = blockIdCommand.nextField(); tag !== null; tag = blockIdCommand.nextField()) {
+      if (tag.fieldNumber === 1) action = blockIdCommand.readEnum(tag);
+      else if (tag.fieldNumber === 2) blockPoolId = blockIdCommand.readString(tag);
+      else if (tag.fieldNumber === 3) readPackedBlockIds(blockIdCommand, tag, blockIds);
+      else blockIdCommand.skipField(tag);
+    }
+    if ((action !== 1 && action !== 2) || blockPoolId === undefined) throw new IOException('Invalid BlockIdCommandProto');
+    return { kind: 'CACHE_COMMAND', value: { action: action === 1 ? 'CACHE' : 'UNCACHE', blockPoolId, blockIds } };
+  }
+  if (commandType === 4 && keyUpdate !== undefined) {
+    for (let field = keyUpdate.nextField(); field !== null; field = keyUpdate.nextField()) {
+      if (field.fieldNumber === 1) return { kind: 'KEY_UPDATE', value: decodeHdfsExportedBlockKeys(keyUpdate.readBytes(field)) };
+      keyUpdate.skipField(field);
+    }
+    throw new IOException('KeyUpdateCommandProto is missing block keys');
+  }
+  if (commandType === 9 && reconstructionCommand !== undefined) {
+    const reconstructions: HdfsDataNodeErasureCodingReconstruction[] = [];
+    for (let tag = reconstructionCommand.nextField(); tag !== null; tag = reconstructionCommand.nextField()) {
+      if (tag.fieldNumber === 1) reconstructions.push(decodeErasureCodingReconstruction(reconstructionCommand.readMessage(tag)));
+      else reconstructionCommand.skipField(tag);
+    }
+    return { kind: 'RECONSTRUCT', value: reconstructions };
   }
   if (commandType === 2 && recoveryCommand !== undefined) {
     const recoveringBlocks: HdfsRecoveringBlock[] = [];
@@ -691,6 +1166,7 @@ function decodeDatanodeCommand(message: ProtobufReader):
           numBytes: decoded.block.numBytes,
           newGenerationStamp: decoded.newGenerationStamp,
           locations: decoded.block.locations,
+          ...(decoded.truncateBlock === undefined ? {} : { truncateBlock: decoded.truncateBlock }),
         });
       } else recoveryCommand.skipField(field);
     }
@@ -839,12 +1315,24 @@ function decodePackedUInt64(data: Uint8Array): bigint[] {
   return values;
 }
 
-function decodeStorageDescriptor(message: ProtobufReader): { readonly storageUuid: string; readonly storageType: HdfsStorageType } {
+function decodeStorageDescriptor(message: ProtobufReader): {
+  readonly storageUuid: string;
+  readonly storageType: HdfsStorageType;
+  readonly storageState?: HdfsDataNodeStorageState;
+} {
   let storageUuid: string | undefined;
   let storageType = HdfsStorageType.DISK;
+  let storageState: HdfsDataNodeStorageState | undefined;
   let field: ReturnType<ProtobufReader['nextField']>;
   while ((field = message.nextField()) !== null) {
     if (field.fieldNumber === 1) storageUuid = message.readString(field);
+    else if (field.fieldNumber === 2) {
+      const value = message.readEnum(field);
+      if (value !== HdfsDataNodeStorageState.NORMAL && value !== HdfsDataNodeStorageState.READ_ONLY_SHARED) {
+        throw new IOException(`DatanodeStorageProto contains an invalid storage state: ${value}`);
+      }
+      storageState = value;
+    }
     else if (field.fieldNumber === 3) storageType = message.readEnum(field) as HdfsStorageType;
     else message.skipField(field);
   }
@@ -852,5 +1340,5 @@ function decodeStorageDescriptor(message: ProtobufReader): { readonly storageUui
   if (!Object.values(HdfsStorageType).some((candidate) => typeof candidate === 'number' && candidate === storageType)) {
     throw new IOException(`DatanodeStorageProto contains an invalid storage type: ${storageType}`);
   }
-  return { storageUuid, storageType };
+  return { storageUuid, storageType, ...(storageState === undefined ? {} : { storageState }) };
 }

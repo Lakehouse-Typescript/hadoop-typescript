@@ -1,4 +1,5 @@
 import type { Socket } from 'node:net';
+import type { Duplex } from 'node:stream';
 import { EOFException, IOException } from '../../common/io/index.js';
 
 export class DataNodeSocketReader {
@@ -8,8 +9,21 @@ export class DataNodeSocketReader {
   #headOffset = 0;
   #bufferedLength = 0;
 
-  constructor(socket: Socket) {
+  constructor(socket: Duplex) {
     this.#iterator = socket[Symbol.asyncIterator]();
+  }
+
+  async readSome(maximumLength: number): Promise<Buffer | undefined> {
+    if (!Number.isSafeInteger(maximumLength) || maximumLength < 1) throw new RangeError('Invalid network read limit');
+    while (this.#bufferedLength === 0) {
+      const next = await this.#iterator.next();
+      if (next.done) return undefined;
+      if (next.value.byteLength !== 0) {
+        this.#chunks.push(next.value);
+        this.#bufferedLength += next.value.byteLength;
+      }
+    }
+    return this.readExactly(Math.min(maximumLength, this.#bufferedLength));
   }
 
   async readExactly(length: number): Promise<Buffer> {
@@ -45,12 +59,24 @@ export class DataNodeSocketReader {
   }
 
   async readDelimitedMessage(maximumLength: number): Promise<Buffer> {
+    const message = await this.readOptionalDelimitedMessage(maximumLength);
+    if (message === undefined) throw new EOFException('DataNode closed the connection before sending a message');
+    return message;
+  }
+
+  async readOptionalDelimitedMessage(maximumLength: number): Promise<Buffer | undefined> {
     if (!Number.isSafeInteger(maximumLength) || maximumLength < 0) {
       throw new RangeError(`Invalid delimited-message limit: ${maximumLength}`);
     }
     let length = 0n;
     for (let index = 0; index < 5; index += 1) {
-      const byte = (await this.readExactly(1))[0]!;
+      let byte: number;
+      try {
+        byte = (await this.readExactly(1))[0]!;
+      } catch (error) {
+        if (index === 0 && error instanceof EOFException) return undefined;
+        throw error;
+      }
       if (index === 4 && byte > 0x0f) throw new IOException('Delimited DataNode message length exceeds uint32');
       length |= BigInt(byte & 0x7f) << BigInt(index * 7);
       if ((byte & 0x80) === 0) {
@@ -64,10 +90,25 @@ export class DataNodeSocketReader {
   }
 }
 
-export function writeDataNodeSocket(socket: Socket, data: Uint8Array): Promise<void> {
+export function readDataNodeTransferResponse(
+  input: DataNodeSocketReader, maximumResponseLength: number,
+): Promise<Buffer | undefined> {
+  const response = input.readOptionalDelimitedMessage(maximumResponseLength);
+  void response.catch(() => undefined);
+  return response;
+}
+
+export async function finishDataNodeTransfer(
+  socket: Duplex, response: Promise<Buffer | undefined>,
+): Promise<Buffer | undefined> {
+  socket.end();
+  return response;
+}
+
+export function writeDataNodeSocket(socket: Duplex, data: Uint8Array): Promise<void> {
   return new Promise((resolve, reject) => {
     socket.write(data, (error) => {
-      if (error !== undefined) reject(new IOException('Could not write to DataNode', { cause: error }));
+      if (error) reject(new IOException('Could not write to DataNode', { cause: error }));
       else resolve();
     });
   });

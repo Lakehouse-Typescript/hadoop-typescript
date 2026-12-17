@@ -2,7 +2,30 @@ import { randomInt, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import { dirname, posix, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import { IOException } from '../../common/io/index.js';
+import type { HadoopUserNameMapper } from '../../common/security/kerberos-name.js';
+import { decodeHdfsZoneEncryptionInfo, encodeHdfsZoneEncryptionInfo, type HdfsEncryptionZone } from '../protocol/encryption-zone.js';
+import {
+  decodeHdfsPerFileEncryptionInfo, encodeHdfsPerFileEncryptionInfo, sameHdfsFileEncryptionInfo,
+  type HdfsFileEncryptionInfo,
+} from '../protocol/file-encryption-info.js';
+import {
+  HdfsReencryptionState, type HdfsZoneReencryptionInfo, type HdfsZoneReencryptionStatus,
+} from '../protocol/reencryption.js';
+import type {
+  HdfsSnapshotDiffCursor, HdfsSnapshotDiffListing, HdfsSnapshotDiffReport,
+} from '../protocol/snapshot-diff.js';
+import type { HdfsDelegationToken } from '../protocol/delegation-token.js';
+import type { HadoopRpcTokenCredentials } from '../../common/ipc/rpc-sasl.js';
+import { HdfsDelegationTokenManager, type HdfsDelegationTokenEdit } from './delegation-token-manager.js';
+import { HdfsCacheManager, type HdfsCacheBlockRequirement, type HdfsCacheFile, type HdfsCacheManagerEdit } from './cache-manager.js';
+import type {
+  HdfsCacheDirectiveEntry, HdfsCacheDirectiveInfo, HdfsCachePage, HdfsCachePoolEntry, HdfsCachePoolInfo,
+} from '../protocol/cache-directives.js';
+import {
+  compareSnapshotTrees, snapshotDiffListing, snapshotDiffReport, type SnapshotDiff,
+} from './snapshot-diff.js';
 import { HdfsConfiguration } from '../../common/config/subsystems.js';
 import type { Configuration } from '../../common/config/configuration.js';
 import { CompressionCodecFactory } from '../../common/io/compression-codec-factory.js';
@@ -57,6 +80,8 @@ import {
   type HdfsEditSnapshot,
   type HdfsNamespaceEdit,
 } from './editlog.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { matchesHdfsRetryEdit, recoverHdfsRpc, type HdfsRecoveredRpc, type HdfsRpcId } from './rpc-retry-cache.js';
 
 const editLogCheckpointRecordLimit = 1000;
 const maximumConcatSources = 1_048_576;
@@ -74,13 +99,18 @@ const unreadableBySuperuserXAttr: XAttrName = {
   name: 'hdfs.unreadable.by.superuser',
 };
 const encryptionZoneXAttr: XAttrName = {
-  namespace: XAttrNamespace.SYSTEM,
-  name: 'hdfs.encryption.zone',
+  namespace: XAttrNamespace.RAW,
+  name: 'hdfs.crypto.encryption.zone',
+};
+const fileEncryptionXAttr: XAttrName = {
+  namespace: XAttrNamespace.RAW,
+  name: 'hdfs.crypto.file.encryption.info',
 };
 const storagePolicyXAttr: XAttrName = {
   namespace: XAttrNamespace.SYSTEM,
   name: HDFS_STORAGE_POLICY_XATTR_NAME,
 };
+const satisfyStoragePolicyXAttr: XAttrName = { namespace: XAttrNamespace.USER, name: 'hdfs.sps' };
 const erasureCodingPolicyXAttr: XAttrName = {
   namespace: XAttrNamespace.SYSTEM,
   name: HDFS_ERASURE_CODING_POLICY_XATTR_NAME,
@@ -98,21 +128,28 @@ import {
 } from '../protocol/storage-policy.js';
 import { HDFS_QUOTA_DONT_SET, HDFS_QUOTA_RESET } from '../protocol/quota-constants.js';
 import {
+  createHdfsErasureCodingPolicyDefinition,
   decodeHdfsErasureCodingPolicyXAttrValue,
   encodeHdfsErasureCodingPolicyXAttrValue,
   getHdfsErasureCodingPolicyById,
   getHdfsErasureCodingPolicyByName,
   HDFS_ERASURE_CODING_POLICY_XATTR_NAME,
+  HDFS_REPLICATION_POLICY_NAME,
   HDFS_SYSTEM_ERASURE_CODING_POLICIES,
   HdfsErasureCodingPolicyState,
+  isHdfsReplicationPolicyName,
   validateHdfsErasureCodingPolicy,
+  type HdfsAddErasureCodingPolicyResult,
+  type HdfsErasureCodingPolicyDefinition,
   type HdfsErasureCodingPolicy,
 } from '../protocol/erasure-coding-policy.js';
+import { HDFS_ERASURE_CODING_CODERS, getHdfsStripedInternalBlockLength } from '../protocol/erasure-coding-codec.js';
 import {
   formatHdfsFsImageFileName,
   formatHdfsFsImageMd5,
   parseHdfsFsImage,
   serializeHdfsFsImage,
+  type HdfsFsImageManagerSections,
   type HdfsFsImageSnapshot,
 } from './fsimage.js';
 
@@ -157,6 +194,12 @@ export interface HdfsNamespaceBlockReplicationRequirement {
   readonly block: HdfsNamespaceBlock;
   readonly replication: number;
   readonly storagePolicyId: number;
+}
+
+export interface HdfsNamespaceBlockReportSnapshot {
+  readonly transactionId: bigint;
+  readonly blocks: ReadonlyMap<bigint, HdfsNamespaceBlock>;
+  readonly pendingTruncations: readonly Pick<HdfsNamespaceBlock, 'blockId' | 'generationStamp' | 'numBytes'>[];
 }
 
 export interface HdfsNamespaceErasureCodingBlockRecoveryRequirement {
@@ -217,6 +260,7 @@ export interface HdfsNamespaceUser {
 
 export interface HdfsNamespaceOptions {
   readonly configuration?: Configuration;
+  readonly mapUserName?: HadoopUserNameMapper;
   readonly compressionCodecs?: readonly CompressionCodec[];
   readonly filesystemOwner?: string;
   readonly superuserGroup?: string;
@@ -255,6 +299,28 @@ interface MutableNamespaceEntry {
   storageTypeQuotas?: Map<number, bigint>;
 }
 
+class NamespaceEntries extends Map<string, MutableNamespaceEntry> {
+  readonly byId = new Map<bigint, MutableNamespaceEntry>();
+
+  override set(path: string, entry: MutableNamespaceEntry): this {
+    const previous = super.get(path);
+    if (previous !== undefined) this.byId.delete(previous.fileId);
+    this.byId.set(entry.fileId, entry);
+    return super.set(path, entry);
+  }
+
+  override delete(path: string): boolean {
+    const entry = super.get(path);
+    if (entry !== undefined) this.byId.delete(entry.fileId);
+    return super.delete(path);
+  }
+
+  override clear(): void {
+    this.byId.clear();
+    super.clear();
+  }
+}
+
 interface MutableNamespaceBlock {
   blockId: bigint;
   generationStamp: bigint;
@@ -270,6 +336,7 @@ interface MutableHdfsNamespaceSnapshot {
   name: string;
   modificationTime: bigint;
   readonly entries: MutableNamespaceEntry[];
+  readonly followingOpenFiles: Set<bigint>;
 }
 
 interface ResolvedHdfsSnapshotPath {
@@ -311,6 +378,7 @@ interface PersistedNamespaceSnapshot {
   readonly snapshottableDirectories?: readonly string[];
   readonly snapshots?: readonly PersistedHdfsNamespaceSnapshot[];
   readonly erasureCodingPolicies?: readonly HdfsErasureCodingPolicy[];
+  readonly cacheManager?: string;
 }
 
 interface PersistedHdfsNamespaceSnapshot {
@@ -320,6 +388,7 @@ interface PersistedHdfsNamespaceSnapshot {
   readonly name: string;
   readonly modificationTime: string;
   readonly entries: readonly PersistedNamespaceEntry[];
+  readonly followingOpenFiles?: readonly string[];
 }
 
 interface ParsedNamespaceSnapshot {
@@ -331,6 +400,7 @@ interface ParsedNamespaceSnapshot {
   readonly nextGenerationStamp: bigint;
   readonly entries: MutableNamespaceEntry[];
   readonly erasureCodingPolicies: HdfsErasureCodingPolicy[];
+  readonly cacheManager?: Buffer;
   readonly snapshotCounter: number;
   readonly snapshottableDirectories: string[];
   readonly snapshots: {
@@ -340,6 +410,7 @@ interface ParsedNamespaceSnapshot {
     readonly name: string;
     readonly modificationTime: bigint;
     readonly entries: MutableNamespaceEntry[];
+    readonly followingOpenFiles: Set<bigint>;
   }[];
 }
 
@@ -401,11 +472,24 @@ export interface HdfsNamespaceCreateOptions {
   readonly clientMachine?: string;
   readonly storagePolicy?: string;
   readonly erasureCodingPolicy?: string;
+  readonly encryption?: { readonly zone: HdfsEncryptionZone; readonly info: HdfsFileEncryptionInfo };
+  readonly raw?: boolean;
 }
 
 export interface HdfsNamespaceCreateResult {
   readonly entry: HdfsNamespaceEntry;
   readonly overwritten?: HdfsNamespaceEntry;
+}
+
+export interface HdfsNamespaceReencryptionFile {
+  readonly path: string;
+  readonly fileId: bigint;
+  readonly info?: HdfsFileEncryptionInfo;
+}
+
+export interface HdfsNamespaceReencryptionUpdate extends HdfsNamespaceReencryptionFile {
+  readonly updated?: HdfsFileEncryptionInfo;
+  readonly failed?: boolean;
 }
 
 export interface HdfsNamespaceMkdirsOptions {
@@ -440,13 +524,26 @@ export class HdfsNamespace {
   readonly #quotaByStorageTypeEnabled: boolean;
   readonly #storagePolicyEnabled: boolean;
   readonly #storagePolicySuperuserOnly: boolean;
+  readonly #spsMode: 'external' | 'none';
+  readonly #spsOutstandingLimit: number;
+  readonly #spsPaths = new Set<bigint>();
   readonly #defaultStoragePolicyId: number;
   readonly #defaultErasureCodingPolicyName: string;
   #erasureCodingPolicies: HdfsErasureCodingPolicy[] = [...HDFS_SYSTEM_ERASURE_CODING_POLICIES];
-  readonly #entries = new Map<string, MutableNamespaceEntry>();
+  #managerSections: HdfsFsImageManagerSections | undefined;
+  #delegationTokens: HdfsDelegationTokenManager;
+  readonly #cacheManager: HdfsCacheManager;
+  readonly #recoveredRpcEntries: HdfsRecoveredRpc[] = [];
+  readonly #rpcRetryContext = new AsyncLocalStorage<{ readonly id: HdfsRpcId; readonly method: string }>();
+  readonly #cacheRefreshIntervalMs: number;
+  #cacheRequirements: { readonly at: number; readonly blocks: ReadonlyMap<bigint, HdfsCacheBlockRequirement> } | undefined;
+  readonly #mapTokenUserName: HadoopUserNameMapper | undefined;
+  readonly #delegationTokensEnabled: boolean;
+  readonly #entries = new NamespaceEntries();
   readonly #leaseRenewals = new Map<string, number>();
   readonly #snapshottableDirectories = new Set<bigint>();
   readonly #snapshots = new Map<bigint, Map<string, MutableHdfsNamespaceSnapshot>>();
+  readonly #snapshotDiffCache = new Map<string, SnapshotDiff>();
   #namespaceId = randomInt(1, 0x8000_0000);
   #nextFileId = 16386n;
   #nextBlockId = 0x4000_0001n;
@@ -454,6 +551,10 @@ export class HdfsNamespace {
   #nextGenerationStamp = 1001n;
   #nextSnapshotId = 0;
   #transactionId = 0n;
+  #blockReportSnapshot: HdfsNamespaceBlockReportSnapshot | undefined;
+  #blockReplicationRequirements: readonly HdfsNamespaceBlockReplicationRequirement[] | undefined;
+  #erasureCodingRecoveryRequirements: readonly HdfsNamespaceErasureCodingBlockRecoveryRequirement[] | undefined;
+  #truncationRecoveryEntries: readonly MutableNamespaceEntry[] | undefined;
   #queue: Promise<void> = Promise.resolve();
   #initialized = false;
   #initializePromise: Promise<void> | undefined;
@@ -467,6 +568,15 @@ export class HdfsNamespace {
   constructor(directory: string, options: HdfsNamespaceOptions = {}) {
     if (directory.length === 0) throw new RangeError('HDFS NameNode namespace directory must not be empty');
     this.#configuration = options.configuration ?? new HdfsConfiguration();
+    this.#cacheManager = new HdfsCacheManager(this.#configuration, (path) => this.cacheFilesAt(path));
+    this.#cacheRefreshIntervalMs = Number(this.#configuration.getLong('dfs.namenode.path.based.cache.refresh.interval.ms', 30_000n));
+    if (!Number.isSafeInteger(this.#cacheRefreshIntervalMs) || this.#cacheRefreshIntervalMs < 1) {
+      throw new RangeError('HDFS cache refresh interval must be a positive integer');
+    }
+    this.#mapTokenUserName = options.mapUserName;
+    this.#delegationTokens = new HdfsDelegationTokenManager(this.#configuration, this.#mapTokenUserName);
+    this.#delegationTokensEnabled = this.#configuration.getTrimmed('hadoop.security.authentication', 'simple').toLowerCase() !== 'simple'
+      || this.#configuration.getBoolean('dfs.namenode.delegation.token.always-use', false);
     this.#compressionCodecFactory = new CompressionCodecFactory(
       this.#configuration,
       options.compressionCodecs ?? [],
@@ -488,6 +598,11 @@ export class HdfsNamespace {
       'dfs.storage.policy.permissions.superuser-only',
       false,
     );
+    const spsMode = this.#configuration.getTrimmed('dfs.storage.policy.satisfier.mode', 'none').toLowerCase();
+    if (spsMode !== 'external' && spsMode !== 'none') throw new IOException(`Unsupported HDFS storage policy satisfier mode: ${spsMode}`);
+    this.#spsMode = spsMode;
+    this.#spsOutstandingLimit = this.#configuration.getInt('dfs.storage.policy.satisfier.max.outstanding.paths', 10_000);
+    if (this.#spsOutstandingLimit < 1) throw new RangeError('HDFS storage policy satisfier queue limit must be positive');
     const configuredStoragePolicy = this.#configuration.getTrimmed('dfs.storage.default.policy', 'HOT').toUpperCase();
     const defaultStoragePolicy = getHdfsBlockStoragePolicyByName(configuredStoragePolicy);
     if (defaultStoragePolicy === undefined) {
@@ -518,8 +633,101 @@ export class HdfsNamespace {
     return this.#initializePromise;
   }
 
+  private resolveInodePath(path: string): string {
+    const normalized = normalizeNamespacePath(path);
+    const match = /^\/\.reserved\/\.inodes\/([^/]+)(?:\/(.*))?$/.exec(path)
+      ?? /^\/\.reserved\/\.inodes\/([^/]+)(?:\/(.*))?$/.exec(normalized);
+    if (match === null) return normalized;
+    const id = match[1]!;
+    if (!/^\d+$/.test(id) || BigInt(id) > 0x7fff_ffff_ffff_ffffn) {
+      throw new FileNotFoundException(`Invalid inode path: ${path}`);
+    }
+    const entry = this.#entries.byId.get(BigInt(id));
+    if (entry === undefined) throw new FileNotFoundException(`File for given inode path does not exist: ${path}`);
+    const suffix = match[2];
+    if (suffix === undefined || suffix.length === 0) return entry.path;
+    return normalizeNamespacePath(`${entry.path === '/' ? '' : entry.path}/${suffix}`);
+  }
+
   setInSafeMode(inSafeMode: boolean): void {
     this.#inSafeMode = inSafeMode;
+  }
+
+  resolveDelegationToken(identifier: Buffer): HadoopRpcTokenCredentials | undefined {
+    return this.#delegationTokensEnabled ? this.#delegationTokens.resolve(identifier) : undefined;
+  }
+
+  getDelegationTokenMaintenanceInterval(): number | undefined {
+    if (!this.#delegationTokensEnabled) return undefined;
+    const keyInterval = this.#configuration.getLong('dfs.namenode.delegation.key.update-interval', 86_400_000n);
+    return Number(keyInterval < 3_600_000n ? keyInterval : 3_600_000n);
+  }
+
+  async maintainDelegationTokens(): Promise<void> {
+    if (!this.#delegationTokensEnabled || this.#inSafeMode) return;
+    await this.runDelegationTokenOperation(async () => {
+      const now = BigInt(Date.now());
+      const update = this.#delegationTokens.createKeyUpdate(now);
+      const edits = [...this.#delegationTokens.createExpirationEdits(now), ...(update === undefined ? [] : [update])];
+      await this.commitDelegationTokenEdits(edits);
+      this.#delegationTokens.pruneExpiredKeys(now);
+    });
+  }
+
+  getDelegationToken(owner: string, renewer: string, realUser = ''): Promise<HdfsDelegationToken | undefined> {
+    return this.runDelegationTokenOperation(async () => {
+      if (!this.#delegationTokensEnabled) return undefined;
+      const keyUpdate = this.#delegationTokens.createKeyUpdate();
+      if (keyUpdate !== undefined) await this.commitDelegationTokenEdit(keyUpdate);
+      const { token, edit } = this.#delegationTokens.createToken(owner, renewer, realUser);
+      await this.commitDelegationTokenEdit(edit);
+      return token;
+    });
+  }
+
+  renewDelegationToken(token: HdfsDelegationToken, renewer: string): Promise<bigint> {
+    return this.runDelegationTokenOperation(async () => {
+      if (!this.#delegationTokensEnabled) throw new IOException('HDFS delegation tokens are disabled');
+      const { expiryDate, edit } = this.#delegationTokens.renewToken(token, renewer);
+      await this.commitDelegationTokenEdit(edit);
+      return expiryDate;
+    });
+  }
+
+  cancelDelegationToken(token: HdfsDelegationToken, caller: string): Promise<void> {
+    return this.runDelegationTokenOperation(async () => {
+      if (!this.#delegationTokensEnabled) throw new IOException('HDFS delegation tokens are disabled');
+      await this.commitDelegationTokenEdit(this.#delegationTokens.cancelToken(token, caller));
+    });
+  }
+
+  private runDelegationTokenOperation<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.#queue.then(async () => {
+      await this.initialize();
+      if (this.#persistenceFailure !== undefined) {
+        throw new IOException('HDFS namespace persistence is unavailable after an earlier write failure', { cause: this.#persistenceFailure });
+      }
+      if (this.#inSafeMode) throw new SafeModeException('Delegation token operations are unavailable in safe mode');
+      return operation();
+    });
+    this.#queue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  private async commitDelegationTokenEdit(edit: HdfsDelegationTokenEdit): Promise<void> {
+    await this.commitDelegationTokenEdits([edit]);
+  }
+
+  private async commitDelegationTokenEdits(edits: readonly HdfsDelegationTokenEdit[]): Promise<void> {
+    if (edits.length === 0) return;
+    try {
+      await this.persistEditLogOperations(edits);
+      for (const edit of edits) this.#delegationTokens.apply(edit);
+      if (this.#editLogRecordCount >= editLogCheckpointRecordLimit) await this.persistSnapshot();
+    } catch (error) {
+      this.#persistenceFailure = error;
+      throw error;
+    }
   }
 
   saveNamespace(timeWindow: bigint, txGap: bigint): Promise<boolean> {
@@ -557,10 +765,134 @@ export class HdfsNamespace {
     return this.#namespaceId;
   }
 
-  allowSnapshot(path: string, user: HdfsNamespaceUser): Promise<void> {
-    const snapshotRoot = normalizeNamespacePath(path);
+  getCurrentEditLogTxid(user: HdfsNamespaceUser): Promise<bigint> {
+    return this.runExclusive(() => {
+      if (!user.isSuperuser) throw new AccessControlException('Getting the edit log transaction ID requires a superuser');
+      return this.#transactionId;
+    });
+  }
+
+  sync(): Promise<void> {
+    return this.runExclusive(() => undefined);
+  }
+
+  takeRecoveredRpcEntries(): readonly HdfsRecoveredRpc[] { return this.#recoveredRpcEntries.splice(0); }
+
+  withRpcRetry<T>(id: HdfsRpcId | undefined, method: string, operation: () => Promise<T>): Promise<T> {
+    return id === undefined ? operation() : this.#rpcRetryContext.run({ id, method }, operation);
+  }
+
+  addCacheDirective(info: HdfsCacheDirectiveInfo, user: HdfsNamespaceUser, force = false, rpc?: HdfsRpcId): Promise<bigint> {
+    return this.mutateCache(() => {
+      const directive = this.#cacheManager.addDirective(info, user, force);
+      return { value: directive.id, edit: { kind: 'addCacheDirective', info: directive } };
+    }, rpc);
+  }
+
+  modifyCacheDirective(info: HdfsCacheDirectiveInfo, user: HdfsNamespaceUser, force = false, rpc?: HdfsRpcId): Promise<void> {
+    return this.mutateCache(() => {
+      const directive = this.#cacheManager.modifyDirective(info, user, force);
+      return { value: undefined, edit: { kind: 'modifyCacheDirective', info: directive } };
+    }, rpc);
+  }
+
+  removeCacheDirective(id: bigint, user: HdfsNamespaceUser, rpc?: HdfsRpcId): Promise<void> {
+    return this.mutateCache(() => {
+      this.#cacheManager.removeDirective(id, user);
+      return { value: undefined, edit: { kind: 'removeCacheDirective', id } };
+    }, rpc);
+  }
+
+  listCacheDirectives(previous: bigint, filter: HdfsCacheDirectiveInfo, user: HdfsNamespaceUser): Promise<HdfsCachePage<HdfsCacheDirectiveEntry>> {
+    return this.runExclusive(() => this.#cacheManager.listDirectives(previous, filter, user));
+  }
+
+  addCachePool(info: HdfsCachePoolInfo, user: HdfsNamespaceUser, rpc?: HdfsRpcId): Promise<void> {
+    return this.mutateCache(() => {
+      const pool = this.#cacheManager.addPool(info, user);
+      return { value: undefined, edit: { kind: 'addCachePool', info: pool } };
+    }, rpc);
+  }
+
+  modifyCachePool(info: HdfsCachePoolInfo, user: HdfsNamespaceUser, rpc?: HdfsRpcId): Promise<void> {
+    return this.mutateCache(() => {
+      const pool = this.#cacheManager.modifyPool(info, user);
+      return { value: undefined, edit: { kind: 'modifyCachePool', info: pool } };
+    }, rpc);
+  }
+
+  removeCachePool(poolName: string, user: HdfsNamespaceUser, rpc?: HdfsRpcId): Promise<void> {
+    return this.mutateCache(() => {
+      this.#cacheManager.removePool(poolName, user);
+      return { value: undefined, edit: { kind: 'removeCachePool', poolName } };
+    }, rpc);
+  }
+
+  listCachePools(previous: string, user: HdfsNamespaceUser): Promise<HdfsCachePage<HdfsCachePoolEntry>> {
+    return this.runExclusive(() => this.#cacheManager.listPools(previous, user));
+  }
+
+  getCacheRequirements(): Promise<ReadonlyMap<bigint, HdfsCacheBlockRequirement>> {
+    return this.runExclusive(() => {
+      const now = performance.now();
+      if (this.#cacheRequirements === undefined || now - this.#cacheRequirements.at >= this.#cacheRefreshIntervalMs) {
+        this.#cacheRequirements = { at: now, blocks: this.#cacheManager.desiredBlocks() };
+      }
+      return this.#cacheRequirements.blocks;
+    });
+  }
+
+  processCacheReport(nodeId: string, blockIds: readonly bigint[]): Promise<void> {
+    return this.runExclusive(() => this.#cacheManager.processCacheReport(nodeId, blockIds));
+  }
+
+  forgetCachedDataNode(nodeId: string): Promise<void> {
+    return this.runExclusive(() => this.#cacheManager.forgetDataNode(nodeId));
+  }
+
+  getCachedNodes(blockId: bigint): Promise<readonly string[]> {
+    return this.runExclusive(() => this.#cacheManager.cachedNodes(blockId));
+  }
+
+  private cacheFilesAt(path: string): readonly HdfsCacheFile[] {
+    const entry = this.#entries.get(path);
+    if (entry === undefined || entry.symlink !== undefined) return [];
+    const files = entry.directory
+      ? [...this.#entries.values()].filter((child) => child.path !== path && parentOf(child.path) === path
+        && !child.directory && child.symlink === undefined).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+      : [entry];
+    return files.map((file) => {
+      const policy = file.erasureCodingPolicyId === undefined ? undefined
+        : getHdfsErasureCodingPolicyById(file.erasureCodingPolicyId, this.#erasureCodingPolicies);
+      if (policy === undefined) return { length: file.length, blocks: file.blocks };
+      const units = policy.schema.dataUnits + policy.schema.parityUnits;
+      return {
+        length: file.length,
+        blocks: file.blocks.map((block) => ({
+          ...block,
+          internalBlocks: Array.from({ length: units }, (_, index) => ({
+            blockId: block.blockId + BigInt(index), generationStamp: block.generationStamp,
+            numBytes: getHdfsStripedInternalBlockLength(block.numBytes, policy, index), data: index < policy.schema.dataUnits,
+          })).filter((internal) => internal.numBytes > 0n),
+        })),
+      };
+    });
+  }
+
+  private mutateCache<T>(operation: () => { readonly value: T; readonly edit: HdfsCacheManagerEdit }, rpc?: HdfsRpcId): Promise<T> {
+    let edit: HdfsCacheManagerEdit | undefined;
     return this.mutate(() => {
-      if (!user.isSuperuser) throw new IOException(`Only a superuser can allow snapshots on ${snapshotRoot}`);
+      const result = operation();
+      edit = result.edit;
+      return result.value;
+    }, () => edit === undefined ? [] : [{ ...edit, ...(rpc === undefined ? {} : { rpc }) }]);
+  }
+
+  allowSnapshot(path: string, user: HdfsNamespaceUser): Promise<void> {
+    let snapshotRoot = '';
+    return this.mutate(() => {
+      snapshotRoot = this.resolveInodePath(path);
+      if (!user.isSuperuser) throw new AccessControlException(`Only a superuser can allow snapshots on ${snapshotRoot}`);
       const root = this.#entries.get(snapshotRoot);
       if (root === undefined || !root.directory) throw new IOException(`Snapshot root is not a directory: ${snapshotRoot}`);
       if (this.#snapshottableDirectories.has(root.fileId)) return;
@@ -578,9 +910,10 @@ export class HdfsNamespace {
   }
 
   disallowSnapshot(path: string, user: HdfsNamespaceUser): Promise<void> {
-    const snapshotRoot = normalizeNamespacePath(path);
+    let snapshotRoot = '';
     return this.mutate(() => {
-      if (!user.isSuperuser) throw new IOException(`Only a superuser can disallow snapshots on ${snapshotRoot}`);
+      snapshotRoot = this.resolveInodePath(path);
+      if (!user.isSuperuser) throw new AccessControlException(`Only a superuser can disallow snapshots on ${snapshotRoot}`);
       const root = this.#entries.get(snapshotRoot);
       if (root === undefined || !root.directory) throw new IOException(`Snapshot root is not a directory: ${snapshotRoot}`);
       if (!this.#snapshottableDirectories.has(root.fileId)) return;
@@ -593,14 +926,15 @@ export class HdfsNamespace {
   }
 
   createSnapshot(path: string, snapshotName: string | undefined, user: HdfsNamespaceUser): Promise<string> {
-    const snapshotRoot = normalizeNamespacePath(path);
+    let snapshotRoot = '';
     let edit: HdfsNamespaceEdit | undefined;
     return this.mutate(() => {
+      snapshotRoot = this.resolveInodePath(path);
       const root = this.#entries.get(snapshotRoot);
       if (root === undefined || !root.directory) throw new IOException(`Snapshot root is not a directory: ${snapshotRoot}`);
       checkTraverse(this.#entries, snapshotRoot, user);
       if (user.permissionsEnabled && !user.isSuperuser && root.owner !== user.name) {
-        throw new IOException(`Permission denied: ${snapshotRoot}`);
+        throw new AccessControlException(`Permission denied: ${snapshotRoot}`);
       }
       if (!this.#snapshottableDirectories.has(root.fileId)) {
         throw new IOException(`Directory is not snapshottable: ${snapshotRoot}`);
@@ -620,9 +954,7 @@ export class HdfsNamespace {
         throw new IOException(`The maximum number of snapshots has been reached for ${snapshotRoot}`);
       }
       if (this.#nextSnapshotId >= 0x7fff_ffff) throw new IOException('HDFS snapshot ID space is exhausted');
-      const capturedEntries = [...this.#entries.values()]
-        .filter((entry) => entry.path === snapshotRoot || entry.path.startsWith(`${snapshotRoot === '/' ? '' : snapshotRoot}/`))
-        .map(copySnapshotEntry);
+      const { entries: capturedEntries, followingOpenFiles } = this.captureSnapshotEntries(snapshotRoot);
       const capturedRoot = capturedEntries.find((entry) => entry.fileId === root.fileId)!;
       capturedRoot.modificationTime = modificationTime;
       root.modificationTime = modificationTime;
@@ -633,6 +965,7 @@ export class HdfsNamespace {
         name,
         modificationTime,
         entries: capturedEntries,
+        followingOpenFiles,
       });
       edit = { kind: 'createSnapshot', snapshotRoot, snapshotName: name, modificationTime };
       return snapshotVirtualPath(snapshotRoot, name);
@@ -640,13 +973,14 @@ export class HdfsNamespace {
   }
 
   renameSnapshot(path: string, oldName: string, newName: string, user: HdfsNamespaceUser): Promise<void> {
-    const snapshotRoot = normalizeNamespacePath(path);
+    let snapshotRoot = '';
     let edit: HdfsNamespaceEdit | undefined;
     return this.mutate(() => {
+      snapshotRoot = this.resolveInodePath(path);
       const root = this.requireSnapshottableDirectory(snapshotRoot);
       checkTraverse(this.#entries, snapshotRoot, user);
       if (user.permissionsEnabled && !user.isSuperuser && root.owner !== user.name) {
-        throw new IOException(`Permission denied: ${snapshotRoot}`);
+        throw new AccessControlException(`Permission denied: ${snapshotRoot}`);
       }
       validateSnapshotName(newName, snapshotRoot);
       const snapshots = this.#snapshots.get(root.fileId);
@@ -669,13 +1003,14 @@ export class HdfsNamespace {
   }
 
   deleteSnapshot(path: string, snapshotName: string, user: HdfsNamespaceUser): Promise<readonly HdfsNamespaceBlock[]> {
-    const snapshotRoot = normalizeNamespacePath(path);
+    let snapshotRoot = '';
     let edit: HdfsNamespaceEdit | undefined;
     return this.mutate(() => {
+      snapshotRoot = this.resolveInodePath(path);
       const root = this.requireSnapshottableDirectory(snapshotRoot);
       checkTraverse(this.#entries, snapshotRoot, user);
       if (user.permissionsEnabled && !user.isSuperuser && root.owner !== user.name) {
-        throw new IOException(`Permission denied: ${snapshotRoot}`);
+        throw new AccessControlException(`Permission denied: ${snapshotRoot}`);
       }
       const snapshots = this.#snapshots.get(root.fileId);
       const snapshot = snapshots?.get(snapshotName);
@@ -695,7 +1030,7 @@ export class HdfsNamespace {
 
   getSnapshotListing(path: string, user: HdfsNamespaceUser): Promise<readonly HdfsNamespaceSnapshotStatus[]> {
     return this.runExclusive(() => {
-      const snapshotRoot = normalizeNamespacePath(path);
+      const snapshotRoot = this.resolveInodePath(path);
       const root = this.requireSnapshottableDirectory(snapshotRoot);
       checkTraverse(this.#entries, snapshotRoot, user);
       checkRead(root, user);
@@ -715,19 +1050,374 @@ export class HdfsNamespace {
     });
   }
 
+  getSnapshotDiffReport(
+    path: string, from: string, to: string, user: HdfsNamespaceUser,
+  ): Promise<HdfsSnapshotDiffReport> {
+    return this.runExclusive(() => {
+      const root = this.resolveInodePath(path);
+      const comparison = this.compareSnapshots(root, from, to, user);
+      return snapshotDiffReport(comparison.diff, from === to ? root : comparison.snapshotRoot, from, to);
+    });
+  }
+
+  getSnapshotDiffReportListing(
+    path: string, from: string, to: string, cursor: HdfsSnapshotDiffCursor, user: HdfsNamespaceUser,
+  ): Promise<HdfsSnapshotDiffListing> {
+    return this.runExclusive(() => {
+      if (!Number.isInteger(cursor.index) || cursor.index < -1 || cursor.index > 0x7fffffff) {
+        throw new IOException('Invalid snapshot diff cursor');
+      }
+      const { diff } = this.compareSnapshots(this.resolveInodePath(path), from, to, user);
+      const configured = this.#configuration.getInt('dfs.namenode.snapshotdiff.listing.limit', 1000);
+      return snapshotDiffListing(diff, cursor, configured > 0 ? configured : 1000);
+    });
+  }
+
+  private compareSnapshots(
+    path: string, from: string, to: string, user: HdfsNamespaceUser,
+  ): { diff: SnapshotDiff; snapshotRoot: string } {
+    const scope = this.#entries.get(path);
+    if (scope === undefined) throw new FileNotFoundException('Snapshot diff path does not exist: ' + path);
+    if (!scope.directory) throw snapshotDiffException('Snapshot diff path is not a directory: ' + path);
+    checkTraverse(this.#entries, path, user, false);
+    const allowDescendant = this.#configuration.getBoolean('dfs.namenode.snapshotdiff.allow.snap-root-descendant', true);
+    let root: MutableNamespaceEntry | undefined = scope;
+    while (root !== undefined && !this.#snapshottableDirectories.has(root.fileId)) {
+      if (!allowDescendant || root.path === '/') {
+        root = undefined;
+        break;
+      }
+      root = this.#entries.get(parentOf(root.path));
+    }
+    if (root === undefined) throw snapshotDiffException('The path is neither snapshottable nor under a snapshot root: ' + path);
+    const snapshots = this.#snapshots.get(root.fileId);
+    const view = (name: string): { id: number; entries: readonly MutableNamespaceEntry[] } => {
+      const snapshot = name.length === 0 ? undefined : snapshots?.get(name);
+      if (name.length > 0 && snapshot === undefined) {
+        throw snapshotDiffException('Cannot find snapshot ' + name + ' for ' + root!.path);
+      }
+      const entries = snapshot?.entries ?? [...this.#entries.values()].filter((entry) => isPathWithin(root!.path, entry.path));
+      const viewScope = user.permissionsEnabled && !user.isSuperuser
+        ? entries.find((entry) => entry.fileId === scope.fileId) : undefined;
+      if (viewScope !== undefined) {
+        const byPath = new Map(entries.map((entry) => [entry.path, entry]));
+        checkTraverse(byPath, viewScope.path, user, false);
+        for (const entry of entries) {
+          if (entry.directory && isPathWithin(viewScope.path, entry.path)) checkReadExecute(entry, user);
+        }
+      }
+      return { id: snapshot?.id ?? Number.MAX_SAFE_INTEGER, entries };
+    };
+    const first = view(from);
+    const second = view(to);
+    if (first.id === second.id) return { diff: { isFromEarlier: false, groups: [] }, snapshotRoot: root.path };
+    const isFromEarlier = first.id < second.id;
+    const cacheKey = from.length > 0 && to.length > 0 ? [scope.fileId, first.id, second.id].join('/') : undefined;
+    let diff = cacheKey === undefined ? undefined : this.#snapshotDiffCache.get(cacheKey);
+    if (diff !== undefined && cacheKey !== undefined) this.#snapshotDiffCache.delete(cacheKey);
+    if (diff === undefined) {
+      diff = compareSnapshotTrees(
+        isFromEarlier ? first.entries : second.entries,
+        isFromEarlier ? second.entries : first.entries,
+        scope, isFromEarlier,
+      );
+    }
+    if (cacheKey !== undefined) {
+      if (this.#snapshotDiffCache.size >= 4) this.#snapshotDiffCache.delete(this.#snapshotDiffCache.keys().next().value!);
+      this.#snapshotDiffCache.set(cacheKey, diff);
+    }
+    return {
+      snapshotRoot: root.path,
+      diff,
+    };
+  }
+
   getSnapshottableDirectories(user: HdfsNamespaceUser): Promise<readonly HdfsNamespaceSnapshottableDirectoryStatus[]> {
-    return this.runExclusive(() => [...this.#snapshottableDirectories]
-      .flatMap((fileId) => {
-        const entry = [...this.#entries.values()].find((candidate) => candidate.fileId === fileId);
-        if (entry === undefined || (!user.isSuperuser && entry.owner !== user.name)) return [];
-        return [{
+    return this.runExclusive(() => {
+      const directories: HdfsNamespaceSnapshottableDirectoryStatus[] = [];
+      for (const entry of this.#entries.values()) {
+        if (!this.#snapshottableDirectories.has(entry.fileId) || (!user.isSuperuser && entry.owner !== user.name)) continue;
+        directories.push({
           entry: toPublicEntry(entry),
           snapshotQuota: maximumSnapshotsPerDirectory,
-          snapshotNumber: this.#snapshots.get(fileId)?.size ?? 0,
+          snapshotNumber: this.#snapshots.get(entry.fileId)?.size ?? 0,
           parentPath: parentOf(entry.path),
-        }];
-      })
-      .sort((left, right) => Buffer.compare(Buffer.from(left.entry.path), Buffer.from(right.entry.path))));
+        });
+      }
+      return directories.sort((left, right) => Buffer.compare(Buffer.from(left.entry.path), Buffer.from(right.entry.path)));
+    });
+  }
+
+  getEncryptionZoneForPath(
+    path: string,
+    user: HdfsNamespaceUser,
+  ): Promise<{ readonly zone?: HdfsEncryptionZone; readonly symlink?: HdfsNamespaceSymlinkResolution }> {
+    return this.runExclusive(() => {
+      const normalized = this.resolveInodePath(path);
+      const lookup = this.getEntryWithSymlinkResolutionUnlocked(normalized, user, false, true);
+      if (lookup.symlink !== undefined) return { symlink: lookup.symlink };
+      if (lookup.entry !== undefined && (permissionBits(lookup.entry, user) & 0o4) === 0) {
+        throw new AccessControlException(`Permission denied: ${normalized}`);
+      }
+      const zone = this.findEncryptionZone(normalized);
+      return zone === undefined ? {} : { zone };
+    });
+  }
+
+  getFileEncryptionInfo(path: string): Promise<HdfsFileEncryptionInfo | undefined> {
+    return this.runExclusive(() => this.fileEncryptionInfo(this.resolveInodePath(path)));
+  }
+
+  getEncryptionZoneForCreate(
+    path: string, createParent: boolean, user: HdfsNamespaceUser,
+  ): Promise<HdfsEncryptionZone | undefined> {
+    return this.runExclusive(() => {
+      const normalized = this.resolveInodePath(path);
+      assertWritableNamespacePath(normalized);
+      if (normalized === '/') throw new IOException('Cannot create a file at the HDFS root');
+      this.requireResolvedPath(normalized, user);
+      let parent = parentOf(normalized);
+      while (!this.#entries.has(parent)) {
+        if (!createParent) throw new FileNotFoundException(`HDFS parent directory does not exist: ${parent}`);
+        parent = parentOf(parent);
+      }
+      const entry = this.#entries.get(parent)!;
+      if (!entry.directory) throw new ParentNotDirectoryException(`HDFS parent path is not a directory: ${parent}`);
+      checkWriteExecute(entry, user);
+      return this.findEncryptionZone(parentOf(normalized));
+    });
+  }
+
+  createEncryptionZone(path: string, keyName: string, cipherSuite: number, user: HdfsNamespaceUser): Promise<void> {
+    let attr: XAttr | undefined;
+    let normalized = '';
+    return this.mutate(() => {
+      if (!user.isSuperuser) throw new AccessControlException('Creating an encryption zone requires a superuser');
+      if (keyName.length === 0 || (cipherSuite !== 2 && cipherSuite !== 3)) {
+        throw new IllegalArgumentException('An encryption zone requires a supported cipher and a key name');
+      }
+      normalized = this.resolveInodePath(path);
+      assertWritableNamespacePath(normalized);
+      const entry = this.#entries.get(normalized);
+      if (entry === undefined) throw new FileNotFoundException(`HDFS path does not exist: ${normalized}`);
+      checkTraverse(this.#entries, normalized, user, false);
+      if (!entry.directory) throw new IOException(`Encryption zone root is not a directory: ${normalized}`);
+      if (encryptionZoneFromEntry(entry, normalized) !== undefined) {
+        throw new IOException(`Directory is already an encryption zone: ${normalized}`);
+      }
+      if ([...this.#entries.keys()].some((candidate) => candidate !== normalized && parentOf(candidate) === normalized)) {
+        throw new DirectoryNotEmptyException(`Encryption zone root is not empty: ${normalized}`);
+      }
+      attr = {
+        ...encryptionZoneXAttr,
+        value: encodeHdfsZoneEncryptionInfo({ cipherSuite, cryptoProtocolVersion: 2, keyName }),
+      };
+      this.validateXAttrSize(attr);
+      entry.xAttrs = [attr, ...(entry.xAttrs ?? [])];
+    }, () => attr === undefined ? [] : [{ kind: 'setXAttr', path: normalized, xAttrs: [attr] }]);
+  }
+
+  getReencryptionZone(path: string, user: HdfsNamespaceUser): Promise<HdfsEncryptionZone> {
+    return this.runExclusive(() => {
+      const entry = this.requireEncryptionZoneRoot(path, user);
+      return encryptionZoneFromEntry(entry, entry.path)!;
+    });
+  }
+
+  startZoneReencryption(
+    path: string, keyVersion: string, expectedZone: HdfsEncryptionZone, user: HdfsNamespaceUser,
+  ): Promise<void> {
+    let edit: HdfsNamespaceEdit | undefined;
+    return this.mutate(() => {
+      const entry = this.requireEncryptionZoneRoot(path, user);
+      const zone = encryptionZoneFromEntry(entry, entry.path)!;
+      if (zone.id !== expectedZone.id || zone.keyName !== expectedZone.keyName
+        || zone.cipherSuite !== expectedZone.cipherSuite || zone.cryptoProtocolVersion !== expectedZone.cryptoProtocolVersion) {
+        throw new IOException(`HDFS encryption zone changed while starting re-encryption: ${entry.path}`);
+      }
+      const previous = zoneReencryptionInfo(entry);
+      if (keyVersion.length === 0) throw new IllegalArgumentException('HDFS re-encryption requires a key version');
+      if (previous !== undefined && previous.completionTime === undefined) {
+        throw new IOException(`Encryption zone is already being re-encrypted: ${entry.path}`);
+      }
+      const now = BigInt(Date.now());
+      const info: HdfsZoneReencryptionInfo = {
+        ezKeyVersionName: keyVersion, submissionTime: previous !== undefined && previous.submissionTime >= now
+          ? previous.submissionTime + 1n : now,
+        canceled: false, numReencrypted: 0n, numFailures: 0n,
+      };
+      const attr = this.storeZoneReencryptionInfo(entry, info);
+      edit = { kind: 'setXAttr', path: entry.path, xAttrs: [attr] };
+    }, () => edit === undefined ? [] : [edit]);
+  }
+
+  cancelZoneReencryption(path: string, user: HdfsNamespaceUser): Promise<void> {
+    let edit: HdfsNamespaceEdit | undefined;
+    return this.mutate(() => {
+      const entry = this.requireEncryptionZoneRoot(path, user);
+      const info = zoneReencryptionInfo(entry);
+      if (info === undefined || info.completionTime !== undefined) {
+        throw new IOException(`Encryption zone has no active re-encryption: ${entry.path}`);
+      }
+      const attr = this.storeZoneReencryptionInfo(entry, { ...info, canceled: true, completionTime: BigInt(Date.now()) });
+      edit = { kind: 'setXAttr', path: entry.path, xAttrs: [attr] };
+    }, () => edit === undefined ? [] : [edit]);
+  }
+
+  listZoneReencryptionStatus(user: HdfsNamespaceUser): Promise<readonly HdfsZoneReencryptionStatus[]> {
+    return this.runExclusive(() => {
+      if (!user.isSuperuser) throw new AccessControlException('Listing re-encryption status requires a superuser');
+      return this.zoneReencryptionStatuses();
+    });
+  }
+
+  getActiveZoneReencryptions(): Promise<readonly HdfsZoneReencryptionStatus[]> {
+    return this.runExclusive(() => this.zoneReencryptionStatuses().filter((status) => status.completionTime === undefined));
+  }
+
+  getZoneReencryptionBatch(id: bigint, limit: number): Promise<readonly HdfsNamespaceReencryptionFile[] | undefined> {
+    return this.runExclusive(() => {
+      const zone = [...this.#entries.values()].find((entry) => entry.fileId === id && entry.directory);
+      const info = zone === undefined ? undefined : zoneReencryptionInfo(zone);
+      if (zone === undefined || info === undefined || info.completionTime !== undefined) return undefined;
+      const after = info.lastFile;
+      const files = [...this.#entries.values()].filter((entry) => isRegularFile(entry)
+        && isPathWithin(zone.path, entry.path) && (after === undefined || compareNamespacePaths(entry.path, after) > 0)
+        && this.findEncryptionZone(entry.path)?.id === id)
+        .sort((left, right) => compareNamespacePaths(left.path, right.path)).slice(0, limit);
+      return files.map((entry) => {
+        let info: HdfsFileEncryptionInfo | undefined;
+        try { info = this.fileEncryptionInfo(entry.path); } catch (error) {
+          if (!(error instanceof IOException)) throw error;
+        }
+        return { path: entry.path, fileId: entry.fileId, ...(info === undefined ? {} : { info }) };
+      });
+    });
+  }
+
+  commitZoneReencryptionBatch(id: bigint, submissionTime: bigint, updates: readonly HdfsNamespaceReencryptionUpdate[]): Promise<void> {
+    const edits: HdfsNamespaceEdit[] = [];
+    return this.mutate(() => {
+      const zone = [...this.#entries.values()].find((entry) => entry.fileId === id && entry.directory);
+      const info = zone === undefined ? undefined : zoneReencryptionInfo(zone);
+      if (zone === undefined || info === undefined || info.completionTime !== undefined || info.submissionTime !== submissionTime) return;
+      let numReencrypted = info.numReencrypted;
+      let numFailures = info.numFailures;
+      let lastFile = info.lastFile;
+      for (const update of updates) {
+        if (lastFile !== undefined && compareNamespacePaths(update.path, lastFile) <= 0) continue;
+        lastFile = update.path;
+        const entry = this.#entries.get(update.path);
+        if (entry === undefined || entry.fileId !== update.fileId || this.findEncryptionZone(entry.path)?.id !== id) continue;
+        if (update.failed || update.info === undefined) { numFailures += 1n; continue; }
+        if (update.updated === undefined) continue;
+        let current: HdfsFileEncryptionInfo | undefined;
+        try { current = this.fileEncryptionInfo(entry.path); } catch (error) {
+          if (!(error instanceof IOException)) throw error;
+          numFailures += 1n;
+          continue;
+        }
+        if (current === undefined || !sameHdfsFileEncryptionInfo(current, update.info)) continue;
+        const zoneInfo = encryptionZoneFromEntry(zone, zone.path);
+        if (zoneInfo === undefined || update.updated.keyName !== zoneInfo.keyName
+          || update.updated.cipherSuite !== zoneInfo.cipherSuite
+          || update.updated.cryptoProtocolVersion !== zoneInfo.cryptoProtocolVersion
+          || update.updated.ezKeyVersionName !== info.ezKeyVersionName || !update.updated.iv.equals(current.iv)) {
+          numFailures += 1n;
+          continue;
+        }
+        const attr: XAttr = { ...fileEncryptionXAttr, value: encodeHdfsPerFileEncryptionInfo(update.updated) };
+        this.validateXAttrSize(attr);
+        entry.xAttrs = [attr, ...(entry.xAttrs ?? []).filter((value) => xAttrKey(value) !== xAttrKey(fileEncryptionXAttr))];
+        edits.push({ kind: 'setXAttr', path: entry.path, xAttrs: [attr] });
+        numReencrypted += 1n;
+      }
+      if (lastFile === undefined || lastFile === info.lastFile) return;
+      const attr = this.storeZoneReencryptionInfo(zone, { ...info, numReencrypted, numFailures, lastFile });
+      edits.push({ kind: 'setXAttr', path: zone.path, xAttrs: [attr] });
+    }, () => edits);
+  }
+
+  finishZoneReencryption(id: bigint, submissionTime: bigint): Promise<void> {
+    let edit: HdfsNamespaceEdit | undefined;
+    return this.mutate(() => {
+      const zone = [...this.#entries.values()].find((entry) => entry.fileId === id && entry.directory);
+      const info = zone === undefined ? undefined : zoneReencryptionInfo(zone);
+      if (zone === undefined || info === undefined || info.completionTime !== undefined || info.submissionTime !== submissionTime) return;
+      const attr = this.storeZoneReencryptionInfo(zone, { ...info, completionTime: BigInt(Date.now()) });
+      edit = { kind: 'setXAttr', path: zone.path, xAttrs: [attr] };
+    }, () => edit === undefined ? [] : [edit]);
+  }
+
+  private requireEncryptionZoneRoot(path: string, user: HdfsNamespaceUser): MutableNamespaceEntry {
+    if (!user.isSuperuser) throw new AccessControlException('Managing encryption zones requires a superuser');
+    const normalized = this.resolveInodePath(path);
+    assertWritableNamespacePath(normalized);
+    const entry = this.#entries.get(normalized);
+    if (entry === undefined) throw new FileNotFoundException(`HDFS path does not exist: ${normalized}`);
+    checkTraverse(this.#entries, normalized, user, false);
+    if (encryptionZoneFromEntry(entry, normalized) === undefined) throw new IOException(`Not an encryption zone root: ${normalized}`);
+    return entry;
+  }
+
+  private zoneReencryptionStatuses(): HdfsZoneReencryptionStatus[] {
+    return [...this.#entries.values()].flatMap((entry) => {
+      const info = entry.directory ? zoneReencryptionInfo(entry) : undefined;
+      if (info === undefined) return [];
+      const state = info.completionTime !== undefined ? HdfsReencryptionState.COMPLETED
+        : info.lastFile === undefined ? HdfsReencryptionState.SUBMITTED : HdfsReencryptionState.PROCESSING;
+      return [{ ...info, id: entry.fileId, path: entry.path, state }];
+    }).sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
+  }
+
+  private storeZoneReencryptionInfo(entry: MutableNamespaceEntry, reencryption: HdfsZoneReencryptionInfo): XAttr {
+    const zone = encryptionZoneFromEntry(entry, entry.path);
+    if (zone === undefined) throw new IOException(`Not an encryption zone root: ${entry.path}`);
+    const attr: XAttr = { ...encryptionZoneXAttr, value: encodeHdfsZoneEncryptionInfo({ ...zone, reencryption }) };
+    this.validateXAttrSize(attr);
+    entry.xAttrs = [attr, ...(entry.xAttrs ?? []).filter((value) => xAttrKey(value) !== xAttrKey(encryptionZoneXAttr))];
+    return attr;
+  }
+
+  private findEncryptionZone(path: string): HdfsEncryptionZone | undefined {
+    let current = path;
+    while (true) {
+      const snapshot = this.resolveSnapshotPath(current);
+      const entry = snapshot === undefined ? this.#entries.get(current) : snapshot.entry;
+      if (entry !== undefined) {
+        const zonePath = snapshot?.snapshot === undefined ? current
+          : posix.join(snapshot.currentRootPath, posix.relative(snapshot.snapshot.rootPath, entry.path));
+        const zone = encryptionZoneFromEntry(entry, zonePath);
+        if (zone !== undefined) return zone;
+      }
+      if (current === '/') return undefined;
+      current = posix.dirname(current);
+    }
+  }
+
+  private fileEncryptionInfo(path: string): HdfsFileEncryptionInfo | undefined {
+    const snapshot = this.resolveSnapshotPath(path);
+    const entry = snapshot === undefined ? this.#entries.get(path) : snapshot.entry;
+    if (entry === undefined || !isRegularFile(entry)) return undefined;
+    const attr = entry.xAttrs?.find((value) => xAttrKey(value) === xAttrKey(fileEncryptionXAttr));
+    const zone = this.findEncryptionZone(path);
+    if (attr === undefined && zone === undefined) return undefined;
+    if (attr?.value === undefined || zone === undefined) {
+      throw new IOException(`HDFS encryption metadata is incomplete for ${path}`);
+    }
+    return decodeHdfsPerFileEncryptionInfo(attr.value, zone);
+  }
+
+  getEncryptionZones(user: HdfsNamespaceUser): Promise<readonly HdfsEncryptionZone[]> {
+    return this.runExclusive(() => {
+      if (!user.isSuperuser) throw new AccessControlException('Listing encryption zones requires a superuser');
+      return [...this.#entries.values()]
+        .flatMap((entry) => {
+          const zone = encryptionZoneFromEntry(entry, entry.path);
+          return zone === undefined ? [] : [zone];
+        })
+        .sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
+    });
   }
 
   private requireSnapshottableDirectory(path: string): MutableNamespaceEntry {
@@ -805,7 +1495,7 @@ export class HdfsNamespace {
 
   get(path: string, user: HdfsNamespaceUser): Promise<HdfsNamespaceEntry | undefined> {
     return this.runExclusive(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       const snapshotPath = this.resolveSnapshotPath(normalized);
       if (snapshotPath !== undefined) {
         this.checkSnapshotPathTraverse(snapshotPath, user);
@@ -819,12 +1509,12 @@ export class HdfsNamespace {
   }
 
   getContentSummary(path: string, user: HdfsNamespaceUser): Promise<ContentSummary> {
-    return this.runExclusive(() => this.getContentSummaryUnlocked(normalizeNamespacePath(path), user));
+    return this.runExclusive(() => this.getContentSummaryUnlocked(this.resolveInodePath(path), user));
   }
 
   getQuotaUsage(path: string, user: HdfsNamespaceUser): Promise<QuotaUsage> {
     return this.runExclusive(() => {
-      const summary = this.getContentSummaryUnlocked(normalizeNamespacePath(path), user);
+      const summary = this.getContentSummaryUnlocked(this.resolveInodePath(path), user);
       return new QuotaUsage({
         fileAndDirectoryCount: summary.getFileCount() + summary.getDirectoryCount(),
         quota: summary.getQuota(),
@@ -844,7 +1534,7 @@ export class HdfsNamespace {
   ): Promise<void> {
     let edit: HdfsNamespaceEdit | undefined;
     return this.mutate(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
       checkTraverse(this.#entries, normalized, user, false);
       const directory = this.#entries.get(normalized);
@@ -908,7 +1598,7 @@ export class HdfsNamespace {
       if (this.#storagePolicySuperuserOnly && !user.isSuperuser) {
         throw new AccessControlException('Only a superuser can change HDFS storage policies');
       }
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
       checkTraverse(this.#entries, normalized, user, false);
       const entry = this.#entries.get(normalized);
@@ -933,10 +1623,55 @@ export class HdfsNamespace {
     }, () => edit === undefined ? [] : [edit]);
   }
 
+  satisfyStoragePolicy(path: string, user: HdfsNamespaceUser): Promise<void> {
+    let edit: HdfsNamespaceEdit | undefined;
+    let queuedId: bigint | undefined;
+    return this.mutate(() => {
+      if (!this.#storagePolicyEnabled || this.#spsMode !== 'external') {
+        throw new UnsupportedOperationException('The HDFS storage policy satisfier is disabled');
+      }
+      if (this.#spsPaths.size >= this.#spsOutstandingLimit) {
+        throw new IOException(`HDFS storage policy satisfier queue limit ${this.#spsOutstandingLimit} exceeded`);
+      }
+      const normalized = this.resolveInodePath(path);
+      assertWritableNamespacePath(normalized);
+      this.requireResolvedPath(normalized, user);
+      const entry = this.#entries.get(normalized);
+      if (entry === undefined) throw new FileNotFoundException(`HDFS path does not exist: ${normalized}`);
+      checkTraverse(this.#entries, normalized, user, false);
+      checkWrite(entry, user);
+      if (!entry.directory && (entry.symlink !== undefined || entry.blocks.length === 0)) return;
+      const key = xAttrKey(satisfyStoragePolicyXAttr);
+      if (entry.xAttrs?.some((attr) => xAttrKey(attr) === key)) {
+        return;
+      }
+      entry.xAttrs = [{ ...satisfyStoragePolicyXAttr }, ...(entry.xAttrs ?? [])];
+      queuedId = entry.fileId;
+      this.#spsPaths.add(queuedId);
+      edit = { kind: 'setXAttr', path: normalized, xAttrs: [satisfyStoragePolicyXAttr] };
+    }, () => edit === undefined ? [] : [edit]).catch((error: unknown) => {
+      if (queuedId !== undefined) this.#spsPaths.delete(queuedId);
+      throw error;
+    });
+  }
+
+  getNextSPSPath(user: HdfsNamespaceUser): Promise<bigint | undefined> {
+    return this.runExclusive(() => {
+      if (!user.isSuperuser) throw new AccessControlException('Fetching storage policy satisfier paths requires a superuser');
+      if (!this.#storagePolicyEnabled || this.#spsMode !== 'external') throw new UnsupportedOperationException('The HDFS storage policy satisfier is disabled');
+      for (const id of this.#spsPaths) {
+        this.#spsPaths.delete(id);
+        const entry = this.#entries.byId.get(id);
+        if (entry?.xAttrs?.some((attr) => xAttrKey(attr) === xAttrKey(satisfyStoragePolicyXAttr))) return id;
+      }
+      return undefined;
+    });
+  }
+
   setErasureCodingPolicy(path: string, policyName: string, user: HdfsNamespaceUser): Promise<void> {
     let edit: HdfsNamespaceEdit | undefined;
     return this.mutate(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
       checkTraverse(this.#entries, normalized, user, false);
       const entry = this.#entries.get(normalized);
@@ -946,14 +1681,16 @@ export class HdfsNamespace {
       }
       checkWrite(entry, user);
       const policy = getHdfsErasureCodingPolicyByName(policyName, this.#erasureCodingPolicies);
-      if (policy === undefined || !this.isErasureCodingPolicyEnabled(policy)) {
+      const replication = isHdfsReplicationPolicyName(policyName);
+      if (!replication && (policy === undefined || !this.isErasureCodingPolicyEnabled(policy))) {
         throw new IllegalArgumentException(`Erasure coding policy is not enabled: ${policyName}`);
       }
+      const name = replication ? HDFS_REPLICATION_POLICY_NAME : policy!.name;
       const currentName = getErasureCodingPolicyNameFromXAttrs(entry.xAttrs);
-      if (currentName === policy.name) return;
+      if (currentName === name) return;
       const xAttr = validateXAttr({
         ...erasureCodingPolicyXAttr,
-        value: encodeHdfsErasureCodingPolicyXAttrValue(policy.name),
+        value: encodeHdfsErasureCodingPolicyXAttrValue(name),
       });
       this.validateXAttrSize(xAttr);
       entry.xAttrs = [xAttr, ...(entry.xAttrs ?? []).filter((value) => (
@@ -964,18 +1701,96 @@ export class HdfsNamespace {
   }
 
   getErasureCodingPolicies(): readonly HdfsErasureCodingPolicy[] {
-    return this.#erasureCodingPolicies.map((policy) => (
-      policy.state === HdfsErasureCodingPolicyState.DISABLED
-        && policy.name === this.#defaultErasureCodingPolicyName
-        ? { ...policy, state: HdfsErasureCodingPolicyState.ENABLED }
-        : policy
-    ));
+    return [...this.#erasureCodingPolicies].sort((left, right) => left.name.localeCompare(right.name));
+  }
+
+  addErasureCodingPolicies(
+    definitions: readonly HdfsErasureCodingPolicyDefinition[],
+  ): Promise<readonly HdfsAddErasureCodingPolicyResult[]> {
+    const edits: HdfsNamespaceEdit[] = [];
+    return this.mutate(() => this.evaluateErasureCodingPolicies(definitions, this.#erasureCodingPolicies, edits), () => edits);
+  }
+
+  previewErasureCodingPolicies(
+    definitions: readonly HdfsErasureCodingPolicyDefinition[], policiesBefore: readonly HdfsErasureCodingPolicy[],
+  ): readonly HdfsAddErasureCodingPolicyResult[] {
+    return this.evaluateErasureCodingPolicies(definitions, [...policiesBefore]);
+  }
+
+  private evaluateErasureCodingPolicies(
+    definitions: readonly HdfsErasureCodingPolicyDefinition[], policies: HdfsErasureCodingPolicy[], edits?: HdfsNamespaceEdit[],
+  ): readonly HdfsAddErasureCodingPolicyResult[] {
+    return definitions.map((definition) => {
+      const candidate = createHdfsErasureCodingPolicyDefinition(definition);
+      try {
+        const policy = this.registerErasureCodingPolicy(candidate, false, policies);
+        edits?.push({ kind: 'addErasureCodingPolicy', policy });
+        return { policy, succeed: true };
+      } catch (error) {
+        if (!(error instanceof IllegalArgumentException)) throw error;
+        return { policy: candidate, succeed: false, errorMessage: error.message };
+      }
+    });
+  }
+
+  updateErasureCodingPolicy(name: string, action: 'enable' | 'disable' | 'remove'): Promise<void> {
+    let edit: HdfsNamespaceEdit | undefined;
+    return this.mutate(() => {
+      const changed = this.setErasureCodingPolicyState(name, action);
+      if (changed) {
+        const kind = action === 'enable' ? 'enableErasureCodingPolicy'
+          : action === 'disable' ? 'disableErasureCodingPolicy' : 'removeErasureCodingPolicy';
+        edit = { kind, name };
+      }
+    }, () => edit === undefined ? [] : [edit]);
+  }
+
+  private registerErasureCodingPolicy(
+    definition: HdfsErasureCodingPolicyDefinition,
+    replay: boolean,
+    policies: HdfsErasureCodingPolicy[] = this.#erasureCodingPolicies,
+  ): HdfsErasureCodingPolicy {
+    const candidate = createHdfsErasureCodingPolicyDefinition(definition);
+    if (!replay) {
+      if (!this.#configuration.getBoolean('dfs.namenode.ec.userdefined.policy.allowed', true)) {
+        throw new IllegalArgumentException('Adding user defined erasure coding policies is disabled');
+      }
+      if (!Object.hasOwn(HDFS_ERASURE_CODING_CODERS, candidate.schema.codecName)
+        || (candidate.schema.codecName === 'xor' && candidate.schema.parityUnits !== 1)) {
+        throw new IllegalArgumentException(`Unsupported erasure coding schema: ${candidate.schema.codecName}`);
+      }
+      const maxCellSize = this.#configuration.getInt('dfs.namenode.ec.policies.max.cellsize', 4 * 1024 * 1024);
+      if (candidate.cellSize > maxCellSize) {
+        throw new IllegalArgumentException(`Erasure coding cell size exceeds ${maxCellSize} bytes`);
+      }
+    }
+    const existing = getHdfsErasureCodingPolicyByName(candidate.name, policies);
+    if (existing !== undefined) return existing;
+    const id = Math.max(63, ...policies.map((policy) => policy.id)) + 1;
+    if (id > 127) throw new IllegalArgumentException('The erasure coding policy ID limit has been reached');
+    const policy = createHdfsErasureCodingPolicyDefinition(candidate, id);
+    policies.push(policy);
+    return policy;
+  }
+
+  private setErasureCodingPolicyState(name: string, action: 'enable' | 'disable' | 'remove'): boolean {
+    const index = this.#erasureCodingPolicies.findIndex((policy) => policy.name === name);
+    const policy = this.#erasureCodingPolicies[index];
+    if (policy === undefined) throw new IllegalArgumentException(`Erasure coding policy does not exist: ${name}`);
+    if (action === 'remove' && policy.id < 64) {
+      throw new IllegalArgumentException(`System erasure coding policy cannot be removed: ${name}`);
+    }
+    const state = action === 'enable' ? HdfsErasureCodingPolicyState.ENABLED
+      : action === 'disable' ? HdfsErasureCodingPolicyState.DISABLED : HdfsErasureCodingPolicyState.REMOVED;
+    if (policy.state === state || (action === 'disable' && policy.state === HdfsErasureCodingPolicyState.REMOVED)) return false;
+    this.#erasureCodingPolicies[index] = { ...policy, state };
+    return true;
   }
 
   unsetErasureCodingPolicy(path: string, user: HdfsNamespaceUser): Promise<void> {
     let edit: HdfsNamespaceEdit | undefined;
     return this.mutate(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
       checkTraverse(this.#entries, normalized, user, false);
       const entry = this.#entries.get(normalized);
@@ -998,7 +1813,7 @@ export class HdfsNamespace {
 
   getErasureCodingPolicy(path: string, user: HdfsNamespaceUser): Promise<HdfsErasureCodingPolicy | undefined> {
     return this.runExclusive(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       const snapshotPath = this.resolveSnapshotPath(normalized);
       let entry: MutableNamespaceEntry | undefined;
       let values: Iterable<MutableNamespaceEntry>;
@@ -1019,37 +1834,38 @@ export class HdfsNamespace {
       }
       checkRead(entry, user);
       const entries = new Map([...values].map((candidate) => [candidate.path, candidate] as const));
-      const policyId = getEffectiveErasureCodingPolicyIdFromEntries(entries, entry.path, this.#erasureCodingPolicies);
+      const policyId = entry.directory
+        ? getEffectiveErasureCodingPolicyIdFromEntries(entries, entry.path, this.#erasureCodingPolicies)
+        : entry.erasureCodingPolicyId;
       const policy = policyId === undefined
         ? undefined
         : getHdfsErasureCodingPolicyById(policyId, this.#erasureCodingPolicies);
-      return policy === undefined ? undefined : this.getRuntimeErasureCodingPolicy(policy);
+      return policy;
     });
   }
 
   getStoragePolicy(path: string, user: HdfsNamespaceUser): Promise<HdfsBlockStoragePolicy> {
     return this.runExclusive(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       const snapshotPath = this.resolveSnapshotPath(normalized);
       let entry: MutableNamespaceEntry | undefined;
-      let entries: Iterable<MutableNamespaceEntry>;
+      let entriesByPath: ReadonlyMap<string, MutableNamespaceEntry>;
       if (snapshotPath !== undefined) {
         this.checkSnapshotPathTraverse(snapshotPath, user);
         if (snapshotPath.kind === 'missing' || snapshotPath.kind === 'snapshotDirectory') {
           throw new FileNotFoundException(`HDFS path does not exist: ${normalized}`);
         }
         entry = snapshotPath.entry;
-        entries = snapshotPath.snapshot?.entries ?? [];
+        entriesByPath = new Map((snapshotPath.snapshot?.entries ?? []).map((candidate) => [candidate.path, candidate] as const));
       } else {
         checkTraverse(this.#entries, normalized, user, false);
         entry = this.#entries.get(normalized);
-        entries = this.#entries.values();
+        entriesByPath = this.#entries;
       }
       if (entry === undefined || (!entry.directory && entry.symlink !== undefined)) {
         throw new FileNotFoundException(`HDFS path does not exist: ${normalized}`);
       }
       checkRead(entry, user);
-      const entriesByPath = new Map([...entries].map((candidate) => [candidate.path, candidate] as const));
       let current: MutableNamespaceEntry | undefined = entry;
       while (current !== undefined) {
         const policyId = current.storagePolicyId ?? 0;
@@ -1069,7 +1885,7 @@ export class HdfsNamespace {
 
   getStoragePolicyForBlockAllocation(path: string, user: HdfsNamespaceUser): Promise<HdfsBlockStoragePolicy> {
     return this.runExclusive(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
       checkTraverse(this.#entries, normalized, user, false);
       const entry = this.#entries.get(normalized);
@@ -1117,7 +1933,8 @@ export class HdfsNamespace {
             checkContentSummaryDirectoryAccess(snapshot.entries, snapshotRoot, user, subAccess);
           }
         }
-        return calculateContentSummary(entries, [], [], undefined, this.#quotaByStorageTypeEnabled);
+        return calculateContentSummary(entries, [], [], undefined, this.#quotaByStorageTypeEnabled,
+          this.getSummaryErasurePolicy(resolvedSnapshot.root, this.#entries));
       }
       if (resolvedSnapshot.entry === undefined || resolvedSnapshot.internalPath === undefined
         || resolvedSnapshot.snapshot === undefined) {
@@ -1140,6 +1957,10 @@ export class HdfsNamespace {
         [],
         resolvedSnapshot.entry,
         this.#quotaByStorageTypeEnabled,
+        this.getSummaryErasurePolicy(resolvedSnapshot.entry, new Map([
+          ...this.#entries,
+          ...resolvedSnapshot.snapshot.entries.map((entry) => [entry.path, entry] as const),
+        ])),
       );
     }
 
@@ -1200,7 +2021,22 @@ export class HdfsNamespace {
       [...historicalOnly.values()].map(({ entry }) => entry),
       root,
       this.#quotaByStorageTypeEnabled,
+      this.getSummaryErasurePolicy(root, this.#entries),
     );
+  }
+
+  private getSummaryErasurePolicy(
+    entry: MutableNamespaceEntry | undefined,
+    entries: ReadonlyMap<string, MutableNamespaceEntry>,
+  ): string {
+    if (entry === undefined || entry.symlink !== undefined) return 'Replicated';
+    const id = entry.directory
+      ? getEffectiveErasureCodingPolicyIdFromEntries(entries, entry.path, this.#erasureCodingPolicies)
+      : entry.erasureCodingPolicyId;
+    if (id === undefined) return 'Replicated';
+    const policy = getHdfsErasureCodingPolicyById(id, this.#erasureCodingPolicies);
+    if (policy === undefined) throw new IOException('Unknown HDFS erasure coding policy ID: ' + id);
+    return policy.name;
   }
 
   getEntryWithSymlinkResolution(
@@ -1236,7 +2072,7 @@ export class HdfsNamespace {
   ): Promise<HdfsNamespaceTruncateResult> {
     let edit: HdfsNamespaceEdit | undefined;
     return this.mutate(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
       if (newLength < 0n || newLength > 0x7fff_ffff_ffff_ffffn) {
         throw new RangeError(`Invalid HDFS truncate length: ${newLength}`);
@@ -1345,7 +2181,7 @@ export class HdfsNamespace {
       if (!Number.isSafeInteger(minimumReplication) || minimumReplication < 1) {
         throw new RangeError(`Invalid HDFS minimum replication: ${minimumReplication}`);
       }
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
       const lookup = this.getEntryWithSymlinkResolutionUnlocked(path, user, false, true);
       if (lookup.symlink !== undefined) return { result: false, symlink: lookup.symlink };
@@ -1395,7 +2231,7 @@ export class HdfsNamespace {
 
   beginBlockRecovery(path: string): Promise<HdfsNamespaceBlockRecovery | undefined> {
     return this.mutate(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       const entry = this.#entries.get(normalized);
       if (entry === undefined || !isRegularFile(entry) || !entry.underConstruction) return undefined;
       const block = entry.blocks.at(-1);
@@ -1540,7 +2376,10 @@ export class HdfsNamespace {
       } else {
         block.generationStamp = newGenerationStamp;
         if (closeFile) this.commitBlockLength(entry, block, newLength);
-        else block.numBytes = newLength;
+        else {
+          block.numBytes = newLength;
+          entry.length = block.fileOffset + newLength;
+        }
       }
       if (closeFile) {
         entry.underConstruction = false;
@@ -1562,7 +2401,7 @@ export class HdfsNamespace {
   checkAccess(path: string, action: FsAction, user: HdfsNamespaceUser): Promise<void> {
     return this.runExclusive(() => {
       if (!isFsAction(action)) throw new RangeError(`Invalid HDFS access action: ${action}`);
-      let currentPath = normalizeNamespacePath(path);
+      let currentPath = this.resolveInodePath(path);
       const visitedPaths = new Set<string>();
       for (let depth = 0; depth < 40; depth += 1) {
         if (visitedPaths.has(currentPath)) {
@@ -1596,7 +2435,7 @@ export class HdfsNamespace {
     allowFinalSymlink = false,
     throwOnParentNotDirectory = false,
   ): HdfsNamespacePathLookup {
-    const normalized = normalizeNamespacePath(path);
+    const normalized = this.resolveInodePath(path);
     const snapshotPath = this.resolveSnapshotPath(normalized);
     if (snapshotPath !== undefined) {
       this.checkSnapshotPathTraverse(snapshotPath, user);
@@ -1670,15 +2509,27 @@ export class HdfsNamespace {
       : { entry: toPublicEntry(entry, this.#snapshottableDirectories.has(entry.fileId)) };
   }
 
+  private requireResolvedPath(path: string, user: HdfsNamespaceUser): void {
+    const lookup = this.getEntryWithSymlinkResolutionUnlocked(path, user, false, true);
+    if (lookup.symlink === undefined) return;
+    const error = new IOException(resolveNamespaceSymlinkPath(lookup.symlink));
+    error.name = 'org.apache.hadoop.hdfs.protocol.UnresolvedPathException';
+    throw error;
+  }
+
   createFile(
     path: string,
     options: HdfsNamespaceCreateOptions,
     user: HdfsNamespaceUser,
   ): Promise<HdfsNamespaceCreateResult> {
     return this.mutate(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
+      if (options.raw === true && !user.isSuperuser) {
+        throw new AccessControlException('Creating a raw HDFS file requires a superuser');
+      }
       if (normalized === '/') throw new IOException('Cannot create a file at the HDFS root');
+      this.requireResolvedPath(normalized, user);
       if (options.clientName.length === 0) throw new IOException('HDFS create requires a client name');
       const requestedStoragePolicyName = options.storagePolicy?.trim();
       const requestedStoragePolicy = requestedStoragePolicyName === undefined || requestedStoragePolicyName.length === 0
@@ -1694,6 +2545,7 @@ export class HdfsNamespace {
         ? undefined
         : getHdfsErasureCodingPolicyByName(requestedErasureCodingPolicyName, this.#erasureCodingPolicies);
       if (requestedErasureCodingPolicyName !== undefined && requestedErasureCodingPolicyName.length > 0
+        && !isHdfsReplicationPolicyName(requestedErasureCodingPolicyName)
         && (requestedErasureCodingPolicy === undefined || !this.isErasureCodingPolicyEnabled(requestedErasureCodingPolicy))) {
         throw new IllegalArgumentException(`Erasure coding policy is not enabled: ${requestedErasureCodingPolicyName}`);
       }
@@ -1704,6 +2556,21 @@ export class HdfsNamespace {
       const parentPath = parentOf(normalized);
       this.ensureParent(parentPath, options.createParent, options.permission, options.owner, options.group, user, true);
       checkWriteExecute(this.#entries.get(parentPath)!, user);
+      const zone = this.findEncryptionZone(parentPath);
+      const encryption = options.encryption;
+      if (options.raw === true && encryption !== undefined) {
+        throw new IOException('Raw HDFS files cannot be created with new encryption metadata');
+      }
+      if (options.raw !== true && ((zone === undefined) !== (encryption === undefined)
+        || (zone !== undefined && encryption !== undefined && (zone.id !== encryption.zone.id
+          || zone.keyName !== encryption.info.keyName || zone.cipherSuite !== encryption.info.cipherSuite
+          || zone.cryptoProtocolVersion !== encryption.info.cryptoProtocolVersion)))) {
+        throw new IOException(`HDFS encryption zone changed while creating ${normalized}`);
+      }
+      const encryptionAttr = encryption === undefined ? undefined : {
+        ...fileEncryptionXAttr, value: encodeHdfsPerFileEncryptionInfo(encryption.info),
+      };
+      if (encryptionAttr !== undefined) this.validateXAttrSize(encryptionAttr);
       const existing = this.#entries.get(normalized);
       if (existing !== undefined) {
         if (existing.directory || existing.symlink !== undefined) throw new IOException(`HDFS path is not a regular file: ${normalized}`);
@@ -1722,11 +2589,11 @@ export class HdfsNamespace {
       }
       const storagePolicyId = requestedStoragePolicy?.id
         ?? (inheritedStoragePolicy.name === 'LAZY_PERSIST' ? inheritedStoragePolicy.id : undefined);
-      const erasureCodingPolicyId = requestedErasureCodingPolicy?.id
-        ?? getEffectiveErasureCodingPolicyIdFromEntries(
-          this.#entries,
-          parentPath,
-          this.#erasureCodingPolicies,
+      const erasureCodingPolicyId = requestedErasureCodingPolicyName !== undefined
+        && isHdfsReplicationPolicyName(requestedErasureCodingPolicyName)
+        ? undefined
+        : requestedErasureCodingPolicy?.id ?? getEffectiveErasureCodingPolicyIdFromEntries(
+          this.#entries, parentPath, this.#erasureCodingPolicies,
         );
       const entry: MutableNamespaceEntry = {
         path: normalized,
@@ -1747,6 +2614,7 @@ export class HdfsNamespace {
         underConstruction: true,
         clientName: options.clientName,
         clientMachine: options.clientMachine ?? '',
+        ...(encryptionAttr === undefined ? {} : { xAttrs: [encryptionAttr] }),
         blocks: [],
       };
       const inheritedAcl = applyDefaultAcl(parent, entry);
@@ -1763,7 +2631,7 @@ export class HdfsNamespace {
 
   createSymlink(path: string, target: string, options: HdfsNamespaceSymlinkOptions, user: HdfsNamespaceUser): Promise<void> {
     return this.mutate(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
       if (normalized === '/') throw new IOException('Cannot create a symbolic link at the HDFS root');
       if (target.length === 0 || target.includes('\0')) throw new IOException(`Invalid symbolic link target: ${target}`);
@@ -1802,7 +2670,7 @@ export class HdfsNamespace {
 
   getLinkTarget(path: string, user: HdfsNamespaceUser): Promise<string> {
     return this.runExclusive(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       const snapshotPath = this.resolveSnapshotPath(normalized);
       if (snapshotPath !== undefined) {
         this.checkSnapshotPathTraverse(snapshotPath, user);
@@ -1813,7 +2681,7 @@ export class HdfsNamespace {
       }
       checkTraverse(this.#entries, normalized, user, false);
       const entry = this.#entries.get(normalized);
-      if (entry === undefined) throw new IOException(`HDFS path does not exist: ${normalized}`);
+      if (entry === undefined) throw new FileNotFoundException(`HDFS path does not exist: ${normalized}`);
       if (entry.symlink === undefined) throw new IOException(`Path is not a symbolic link: ${normalized}`);
       return entry.symlink;
     });
@@ -1825,16 +2693,25 @@ export class HdfsNamespace {
     user: HdfsNamespaceUser,
     clientMachine = '',
     newBlock = false,
+    raw = false,
   ): Promise<HdfsNamespaceEntry> {
     return this.mutate(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
+      if (raw && !user.isSuperuser) throw new AccessControlException('Appending to a raw HDFS file requires a superuser');
+      this.requireResolvedPath(normalized, user);
       const entry = this.#entries.get(normalized);
       if (entry === undefined) throw new IOException(`HDFS path does not exist: ${normalized}`);
       if (!isRegularFile(entry)) throw new IOException(`HDFS path is not a regular file: ${normalized}`);
       if (entry.underConstruction) throw new IOException(`HDFS file is already being written: ${normalized}`);
       checkTraverse(this.#entries, normalized, user, false);
       checkWrite(entry, user);
+      if (!raw) this.fileEncryptionInfo(normalized);
+      if (entry.erasureCodingPolicyId !== undefined && !newBlock) {
+        throw new UnsupportedOperationException('Appending to an erasure-coded file requires a new block group');
+      }
+      const last = entry.blocks.at(-1);
+      if (!newBlock && last !== undefined && last.numBytes < entry.blockSize) last.complete = false;
       entry.underConstruction = true;
       entry.clientName = clientName;
       entry.clientMachine = clientMachine;
@@ -1842,6 +2719,70 @@ export class HdfsNamespace {
       this.rememberLease(clientName);
       return toPublicEntry(entry);
     });
+  }
+
+  reservePipelineGeneration(
+    block: { readonly blockId: bigint; readonly generationStamp: bigint },
+    clientName: string,
+    user: HdfsNamespaceUser,
+  ): Promise<{ readonly block: HdfsNamespaceBlock; readonly generationStamp: bigint }> {
+    let generationStamp = 0n;
+    return this.mutate(() => {
+      const { last } = this.requirePipelineBlock(block, clientName, user);
+      generationStamp = this.reserveGenerationStamp(last.generationStamp);
+      return { block: { ...last }, generationStamp };
+    }, () => [{ kind: 'setGenerationStampV2', generationStamp }]);
+  }
+
+  getPipelineForAdditionalDatanodes(
+    path: string,
+    block: { readonly blockId: bigint; readonly generationStamp: bigint },
+    clientName: string,
+    fileId: bigint,
+    user: HdfsNamespaceUser,
+  ): Promise<{ readonly entry: HdfsNamespaceEntry; readonly block: HdfsNamespaceBlock }> {
+    return this.runExclusive(() => {
+      if (this.#inSafeMode) throw new SafeModeException('NameNode is in safe mode.');
+      const normalized = this.resolveInodePath(path);
+      assertWritableNamespacePath(normalized);
+      this.requireResolvedPath(normalized, user);
+      const entry = this.requireWritableFile(normalized, clientName, fileId);
+      checkTraverse(this.#entries, normalized, user, false);
+      checkWrite(entry, user);
+      const last = entry.blocks.at(-1);
+      if (entry.truncateRecovery !== undefined || last === undefined || last.complete
+        || last.blockId !== block.blockId || last.generationStamp !== block.generationStamp) {
+        throw new IOException(`HDFS block ${block.blockId} is not the active pipeline for ${normalized}`);
+      }
+      return { entry: toPublicEntry(entry), block: { ...last } };
+    });
+  }
+
+  updatePipeline(
+    oldBlock: { readonly blockId: bigint; readonly generationStamp: bigint },
+    newBlock: { readonly blockId: bigint; readonly generationStamp: bigint; readonly numBytes: bigint },
+    clientName: string,
+    user: HdfsNamespaceUser,
+  ): Promise<void> {
+    let edit: HdfsNamespaceEdit | undefined;
+    return this.mutate(() => {
+      const { entry, last } = this.requirePipelineBlock(oldBlock, clientName, user);
+      if (newBlock.blockId !== last.blockId || newBlock.generationStamp <= last.generationStamp
+        || newBlock.numBytes < last.numBytes || newBlock.numBytes > this.getMaximumLogicalBlockLength(entry)) {
+        throw new IOException(`Invalid HDFS pipeline update for block ${last.blockId}`);
+      }
+      last.generationStamp = newBlock.generationStamp;
+      last.numBytes = newBlock.numBytes;
+      entry.length = last.fileOffset + last.numBytes;
+      if (this.#nextGenerationStamp <= newBlock.generationStamp) {
+        this.#nextGenerationStamp = incrementUnsigned(newBlock.generationStamp, 'pipeline generation stamp');
+      }
+      edit = {
+        kind: 'updateBlocks',
+        path: entry.path,
+        blocks: entry.blocks.map(({ blockId, generationStamp, numBytes }) => ({ blockId, generationStamp, numBytes })),
+      };
+    }, () => edit === undefined ? [] : [edit]);
   }
 
   addBlock(
@@ -1852,7 +2793,7 @@ export class HdfsNamespace {
     fileId = 0n,
   ): Promise<{ readonly entry: HdfsNamespaceEntry; readonly block: HdfsNamespaceBlock }> {
     return this.mutate(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
       const entry = this.requireWritableFile(normalized, clientName, fileId);
       if (entry.truncateRecovery !== undefined) {
@@ -1891,6 +2832,44 @@ export class HdfsNamespace {
     });
   }
 
+  fsync(
+    path: string,
+    clientName: string,
+    lastBlockLength: bigint,
+    user: HdfsNamespaceUser,
+    fileId = 0n,
+  ): Promise<void> {
+    let normalized = '';
+    let edit: HdfsNamespaceEdit | undefined;
+    return this.mutate(() => {
+      normalized = this.resolveInodePath(path);
+      assertWritableNamespacePath(normalized);
+      const entry = this.requireWritableFile(normalized, clientName, fileId);
+      checkTraverse(this.#entries, normalized, user, false);
+      checkWrite(entry, user);
+      if (entry.truncateRecovery !== undefined) {
+        throw new IOException(`HDFS file is being truncated: ${normalized}`);
+      }
+      if (lastBlockLength < -1n || lastBlockLength > 0x7fff_ffff_ffff_ffffn) {
+        throw new RangeError(`Invalid HDFS synchronized block length: ${lastBlockLength}`);
+      }
+      if (lastBlockLength > 0n) {
+        const last = entry.blocks.at(-1);
+        if (last === undefined || last.complete || lastBlockLength > this.getMaximumLogicalBlockLength(entry)
+          || last.fileOffset + last.numBytes !== entry.length) {
+          throw new IOException(`Cannot update the last HDFS block length for ${normalized}`);
+        }
+        last.numBytes = lastBlockLength;
+        entry.length = last.fileOffset + lastBlockLength;
+      }
+      edit = {
+        kind: 'updateBlocks',
+        path: normalized,
+        blocks: entry.blocks.map(({ blockId, generationStamp, numBytes }) => ({ blockId, generationStamp, numBytes })),
+      };
+    }, () => edit === undefined ? [] : [edit]);
+  }
+
   abandonBlock(
     path: string,
     clientName: string,
@@ -1900,7 +2879,7 @@ export class HdfsNamespace {
     fileId = 0n,
   ): Promise<boolean> {
     return this.mutate(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
       const entry = this.requireWritableFile(normalized, clientName, fileId);
       if (entry.truncateRecovery !== undefined) {
@@ -1913,6 +2892,7 @@ export class HdfsNamespace {
         return false;
       }
       entry.blocks.pop();
+      entry.length = last.fileOffset;
       return true;
     });
   }
@@ -1925,7 +2905,7 @@ export class HdfsNamespace {
     fileId = 0n,
   ): Promise<{ readonly result: boolean; readonly entry: HdfsNamespaceEntry }> {
     return this.mutate(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
       const current = this.#entries.get(normalized);
       if (current?.truncateRecovery !== undefined) {
@@ -1966,7 +2946,7 @@ export class HdfsNamespace {
 
   mkdirs(path: string, options: HdfsNamespaceMkdirsOptions, user: HdfsNamespaceUser): Promise<boolean> {
     return this.mutate(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
       const existing = this.#entries.get(normalized);
       checkTraverse(this.#entries, normalized, user, false);
@@ -2007,12 +2987,14 @@ export class HdfsNamespace {
 
   setPermission(path: string, permission: number, user: HdfsNamespaceUser): Promise<void> {
     return this.mutate(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
       const entry = this.#entries.get(normalized);
       if (entry === undefined) throw new IOException(`HDFS path does not exist: ${normalized}`);
       checkTraverse(this.#entries, normalized, user, false);
-      if (entry.owner !== user.name && !user.isSuperuser) throw new IOException(`Permission denied: ${normalized}`);
+      if (user.permissionsEnabled && entry.owner !== user.name && !user.isSuperuser) {
+        throw new AccessControlException(`Permission denied: ${normalized}`);
+      }
       entry.permission = new FsPermission(permission).toShort();
       if (entry.aclEntries !== undefined) updateAclEntriesFromMode(entry);
     });
@@ -2021,7 +3003,7 @@ export class HdfsNamespace {
   getAclStatus(path: string, user: HdfsNamespaceUser): Promise<AclStatus> {
     return this.runExclusive(() => {
       this.assertAclsEnabled();
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       const snapshotPath = this.resolveSnapshotPath(normalized);
       if (snapshotPath !== undefined) this.checkSnapshotPathTraverse(snapshotPath, user);
       const entry = snapshotPath === undefined ? this.#entries.get(normalized) : snapshotPath.entry ?? snapshotPath.root;
@@ -2061,7 +3043,8 @@ export class HdfsNamespace {
     let edit: HdfsNamespaceEdit | undefined;
     return this.mutate(() => {
       this.assertXAttrsEnabled();
-      const normalizedPath = resolveXAttrPath(path);
+      const normalizedPath = resolveXAttrPath(this.resolveInodePath(path));
+      checkRawXAttrPathAccess(normalizedPath.raw, user);
       assertWritableNamespacePath(normalizedPath.path);
       const attr = validateXAttr(xAttr);
       const setFlags = validateXAttrSetFlags(flags);
@@ -2109,13 +3092,16 @@ export class HdfsNamespace {
       }
       entry.xAttrs = next.map((value) => validateXAttr(value));
       edit = { kind: 'setXAttr', path: normalizedPath.normalized, xAttrs: [attr] };
+      if (this.#storagePolicyEnabled && this.#spsMode === 'external' && key === xAttrKey(satisfyStoragePolicyXAttr)
+        && (entry.directory || entry.blocks.length > 0)) this.#spsPaths.add(entry.fileId);
     }, () => edit === undefined ? [] : [edit]);
   }
 
   getXAttrs(path: string, names: readonly XAttrName[] | undefined, user: HdfsNamespaceUser): Promise<readonly XAttr[]> {
     return this.runExclusive(() => {
       this.assertXAttrsEnabled();
-      const normalizedPath = resolveXAttrPath(path);
+      const normalizedPath = resolveXAttrPath(this.resolveInodePath(path));
+      checkRawXAttrPathAccess(normalizedPath.raw, user);
       const requested = names?.map((name) => validateXAttrName(name)) ?? [];
       if (requested.length > 0) {
         for (const name of requested) this.checkXAttrApiPermission(name, user, normalizedPath.raw);
@@ -2146,7 +3132,8 @@ export class HdfsNamespace {
     let edit: HdfsNamespaceEdit | undefined;
     return this.mutate(() => {
       this.assertXAttrsEnabled();
-      const normalizedPath = resolveXAttrPath(path);
+      const normalizedPath = resolveXAttrPath(this.resolveInodePath(path));
+      checkRawXAttrPathAccess(normalizedPath.raw, user);
       assertWritableNamespacePath(normalizedPath.path);
       const attrName = validateXAttrName(name);
       this.checkXAttrApiPermission(attrName, user, normalizedPath.raw);
@@ -2171,6 +3158,7 @@ export class HdfsNamespace {
       }
       entry.xAttrs = current.filter((attr) => xAttrKey(attr) !== key).map((attr) => validateXAttr(attr));
       if (entry.xAttrs.length === 0) delete entry.xAttrs;
+      if (key === xAttrKey(satisfyStoragePolicyXAttr)) this.#spsPaths.delete(entry.fileId);
       edit = { kind: 'removeXAttr', path: normalizedPath.normalized, xAttrs: [attrName] };
     }, () => edit === undefined ? [] : [edit]);
   }
@@ -2222,20 +3210,22 @@ export class HdfsNamespace {
     user: HdfsNamespaceUser,
   ): Promise<void> {
     return this.mutate(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
       const entry = this.#entries.get(normalized);
       if (entry === undefined) throw new IOException(`HDFS path does not exist: ${normalized}`);
       checkTraverse(this.#entries, normalized, user, false);
       const superuser = user.isSuperuser;
-      if (!superuser && entry.owner !== user.name) throw new IOException(`Permission denied: ${normalized}`);
+      if (user.permissionsEnabled && !superuser && entry.owner !== user.name) {
+        throw new AccessControlException(`Permission denied: ${normalized}`);
+      }
       if (owner !== undefined && owner.length === 0) throw new IOException('HDFS owner name must not be empty');
       if (group !== undefined && group.length === 0) throw new IOException('HDFS group name must not be empty');
       if (!superuser && owner !== undefined && owner !== user.name) {
-        throw new IOException(`User ${user.name} is not a super user and cannot change the owner of ${normalized}`);
+        throw new AccessControlException(`User ${user.name} is not a super user and cannot change the owner of ${normalized}`);
       }
       if (!superuser && group !== undefined && !user.groups.includes(group)) {
-        throw new IOException(`User ${user.name} does not belong to group ${group}`);
+        throw new AccessControlException(`User ${user.name} does not belong to group ${group}`);
       }
       if (owner !== undefined) entry.owner = owner;
       if (group !== undefined) entry.group = group;
@@ -2251,7 +3241,7 @@ export class HdfsNamespace {
   ): Promise<{ readonly result: boolean; readonly symlink?: HdfsNamespaceSymlinkResolution }> {
     let editLogOperation: HdfsNamespaceEdit | undefined;
     return this.mutate(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
       if (!Number.isInteger(minimumReplication) || minimumReplication < 1 || minimumReplication > 0x7fff
         || !Number.isInteger(maximumReplication) || maximumReplication < minimumReplication || maximumReplication > 0x7fff) {
@@ -2298,7 +3288,7 @@ export class HdfsNamespace {
     user: HdfsNamespaceUser,
   ): Promise<void> {
     return this.mutate(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
       const entry = this.#entries.get(normalized);
       if (entry === undefined) throw new IOException(`HDFS path does not exist: ${normalized}`);
@@ -2312,16 +3302,23 @@ export class HdfsNamespace {
   concat(target: string, sources: readonly string[], user: HdfsNamespaceUser): Promise<void> {
     let editLogOperation: HdfsNamespaceEdit | undefined;
     return this.mutate(() => {
-      const targetPath = normalizeNamespacePath(target);
+      const targetPath = this.resolveInodePath(target);
       assertWritableNamespacePath(targetPath);
+      this.requireResolvedPath(targetPath, user);
       if (sources.length === 0 || sources.length > maximumConcatSources) {
         throw new IOException(`Invalid HDFS concat source count: ${sources.length}`);
       }
-      const normalizedSources = sources.map(normalizeNamespacePath);
-      for (const sourcePath of normalizedSources) assertWritableNamespacePath(sourcePath);
+      const normalizedSources = sources.map((source) => this.resolveInodePath(source));
+      for (const sourcePath of normalizedSources) {
+        assertWritableNamespacePath(sourcePath);
+        this.requireResolvedPath(sourcePath, user);
+      }
       const targetEntry = this.#entries.get(targetPath);
       if (targetEntry === undefined || !isRegularFile(targetEntry)) {
         throw new IOException(`HDFS concat target is not a file: ${targetPath}`);
+      }
+      if (this.findEncryptionZone(targetPath) !== undefined) {
+        throw new IOException('HDFS concat is unavailable for files in an encryption zone');
       }
       checkTraverse(this.#entries, targetPath, user, false);
       checkWrite(targetEntry, user);
@@ -2345,6 +3342,14 @@ export class HdfsNamespace {
         checkRead(source, user);
         checkStickyBit(sourceParent, source, user);
         checkWriteExecute(sourceParent, user);
+      }
+
+      const sourceIds = new Map(normalizedSources.map((path) => [this.#entries.get(path)!.fileId, path]));
+      for (const snapshots of this.#snapshots.values()) {
+        for (const snapshot of snapshots.values()) {
+          const source = snapshot.entries.find((entry) => sourceIds.has(entry.fileId));
+          if (source !== undefined) throw new IOException(`HDFS concat source is in a snapshot: ${sourceIds.get(source.fileId)}`);
+        }
       }
 
       const timestamp = BigInt(Date.now());
@@ -2380,8 +3385,8 @@ export class HdfsNamespace {
   ): Promise<{ readonly moved: boolean; readonly removedBlocks: readonly HdfsNamespaceBlock[] }> {
     let editLogOperation: HdfsNamespaceEdit | undefined;
     return this.mutate(() => {
-      const sourcePath = normalizeNamespacePath(source);
-      let destinationPath = normalizeNamespacePath(destination);
+      const sourcePath = this.resolveInodePath(source);
+      let destinationPath = this.resolveInodePath(destination);
       const failed = (error: Error) => {
         if (strict) throw error;
         return { moved: false, removedBlocks: [] };
@@ -2424,6 +3429,20 @@ export class HdfsNamespace {
       checkTraverse(this.#entries, destinationParent, user);
       checkWriteExecute(sourceParentEntry, user);
       checkWriteExecute(destinationParentEntry, user);
+      const sourceZone = this.findEncryptionZone(parentOf(sourcePath));
+      const destinationZone = this.findEncryptionZone(destinationParent);
+      if (sourceZone?.id !== destinationZone?.id) {
+        return failed(new IOException('HDFS rename cannot cross encryption zone boundaries'));
+      }
+      const sourceZoneInfo = sourceZone === undefined ? undefined : zoneReencryptionInfo(this.#entries.get(sourceZone.path)!);
+      if ((sourceZoneInfo !== undefined && sourceZoneInfo.completionTime === undefined)
+        || affected.some((candidate) => {
+          if (!candidate.directory) return false;
+          const info = zoneReencryptionInfo(candidate);
+          return info !== undefined && info.completionTime === undefined;
+        })) {
+        return failed(new IOException('HDFS rename cannot move an active encryption zone or its files'));
+      }
       if (moveToTrash && entry.directory) {
         checkTrashRenameAccess(affected, user);
       }
@@ -2478,7 +3497,7 @@ export class HdfsNamespace {
     readonly removed: readonly HdfsNamespaceEntry[];
   }> {
     return this.mutate(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
       assertWritableNamespacePath(normalized);
       if (normalized === '/') return { result: false, removed: [] };
       const entry = this.#entries.get(normalized);
@@ -2503,9 +3522,11 @@ export class HdfsNamespace {
   listChildren(path: string, startAfter: Uint8Array, maximumEntries: number, user: HdfsNamespaceUser): Promise<{
     readonly entries: readonly HdfsNamespaceEntry[];
     readonly remainingEntries: number;
+    readonly targetIsFile?: boolean;
   } | undefined> {
     return this.runExclusive(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
+      this.requireResolvedPath(normalized, user);
       const snapshotPath = this.resolveSnapshotPath(normalized);
       if (snapshotPath !== undefined) {
         this.checkSnapshotPathTraverse(snapshotPath, user);
@@ -2524,10 +3545,12 @@ export class HdfsNamespace {
             });
         } else if (snapshotPath.kind === 'snapshotEntry' && snapshotPath.snapshot !== undefined
           && snapshotPath.internalPath !== undefined && snapshotPath.entry !== undefined) {
-          if (!snapshotPath.entry.directory) throw new IOException(`HDFS path is not a directory: ${normalized}`);
+          if (!snapshotPath.entry.directory) {
+            return { entries: [this.getSnapshotPathEntry(snapshotPath)!], remainingEntries: 0, targetIsFile: true };
+          }
           checkReadExecute(snapshotPath.entry, user);
           children = snapshotPath.snapshot.entries
-            .filter((entry) => parentOf(entry.path) === snapshotPath.internalPath)
+            .filter((entry) => entry.path !== snapshotPath.internalPath && parentOf(entry.path) === snapshotPath.internalPath)
             .map((entry) => ({ ...toPublicEntry(entry), path: joinNamespacePath(normalized, basename(entry.path)) }));
         } else {
           return undefined;
@@ -2543,10 +3566,10 @@ export class HdfsNamespace {
       checkTraverse(this.#entries, normalized, user, false);
       const parent = this.#entries.get(normalized);
       if (parent === undefined) return undefined;
-      if (!parent.directory) throw new IOException(`HDFS path is not a directory: ${normalized}`);
+      if (!parent.directory) return { entries: [toPublicEntry(parent)], remainingEntries: 0, targetIsFile: true };
       checkReadExecute(parent, user);
       const children = [...this.#entries.values()]
-        .filter((entry) => parentOf(entry.path) === normalized)
+        .filter((entry) => entry.path !== normalized && parentOf(entry.path) === normalized)
         .sort((left, right) => Buffer.compare(Buffer.from(basename(left.path)), Buffer.from(basename(right.path))))
         .filter((entry) => Buffer.compare(Buffer.from(basename(entry.path)), Buffer.from(startAfter)) > 0);
       return {
@@ -2563,7 +3586,8 @@ export class HdfsNamespace {
     readonly blocks: readonly HdfsNamespaceBlock[];
   }> {
     return this.runExclusive(() => {
-      const normalized = normalizeNamespacePath(path);
+      const normalized = this.resolveInodePath(path);
+      this.requireResolvedPath(normalized, user);
       const snapshotPath = this.resolveSnapshotPath(normalized);
       if (snapshotPath !== undefined) this.checkSnapshotPathTraverse(snapshotPath, user);
       const mutableEntry = snapshotPath === undefined ? this.#entries.get(normalized) : snapshotPath.entry;
@@ -2571,7 +3595,7 @@ export class HdfsNamespace {
       const entry = snapshotPath === undefined
         ? mutableEntry === undefined ? undefined : toPublicEntry(mutableEntry)
         : this.getSnapshotPathEntry(snapshotPath);
-      if (entry === undefined) throw new IOException(`HDFS path does not exist: ${normalized}`);
+      if (entry === undefined) throw new FileNotFoundException(`HDFS path does not exist: ${normalized}`);
       if (accessEntry === undefined || !isRegularFile(accessEntry)) throw new IOException(`HDFS path is not a regular file: ${normalized}`);
       if (snapshotPath === undefined) checkTraverse(this.#entries, normalized, user, false);
       checkRead(accessEntry, user);
@@ -2603,48 +3627,69 @@ export class HdfsNamespace {
   }
 
   getAllBlocks(): Promise<readonly HdfsNamespaceBlock[]> {
-    return this.runExclusive(() => {
-      const blocks = new Map<bigint, HdfsNamespaceBlock>();
-      const collectEntryBlocks = (entry: MutableNamespaceEntry, onlyMissing = false): void => {
-        for (const block of entry.blocks) {
-          if (onlyMissing && blocks.has(block.blockId)) continue;
-          blocks.set(block.blockId, {
-            ...block,
-            ...(entry.erasureCodingPolicyId === undefined
-              ? {} : { erasureCodingPolicyId: entry.erasureCodingPolicyId }),
-          });
-        }
-      };
-      const collectTruncateSource = (entry: MutableNamespaceEntry): void => {
-        const recovery = entry.truncateRecovery;
-        const target = entry.blocks.at(-1);
-        if (recovery === undefined || target === undefined) return;
-        blocks.set(recovery.blockId, {
-          blockId: recovery.blockId,
-          generationStamp: recovery.sourceGenerationStamp,
-          fileOffset: target.fileOffset,
-          numBytes: recovery.sourceLength,
-          complete: true,
-        });
-      };
-      for (const entry of this.#entries.values()) {
-        collectEntryBlocks(entry);
-        collectTruncateSource(entry);
-      }
-      for (const snapshots of this.#snapshots.values()) {
-        for (const snapshot of snapshots.values()) {
-          for (const entry of snapshot.entries) {
-            collectEntryBlocks(entry, true);
-            collectTruncateSource(entry);
-          }
-        }
-      }
-      return [...blocks.values()];
+    return this.runExclusive(() => this.collectAllBlocks());
+  }
+
+  getBlockReportSnapshot(): Promise<HdfsNamespaceBlockReportSnapshot> {
+    return this.runExclusive(() => this.getBlockReportSnapshotUnlocked());
+  }
+
+  private getBlockReportSnapshotUnlocked(): HdfsNamespaceBlockReportSnapshot {
+    if (this.#blockReportSnapshot?.transactionId === this.#transactionId) return this.#blockReportSnapshot;
+    const blocks = new Map(this.collectAllBlocks().map((block) => [block.blockId, block] as const));
+    const pendingTruncations = [...this.#entries.values()].flatMap((entry) => {
+      const recovery = entry.truncateRecovery;
+      const target = entry.blocks.at(-1);
+      return recovery === undefined || target === undefined ? [] : [{
+        blockId: target.blockId, generationStamp: recovery.recoveryId, numBytes: recovery.truncateLength,
+      }];
     });
+    this.#blockReportSnapshot = { transactionId: this.#transactionId, blocks, pendingTruncations };
+    return this.#blockReportSnapshot;
+  }
+
+  private collectAllBlocks(): readonly HdfsNamespaceBlock[] {
+    const blocks = new Map<bigint, HdfsNamespaceBlock>();
+    const collectEntryBlocks = (entry: MutableNamespaceEntry, onlyMissing = false): void => {
+      for (const block of entry.blocks) {
+        if (onlyMissing && blocks.has(block.blockId)) continue;
+        blocks.set(block.blockId, {
+          ...block,
+          ...(entry.erasureCodingPolicyId === undefined
+            ? {} : { erasureCodingPolicyId: entry.erasureCodingPolicyId }),
+        });
+      }
+    };
+    const collectTruncateSource = (entry: MutableNamespaceEntry): void => {
+      const recovery = entry.truncateRecovery;
+      const target = entry.blocks.at(-1);
+      if (recovery === undefined || target === undefined) return;
+      blocks.set(recovery.blockId, {
+        blockId: recovery.blockId,
+        generationStamp: recovery.sourceGenerationStamp,
+        fileOffset: target.fileOffset,
+        numBytes: recovery.sourceLength,
+        complete: true,
+      });
+    };
+    for (const entry of this.#entries.values()) {
+      collectEntryBlocks(entry);
+      collectTruncateSource(entry);
+    }
+    for (const snapshots of this.#snapshots.values()) {
+      for (const snapshot of snapshots.values()) {
+        for (const entry of snapshot.entries) {
+          collectEntryBlocks(entry, true);
+          collectTruncateSource(entry);
+        }
+      }
+    }
+    return [...blocks.values()];
   }
 
   getBlockReplicationRequirements(): Promise<readonly HdfsNamespaceBlockReplicationRequirement[]> {
     return this.runExclusive(() => {
+      if (this.#blockReplicationRequirements !== undefined) return this.#blockReplicationRequirements;
       const requirements = new Map<bigint, HdfsNamespaceBlockReplicationRequirement>();
       const collect = (entry: MutableNamespaceEntry, entries: ReadonlyMap<string, MutableNamespaceEntry>): void => {
         if (!isRegularFile(entry) || entry.replication === 0 || entry.erasureCodingPolicyId !== undefined) return;
@@ -2687,12 +3732,15 @@ export class HdfsNamespace {
           }
         }
       }
-      return [...requirements.values()];
+      this.#blockReplicationRequirements = Object.freeze([...requirements.values()].map((requirement) =>
+        Object.freeze({ ...requirement, block: Object.freeze(requirement.block) })));
+      return this.#blockReplicationRequirements;
     });
   }
 
   getErasureCodingBlockRecoveryRequirements(): Promise<readonly HdfsNamespaceErasureCodingBlockRecoveryRequirement[]> {
     return this.runExclusive(() => {
+      if (this.#erasureCodingRecoveryRequirements !== undefined) return this.#erasureCodingRecoveryRequirements;
       const requirements = new Map<bigint, HdfsNamespaceErasureCodingBlockRecoveryRequirement>();
       const collect = (entry: MutableNamespaceEntry, entries: ReadonlyMap<string, MutableNamespaceEntry>): void => {
         if (!isRegularFile(entry) || entry.erasureCodingPolicyId === undefined) return;
@@ -2713,32 +3761,25 @@ export class HdfsNamespace {
           for (const entry of snapshot.entries) collect(entry, snapshotEntries);
         }
       }
-      return [...requirements.values()];
+      this.#erasureCodingRecoveryRequirements = Object.freeze([...requirements.values()].map((requirement) =>
+        Object.freeze({ ...requirement, block: Object.freeze(requirement.block) })));
+      return this.#erasureCodingRecoveryRequirements;
     });
   }
 
   hasBlockReference(blockId: bigint): Promise<boolean> {
     return this.runExclusive(() => {
-      const blockGroupId = blockId & ~blockGroupIndexMask;
-      const containsBlock = (entry: MutableNamespaceEntry): boolean => entry.blocks.some((block) => (
-        block.blockId === blockId
-        || (entry.erasureCodingPolicyId !== undefined && block.blockId === blockGroupId)
-      ))
-        || entry.truncateRecovery?.blockId === blockId;
-      if ([...this.#entries.values()].some(containsBlock)) return true;
-      for (const snapshots of this.#snapshots.values()) {
-        for (const snapshot of snapshots.values()) {
-          if (snapshot.entries.some(containsBlock)) return true;
-        }
-      }
-      return false;
+      const blocks = this.getBlockReportSnapshotUnlocked().blocks;
+      return blocks.has(blockId) || blocks.get(blockId & ~blockGroupIndexMask)?.erasureCodingPolicyId !== undefined;
     });
   }
 
   getTruncationRecoveries(): Promise<readonly { readonly path: string; readonly entry: HdfsNamespaceEntry }[]> {
-    return this.runExclusive(() => [...this.#entries.values()]
-      .filter((entry) => entry.truncateRecovery !== undefined)
-      .map((entry) => ({ path: entry.path, entry: toPublicEntry(entry) })));
+    return this.runExclusive(() => {
+      this.#truncationRecoveryEntries ??= [...this.#entries.values()]
+        .filter((entry) => entry.truncateRecovery !== undefined);
+      return this.#truncationRecoveryEntries.map((entry) => ({ path: entry.path, entry: toPublicEntry(entry) }));
+    });
   }
 
   private ensureParent(
@@ -2801,17 +3842,7 @@ export class HdfsNamespace {
   }
 
   private isErasureCodingPolicyEnabled(policy: HdfsErasureCodingPolicy): boolean {
-    return policy.state === HdfsErasureCodingPolicyState.ENABLED
-      || (policy.state === HdfsErasureCodingPolicyState.DISABLED
-        && this.#defaultErasureCodingPolicyName.length > 0
-        && policy.name === this.#defaultErasureCodingPolicyName);
-  }
-
-  private getRuntimeErasureCodingPolicy(policy: HdfsErasureCodingPolicy): HdfsErasureCodingPolicy {
-    return policy.state === HdfsErasureCodingPolicyState.DISABLED
-      && policy.name === this.#defaultErasureCodingPolicyName
-      ? { ...policy, state: HdfsErasureCodingPolicyState.ENABLED }
-      : policy;
+    return policy.state === HdfsErasureCodingPolicyState.ENABLED;
   }
 
   private validateXAttrSize(xAttr: XAttr): void {
@@ -2824,20 +3855,20 @@ export class HdfsNamespace {
   private checkXAttrApiPermission(xAttr: XAttrName, user: HdfsNamespaceUser, rawPath: boolean): void {
     if (xAttr.namespace === XAttrNamespace.USER) return;
     if (xAttr.namespace === XAttrNamespace.TRUSTED && user.isSuperuser) return;
-    if (xAttr.namespace === XAttrNamespace.RAW && rawPath) return;
+    if (xAttr.namespace === XAttrNamespace.RAW && rawPath && user.isSuperuser) return;
     if (xAttrKey(xAttr) === xAttrKey(unreadableBySuperuserXAttr)) return;
     throw new AccessControlException(`User ${user.name} does not have permission for XAttr ${xAttr.namespace}.${xAttr.name}`);
   }
 
   private requireAclTarget(path: string, user: HdfsNamespaceUser): { entry: MutableNamespaceEntry; normalized: string } {
     this.assertAclsEnabled();
-    const normalized = normalizeNamespacePath(path);
+    const normalized = this.resolveInodePath(path);
     assertWritableNamespacePath(normalized);
     const entry = this.#entries.get(normalized);
     if (entry === undefined) throw new IOException(`HDFS path does not exist: ${normalized}`);
     checkTraverse(this.#entries, normalized, user, false);
     if (user.permissionsEnabled && !user.isSuperuser && entry.owner !== user.name) {
-      throw new IOException(`Permission denied: ${normalized}`);
+      throw new AccessControlException(`Permission denied: ${normalized}`);
     }
     return { entry, normalized };
   }
@@ -2865,6 +3896,25 @@ export class HdfsNamespace {
       throw new IOException(`HDFS file ID ${fileId} does not match ${entry.fileId} for ${path}`);
     }
     return entry;
+  }
+
+  private requirePipelineBlock(
+    block: { readonly blockId: bigint; readonly generationStamp: bigint },
+    clientName: string,
+    user: HdfsNamespaceUser,
+  ): { readonly entry: MutableNamespaceEntry; readonly last: MutableNamespaceBlock } {
+    for (const entry of this.#entries.values()) {
+      const last = entry.blocks.at(-1);
+      if (last?.blockId !== block.blockId) continue;
+      if (!entry.underConstruction || last.complete || entry.truncateRecovery !== undefined
+        || last.generationStamp !== block.generationStamp || entry.clientName !== clientName) {
+        throw new IOException(`HDFS block ${block.blockId} is not under construction for client ${clientName}`);
+      }
+      checkTraverse(this.#entries, entry.path, user, false);
+      checkWrite(entry, user);
+      return { entry, last };
+    }
+    throw new IOException(`HDFS block ${block.blockId} does not exist`);
   }
 
   private concatenateFiles(targetPath: string, sourcePaths: readonly string[], timestamp: bigint): void {
@@ -2898,6 +3948,9 @@ export class HdfsNamespace {
       if (source.blockSize > target.blockSize) {
         throw new IOException(`HDFS concat source block size exceeds the target block size: ${sourcePath}`);
       }
+      if ((source.erasureCodingPolicyId ?? 0) !== (target.erasureCodingPolicyId ?? 0)) {
+        throw new IOException(`HDFS concat source and target have different erasure coding policies: ${sourcePath}`);
+      }
       if (source.blocks.some((block) => !block.complete)) {
         throw new IOException(`HDFS concat source contains an incomplete block: ${sourcePath}`);
       }
@@ -2923,13 +3976,15 @@ export class HdfsNamespace {
   }
 
   private commitBlockLength(entry: MutableNamespaceEntry, block: MutableNamespaceBlock, numBytes: bigint): void {
-    if (numBytes < 0n || numBytes > this.getMaximumLogicalBlockLength(entry)) {
+    if (numBytes < block.numBytes || numBytes > this.getMaximumLogicalBlockLength(entry)) {
       throw new IOException(`Invalid HDFS block or block group length: ${numBytes}`);
     }
-    if (block.fileOffset !== entry.length) throw new IOException('HDFS block offset does not match the file length');
+    if (block.fileOffset + block.numBytes !== entry.length) {
+      throw new IOException('HDFS block offset does not match the file length');
+    }
     block.numBytes = numBytes;
     block.complete = true;
-    entry.length += numBytes;
+    entry.length = block.fileOffset + numBytes;
   }
 
   private createCloseEdit(entry: MutableNamespaceEntry): HdfsNamespaceEdit {
@@ -2956,6 +4011,7 @@ export class HdfsNamespace {
     recovery: HdfsNamespaceTruncateRecovery,
     completedBlocks: readonly MutableNamespaceBlock[],
   ): void {
+    this.#snapshotDiffCache.clear();
     for (const snapshots of this.#snapshots.values()) {
       for (const snapshot of snapshots.values()) {
         const entry = snapshot.entries.find((candidate) => candidate.fileId === fileId
@@ -3052,9 +4108,62 @@ export class HdfsNamespace {
       if (this.#inSafeMode) throw new SafeModeException('NameNode is in safe mode.');
       const previousQuotaUsage = this.captureQuotaUsage();
       const value = await operation();
+      this.refreshFollowingSnapshotFiles();
       this.verifyQuotaUsage(previousQuotaUsage);
       return value;
     }, true, editLogOperations);
+  }
+
+  private captureSnapshotEntries(root: string): {
+    entries: MutableNamespaceEntry[];
+    followingOpenFiles: Set<bigint>;
+  } {
+    const entries = [...this.#entries.values()].filter((entry) => isPathWithin(root, entry.path));
+    const openFiles = new Set(entries.filter((entry) => entry.underConstruction && entry.truncateRecovery === undefined)
+      .map((entry) => entry.fileId));
+    const capture = this.#configuration.getBoolean('dfs.namenode.snapshot.capture.openfiles', false);
+    if (capture && openFiles.size > 0) {
+      for (const snapshots of this.#snapshots.values()) {
+        for (const snapshot of snapshots.values()) {
+          for (const fileId of openFiles) snapshot.followingOpenFiles.delete(fileId);
+        }
+      }
+      this.#snapshotDiffCache.clear();
+    }
+    return { entries: entries.map(copySnapshotEntry), followingOpenFiles: capture ? new Set() : openFiles };
+  }
+
+  private refreshFollowingSnapshotFiles(): void {
+    const snapshots = [...this.#snapshots.values()].flatMap((group) => [...group.values()])
+      .filter((snapshot) => snapshot.followingOpenFiles.size > 0);
+    if (snapshots.length === 0) return;
+    const liveFiles = new Map([...this.#entries.values()].map((entry) => [entry.fileId, entry]));
+    const skipAccessTime = this.#configuration.getBoolean('dfs.namenode.snapshot.skip.capture.accesstime-only-change', false);
+    let changed = false;
+    for (const snapshot of snapshots) {
+      for (const captured of snapshot.entries) {
+        if (!snapshot.followingOpenFiles.has(captured.fileId)) continue;
+        const live = liveFiles.get(captured.fileId);
+        if (live === undefined || live.path !== captured.path
+          || (live.underConstruction && !sameSnapshotFileAttributes(captured, live, skipAccessTime))) {
+          snapshot.followingOpenFiles.delete(captured.fileId);
+          changed = true;
+          continue;
+        }
+        const copy = copySnapshotEntry(live);
+        if (captured.length !== copy.length || !isDeepStrictEqual(captured.blocks, copy.blocks)) {
+          captured.length = copy.length;
+          captured.blocks = copy.blocks;
+          changed = true;
+        }
+        if (skipAccessTime && live.underConstruction) captured.accessTime = live.accessTime;
+        if (!live.underConstruction) {
+          snapshot.followingOpenFiles.delete(captured.fileId);
+          changed = true;
+        }
+      }
+    }
+    if (changed) this.#snapshotDiffCache.clear();
   }
 
   private captureQuotaUsage(): Map<bigint, { namespace: bigint; space: bigint; types: Map<number, bigint> }> {
@@ -3112,6 +4221,7 @@ export class HdfsNamespace {
           cause: this.#persistenceFailure,
         });
       }
+      if (persist) this.clearBlockCaches();
       const previous = persist ? this.serializeSnapshot() : undefined;
       const previousEditSnapshot = persist ? createEditSnapshot(this.#entries.values()) : undefined;
       let committing = false;
@@ -3143,10 +4253,20 @@ export class HdfsNamespace {
     return result;
   }
 
+  private clearBlockCaches(): void {
+    this.#cacheRequirements = undefined;
+    this.#blockReportSnapshot = undefined;
+    this.#blockReplicationRequirements = undefined;
+    this.#erasureCodingRecoveryRequirements = undefined;
+    this.#truncationRecoveryEntries = undefined;
+  }
+
   private async loadSnapshot(): Promise<void> {
     this.#entries.clear();
+    this.#delegationTokens = new HdfsDelegationTokenManager(this.#configuration, this.#mapTokenUserName);
     this.#snapshottableDirectories.clear();
     this.#snapshots.clear();
+    this.#snapshotDiffCache.clear();
     this.#nextSnapshotId = 0;
     this.#namespaceId = randomInt(1, 0x8000_0000);
     this.#nextFileId = 16386n;
@@ -3178,8 +4298,10 @@ export class HdfsNamespace {
     let imageFailure: unknown;
     try {
       imageCheckpoint = await this.loadCommittedFsImage();
+      this.#managerSections = imageCheckpoint?.managerSections;
+      if (imageCheckpoint !== undefined) this.#delegationTokens.restore(imageCheckpoint.managerSections.secretManager);
     } catch (error) {
-      imageFailure = error;
+      throw new IOException('Could not restore the committed HDFS FSImage checkpoint', { cause: error });
     }
 
     let jsonTransactionId: bigint | undefined;
@@ -3255,12 +4377,31 @@ export class HdfsNamespace {
     }
     const transactionIdBeforeReplay = this.#transactionId;
     await this.replayEditLogs();
-    const replayAdvanced = this.#transactionId > transactionIdBeforeReplay;
-    const openFileRecovery = this.recoverOpenFiles();
-    if (openFileRecovery && !replayAdvanced && imageCheckpoint?.metadata.transactionId === this.#transactionId) {
-      this.advanceTransactionId();
+    this.#spsPaths.clear();
+    if (this.#storagePolicyEnabled && this.#spsMode === 'external') {
+      for (const entry of this.#entries.values()) {
+        if ((entry.directory || entry.blocks.length > 0)
+          && entry.xAttrs?.some((attr) => xAttrKey(attr) === xAttrKey(satisfyStoragePolicyXAttr))) {
+          this.#spsPaths.add(entry.fileId);
+        }
+      }
     }
-    if (checkpointRequired || replayAdvanced || openFileRecovery) await this.persistSnapshot();
+    if (this.#defaultErasureCodingPolicyName.length > 0) {
+      const defaultPolicy = getHdfsErasureCodingPolicyByName(
+        this.#defaultErasureCodingPolicyName, this.#erasureCodingPolicies,
+      );
+      if (defaultPolicy === undefined) {
+        throw new IOException(`Unknown default HDFS erasure coding policy: ${this.#defaultErasureCodingPolicyName}`);
+      }
+      this.setErasureCodingPolicyState(defaultPolicy.name, 'enable');
+    }
+    const replayAdvanced = this.#transactionId > transactionIdBeforeReplay;
+    this.restoreOpenFileLeases();
+    if (this.#delegationTokensEnabled) {
+      const keyUpdate = this.#delegationTokens.createKeyUpdate(BigInt(Date.now()), true);
+      if (keyUpdate !== undefined) await this.commitDelegationTokenEdit(keyUpdate);
+    }
+    if (checkpointRequired || replayAdvanced) await this.persistSnapshot();
     else await this.pruneEditLogs();
     this.#initialized = true;
   }
@@ -3315,9 +4456,20 @@ export class HdfsNamespace {
       startPath = resolve(this.#editLogDirectory, `edits_inprogress_${this.formatTransactionId(startTransactionId)}`);
       records.push(createHdfsEditLogHeader(), encodeHdfsEditLogSegmentStart(startTransactionId));
     }
-    for (const operation of operations) {
+    const rpc = this.#rpcRetryContext.getStore();
+    let retryIndex = -1;
+    if (rpc !== undefined) {
+      for (let index = operations.length - 1; index >= 0; index--) {
+        if (matchesHdfsRetryEdit(rpc.method, operations[index]!)) { retryIndex = index; break; }
+      }
+    }
+    for (let index = 0; index < operations.length; index++) {
+      const operation = operations[index]!;
       transactionId = this.nextTransactionId(transactionId);
-      records.push(encodeHdfsEditLogOperation(transactionId, operation));
+      const attachRpc = rpc !== undefined && (index === retryIndex || (
+        rpc.method === 'addErasureCodingPolicies' && matchesHdfsRetryEdit(rpc.method, operation)
+      ));
+      records.push(encodeHdfsEditLogOperation(transactionId, attachRpc ? { ...operation, rpc: rpc.id } : operation));
     }
     const data = Buffer.concat(records);
     const file = await open(startPath!, startsSegment ? 'wx' : 'a', 0o600).catch((error: unknown) => {
@@ -3340,6 +4492,7 @@ export class HdfsNamespace {
   }
 
   private async replayEditLogs(): Promise<void> {
+    const recoveredPolicyCalls = new Set<string>();
     let names: string[];
     try {
       names = await readdir(this.#editLogDirectory);
@@ -3385,7 +4538,40 @@ export class HdfsNamespace {
         if (record.transactionId !== this.nextTransactionId(this.#transactionId)) {
           throw new IOException(`HDFS edit log transaction gap: expected ${this.#transactionId + 1n}, received ${record.transactionId}`);
         }
+        const operation = record.operation;
+        if (operation?.kind === 'addErasureCodingPolicy' && operation.rpc !== undefined) {
+          const key = operation.rpc.clientId.toString('hex') + ':' + operation.rpc.callId;
+          if (!recoveredPolicyCalls.has(key)) {
+            recoveredPolicyCalls.add(key);
+            this.#recoveredRpcEntries.push({
+              id: operation.rpc, method: 'addErasureCodingPolicies', policiesBefore: [...this.#erasureCodingPolicies],
+            });
+          }
+        }
         this.applyEditLogRecord(record);
+        if (operation?.kind === 'add' && operation.rpc !== undefined) {
+          const entry = this.#entries.get(operation.path);
+          if (entry === undefined || !isRegularFile(entry)) throw new IOException('Missing HDFS file for RPC retry recovery');
+          const encryption = entry.xAttrs?.some((attr) => xAttrKey(attr) === xAttrKey(fileEncryptionXAttr))
+            ? this.fileEncryptionInfo(entry.path) : undefined;
+          this.#recoveredRpcEntries.push({
+            id: operation.rpc, method: 'create', status: toPublicEntry(entry),
+            ...(encryption === undefined ? {} : { encryption }),
+          });
+        } else if (operation?.kind === 'append' && operation.rpc !== undefined) {
+          const entry = this.#entries.get(normalizeNamespacePath(operation.path));
+          if (entry === undefined || !isRegularFile(entry)) throw new IOException('Missing HDFS file for RPC retry recovery');
+          const encryption = entry.xAttrs?.some((attr) => xAttrKey(attr) === xAttrKey(fileEncryptionXAttr))
+            ? this.fileEncryptionInfo(entry.path) : undefined;
+          this.#recoveredRpcEntries.push({
+            id: operation.rpc, method: 'append', status: toPublicEntry(entry), newBlock: operation.newBlock,
+            ...(encryption === undefined ? {} : { encryption }),
+          });
+        } else if (operation !== undefined) {
+          const retry = recoverHdfsRpc(operation);
+          if (retry !== undefined) this.#recoveredRpcEntries.push(retry);
+        }
+        this.refreshFollowingSnapshotFiles();
         this.#transactionId = record.transactionId;
         this.#editLogRecordCount += 1;
       }
@@ -3399,6 +4585,20 @@ export class HdfsNamespace {
       throw new IOException(`Unsupported HDFS edit log opcode ${record.opcode} at transaction ${record.transactionId}`);
     }
     switch (operation.kind) {
+      case 'addCacheDirective':
+      case 'modifyCacheDirective':
+      case 'removeCacheDirective':
+      case 'addCachePool':
+      case 'modifyCachePool':
+      case 'removeCachePool':
+        this.#cacheManager.apply(operation);
+        return;
+      case 'updateDelegationKey':
+      case 'getDelegationToken':
+      case 'renewDelegationToken':
+      case 'cancelDelegationToken':
+        this.#delegationTokens.apply(operation);
+        return;
       case 'mkdir': {
         const path = normalizeNamespacePath(operation.path);
         if (this.#entries.has(path)) throw new IOException(`HDFS edit log MKDIR path already exists: ${path}`);
@@ -3574,6 +4774,15 @@ export class HdfsNamespace {
         setEntryStoragePolicyId(entry, operation.policyId);
         return;
       }
+      case 'addErasureCodingPolicy':
+        this.registerErasureCodingPolicy(operation.policy, true);
+        return;
+      case 'enableErasureCodingPolicy':
+      case 'disableErasureCodingPolicy':
+      case 'removeErasureCodingPolicy':
+        this.setErasureCodingPolicyState(operation.name, operation.kind === 'enableErasureCodingPolicy'
+          ? 'enable' : operation.kind === 'disableErasureCodingPolicy' ? 'disable' : 'remove');
+        return;
       case 'setAcl': {
         const entry = this.#entries.get(normalizeNamespacePath(operation.path));
         if (entry === undefined) throw new IOException(`HDFS edit log SET_ACL path does not exist: ${operation.path}`);
@@ -3718,9 +4927,7 @@ export class HdfsNamespace {
         if (snapshots.size >= maximumSnapshotsPerDirectory) {
           throw new IOException(`HDFS edit log CREATE_SNAPSHOT exceeds the per-directory limit: ${snapshotRoot}`);
         }
-        const capturedEntries = [...this.#entries.values()]
-          .filter((entry) => entry.path === snapshotRoot || entry.path.startsWith(`${snapshotRoot === '/' ? '' : snapshotRoot}/`))
-          .map(copySnapshotEntry);
+        const { entries: capturedEntries, followingOpenFiles } = this.captureSnapshotEntries(snapshotRoot);
         const capturedRoot = capturedEntries.find((entry) => entry.fileId === root.fileId)!;
         capturedRoot.modificationTime = operation.modificationTime;
         root.modificationTime = operation.modificationTime;
@@ -3731,6 +4938,7 @@ export class HdfsNamespace {
           name: operation.snapshotName,
           modificationTime: operation.modificationTime,
           entries: capturedEntries,
+          followingOpenFiles,
         });
         return;
       }
@@ -3864,6 +5072,9 @@ export class HdfsNamespace {
         const entry = this.#entries.get(path);
         if (entry === undefined || !isRegularFile(entry)) throw new IOException(`HDFS edit log APPEND path does not exist: ${path}`);
         if (!entry.underConstruction) {
+          const last = entry.blocks.at(-1);
+          if (!operation.newBlock && entry.erasureCodingPolicyId === undefined
+            && last !== undefined && last.numBytes < entry.blockSize) last.complete = false;
           entry.underConstruction = true;
           entry.clientName = operation.clientName;
           entry.clientMachine = operation.clientMachine;
@@ -3909,6 +5120,7 @@ export class HdfsNamespace {
           numBytes: lastBlock.numBytes,
           complete: false,
         });
+        entry.length += lastBlock.numBytes;
         this.observeAllocatedBlockId(lastBlock.blockId, entry.erasureCodingPolicyId !== undefined);
         this.#nextGenerationStamp = maxBigInt(this.#nextGenerationStamp, incrementUnsigned(lastBlock.generationStamp, 'edit log generation stamp'));
         return;
@@ -3960,21 +5172,11 @@ export class HdfsNamespace {
     return transactionId + 1n;
   }
 
-  private recoverOpenFiles(): boolean {
+  private restoreOpenFileLeases(): void {
     this.#leaseRenewals.clear();
-    let recovered = false;
     for (const entry of this.#entries.values()) {
-      if (!entry.underConstruction) continue;
-      if (entry.truncateRecovery !== undefined) continue;
-      recovered = true;
-      entry.blocks = entry.blocks.filter((block) => block.complete);
-      entry.length = entry.blocks.reduce((sum, block) => sum + block.numBytes, 0n);
-      entry.underConstruction = false;
-      delete entry.clientName;
-      delete entry.clientMachine;
-      delete entry.clientNewBlock;
+      if (entry.underConstruction && entry.clientName !== undefined) this.rememberLease(entry.clientName);
     }
-    return recovered;
   }
 
   private rememberLease(clientName: string): void {
@@ -4000,6 +5202,7 @@ export class HdfsNamespace {
       nextBlockId: this.#nextBlockId.toString(),
       lastAllocatedStripedBlockId: this.#lastAllocatedStripedBlockId.toString(),
       nextGenerationStamp: this.#nextGenerationStamp.toString(),
+      cacheManager: this.#cacheManager.serialize().toString('base64'),
       erasureCodingPolicies: this.#erasureCodingPolicies.map((policy) => ({
         ...policy,
         schema: { ...policy.schema, ...(policy.schema.options === undefined ? {} : { options: { ...policy.schema.options } }) },
@@ -4015,13 +5218,18 @@ export class HdfsNamespace {
         name: snapshot.name,
         modificationTime: snapshot.modificationTime.toString(),
         entries: snapshot.entries.map(serializeNamespaceEntry),
+        ...(snapshot.followingOpenFiles.size === 0 ? {} : {
+          followingOpenFiles: [...snapshot.followingOpenFiles].map(String).sort(compareDecimalStrings),
+        }),
       })),
       entries: [...this.#entries.values()].map(serializeNamespaceEntry),
     };
   }
 
   private restoreSnapshot(value: unknown): void {
+    this.clearBlockCaches();
     const snapshot = parseSnapshot(value);
+    this.#cacheManager.restore(snapshot.cacheManager);
     this.#erasureCodingPolicies = snapshot.erasureCodingPolicies;
     const entries = new Map<string, MutableNamespaceEntry>();
     for (const stored of snapshot.entries) {
@@ -4203,6 +5411,7 @@ export class HdfsNamespace {
         name: stored.name,
         modificationTime: stored.modificationTime,
         entries: [...entries.values()],
+        followingOpenFiles: new Set([...stored.followingOpenFiles].map((fileId) => fileId + fileIdOffset)),
       });
     }
 
@@ -4235,6 +5444,7 @@ export class HdfsNamespace {
         name: snapshot.name,
         modificationTime: snapshot.modificationTime,
         entries: snapshot.entries.map((entry) => toPublicEntry(entry)),
+        ...(snapshot.followingOpenFiles.size === 0 ? {} : { followingOpenFileIds: [...snapshot.followingOpenFiles] }),
       }));
     let compressionCodec: CompressionCodec | undefined;
     if (this.#configuration.getBoolean('dfs.image.compress', false)) {
@@ -4266,6 +5476,9 @@ export class HdfsNamespace {
       },
       {
         erasureCodingPolicies: this.#erasureCodingPolicies,
+        secretManager: this.#delegationTokens.serialize(),
+        cacheManager: this.#cacheManager.serialize(),
+        ...(this.#managerSections === undefined ? {} : { managerSections: this.#managerSections }),
         ...(compressionCodec === undefined ? {} : { compressionCodec }),
       },
     );
@@ -4379,6 +5592,7 @@ function snapshotFromFsImage(image: HdfsFsImageSnapshot): PersistedNamespaceSnap
   const metadata = image.metadata;
   return {
     formatVersion: 1,
+    cacheManager: image.managerSections.cacheManager.toString('base64'),
     erasureCodingPolicies: image.erasureCodingPolicies,
     namespaceId: metadata.namespaceId,
     transactionId: metadata.transactionId.toString(),
@@ -4441,6 +5655,9 @@ function snapshotFromFsImage(image: HdfsFsImageSnapshot): PersistedNamespaceSnap
       rootPath: snapshot.rootPath,
       name: snapshot.name,
       modificationTime: snapshot.modificationTime.toString(),
+      ...(snapshot.followingOpenFileIds === undefined ? {} : {
+        followingOpenFiles: snapshot.followingOpenFileIds.map(String),
+      }),
       entries: snapshot.entries.map((entry) => ({
         path: entry.path,
         fileId: entry.fileId.toString(),
@@ -4537,6 +5754,7 @@ function parseSnapshot(value: unknown): ParsedNamespaceSnapshot {
     || (snapshot.namespaceId !== undefined && (typeof snapshot.namespaceId !== 'number'
       || !Number.isInteger(snapshot.namespaceId) || snapshot.namespaceId < 1 || snapshot.namespaceId > 0x7fff_ffff))
     || (snapshot.transactionId !== undefined && typeof snapshot.transactionId !== 'string')
+    || (snapshot.cacheManager !== undefined && typeof snapshot.cacheManager !== 'string')
     || !Array.isArray(snapshot.entries)
     || (snapshot.snapshotCounter !== undefined && (!Number.isInteger(snapshot.snapshotCounter)
       || snapshot.snapshotCounter < 0 || snapshot.snapshotCounter > 0x7fff_ffff))
@@ -4553,7 +5771,8 @@ function parseSnapshot(value: unknown): ParsedNamespaceSnapshot {
     const stored = value as Partial<PersistedHdfsNamespaceSnapshot>;
     if (typeof stored.id !== 'number' || !Number.isInteger(stored.id) || stored.id < 0 || stored.id >= 0x7fff_ffff
       || typeof stored.rootFileId !== 'string' || typeof stored.rootPath !== 'string' || typeof stored.name !== 'string'
-      || typeof stored.modificationTime !== 'string' || !Array.isArray(stored.entries)) {
+      || typeof stored.modificationTime !== 'string' || !Array.isArray(stored.entries)
+      || (stored.followingOpenFiles !== undefined && !Array.isArray(stored.followingOpenFiles))) {
       throw new IOException('HDFS namespace snapshot metadata is missing required fields');
     }
     return {
@@ -4563,10 +5782,17 @@ function parseSnapshot(value: unknown): ParsedNamespaceSnapshot {
       name: stored.name,
       modificationTime: parseUnsignedInteger(stored.modificationTime, 'snapshot modification time'),
       entries: parseNamespaceEntries(stored.entries, erasureCodingPolicies),
+      followingOpenFiles: new Set((stored.followingOpenFiles ?? [])
+        .map((fileId) => parseUnsignedInteger(fileId, 'following snapshot file ID'))),
     };
   });
   if (snapshottableDirectories.some((fileId) => typeof fileId !== 'string')) {
     throw new IOException('HDFS namespace snapshot has invalid snapshottable directory IDs');
+  }
+  let cacheManager: Buffer | undefined;
+  if (snapshot.cacheManager !== undefined) {
+    cacheManager = Buffer.from(snapshot.cacheManager, 'base64');
+    if (cacheManager.toString('base64') !== snapshot.cacheManager) throw new IOException('Invalid HDFS cache manager snapshot');
   }
   return {
     ...(snapshot.namespaceId === undefined ? {} : { namespaceId: snapshot.namespaceId }),
@@ -4579,6 +5805,7 @@ function parseSnapshot(value: unknown): ParsedNamespaceSnapshot {
     nextGenerationStamp: parseUnsignedInteger(snapshot.nextGenerationStamp, 'next generation stamp'),
     entries,
     erasureCodingPolicies,
+    ...(cacheManager === undefined ? {} : { cacheManager }),
     snapshotCounter,
     snapshottableDirectories: [...snapshottableDirectories],
     snapshots,
@@ -4730,7 +5957,8 @@ function parseNamespaceEntries(
     const storagePolicyId = persistedPolicyId ?? xAttrPolicyId;
     const ecPolicyName = getErasureCodingPolicyNameFromXAttrs(xAttrs);
     if (ecPolicyName !== undefined && (!entry.directory
-      || getHdfsErasureCodingPolicyByName(ecPolicyName, erasureCodingPolicies) === undefined)) {
+      || (!isHdfsReplicationPolicyName(ecPolicyName)
+        && getHdfsErasureCodingPolicyByName(ecPolicyName, erasureCodingPolicies) === undefined))) {
       throw new IOException(`HDFS namespace entry has an invalid erasure coding policy XAttr: ${entry.path}`);
     }
     if (erasureCodingPolicyId !== undefined
@@ -4868,6 +6096,22 @@ function createEditSnapshot(entries: Iterable<MutableNamespaceEntry>): HdfsEditS
   };
 }
 
+function encryptionZoneFromEntry(
+  entry: Pick<HdfsNamespaceEntry, 'directory' | 'fileId' | 'xAttrs'>,
+  path: string,
+): HdfsEncryptionZone | undefined {
+  if (!entry.directory) return undefined;
+  const attr = entry.xAttrs?.find((value) => xAttrKey(value) === xAttrKey(encryptionZoneXAttr));
+  if (attr === undefined) return undefined;
+  if (attr.value === undefined) throw new IOException(`Encryption zone ${path} has no metadata`);
+  return { id: entry.fileId, path, ...decodeHdfsZoneEncryptionInfo(attr.value) };
+}
+
+function zoneReencryptionInfo(entry: Pick<HdfsNamespaceEntry, 'xAttrs'>): HdfsZoneReencryptionInfo | undefined {
+  const attr = entry.xAttrs?.find((value) => xAttrKey(value) === xAttrKey(encryptionZoneXAttr));
+  return attr?.value === undefined ? undefined : decodeHdfsZoneEncryptionInfo(attr.value).reencryption;
+}
+
 function getStoragePolicyIdFromXAttrs(xAttrs: readonly XAttr[] | undefined): number | undefined {
   const policy = xAttrs?.find((xAttr) => xAttrKey(xAttr) === xAttrKey(storagePolicyXAttr));
   if (policy === undefined) return undefined;
@@ -4940,7 +6184,8 @@ function copySnapshotEntry(entry: MutableNamespaceEntry): MutableNamespaceEntry 
     ...(entry.xAttrs === undefined ? {} : { xAttrs: entry.xAttrs.map((xAttr) => validateXAttr(xAttr)) }),
     ...(truncateRecovery === undefined ? {} : { truncateRecovery: { ...truncateRecovery } }),
     blocks: truncateRecovery === undefined
-      ? entry.blocks.filter((block) => block.complete).map((block) => ({ ...block }))
+      ? entry.blocks.filter((block) => block.complete || block.numBytes > 0n)
+        .map((block) => ({ ...block, complete: true }))
       : entry.blocks.map((block, index) => index === entry.blocks.length - 1
         ? { ...block, generationStamp: truncateRecovery.recoveryId, complete: true }
         : { ...block }),
@@ -4955,10 +6200,26 @@ function copySnapshotEntry(entry: MutableNamespaceEntry): MutableNamespaceEntry 
   return copy;
 }
 
+function sameSnapshotFileAttributes(
+  captured: MutableNamespaceEntry, live: MutableNamespaceEntry, skipAccessTime: boolean,
+): boolean {
+  return captured.permission === live.permission && captured.owner === live.owner && captured.group === live.group
+    && captured.replication === live.replication && captured.blockSize === live.blockSize
+    && captured.storagePolicyId === live.storagePolicyId && captured.erasureCodingPolicyId === live.erasureCodingPolicyId
+    && captured.modificationTime === live.modificationTime && (skipAccessTime || captured.accessTime === live.accessTime)
+    && isDeepStrictEqual(captured.aclEntries, live.aclEntries) && isDeepStrictEqual(captured.xAttrs, live.xAttrs);
+}
+
 function defaultSnapshotName(timestamp: bigint): string {
   const date = new Date(Number(timestamp));
   const pad = (value: number, length = 2): string => value.toString().padStart(length, '0');
   return `s${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`;
+}
+
+function snapshotDiffException(message: string): IOException {
+  const error = new IOException(message);
+  error.name = 'org.apache.hadoop.hdfs.protocol.SnapshotException';
+  return error;
 }
 
 function validateSnapshotName(name: string, path: string): void {
@@ -4991,6 +6252,12 @@ function resolveXAttrPath(path: string): { readonly normalized: string; readonly
   return { normalized, path: normalized, raw: false };
 }
 
+function checkRawXAttrPathAccess(raw: boolean, user: HdfsNamespaceUser): void {
+  if (raw && !user.isSuperuser) {
+    throw new AccessControlException(`User ${user.name} cannot access the reserved raw namespace`);
+  }
+}
+
 function isXAttrVisible(xAttr: XAttrName, user: HdfsNamespaceUser, rawPath: boolean): boolean {
   return xAttr.namespace === XAttrNamespace.USER
     || (xAttr.namespace === XAttrNamespace.TRUSTED && user.isSuperuser)
@@ -5012,12 +6279,12 @@ function checkXAttrChangeAccess(entry: MutableNamespaceEntry, xAttr: XAttrName, 
 function resolveNamespaceSymlinkPath(symlink: HdfsNamespaceSymlinkResolution): string {
   let targetPath = new Path(symlink.target);
   const targetUri = targetPath.toUri();
-  if (targetUri.scheme !== undefined || targetUri.authority !== undefined) return targetPath.toString();
-  if (!targetPath.isAbsolute()) {
+  if (targetUri.scheme === undefined && targetUri.authority === undefined && !targetPath.isAbsolute()) {
     const parent = new Path(symlink.path).getParent() ?? new Path('/');
     targetPath = new Path(parent, targetPath);
   }
   if (symlink.remainingPath.length > 0) targetPath = new Path(targetPath, symlink.remainingPath);
+  if (targetUri.scheme !== undefined || targetUri.authority !== undefined) return targetPath.toString();
   return normalizeNamespacePath(targetPath.toString());
 }
 
@@ -5064,6 +6331,7 @@ function getEffectiveErasureCodingPolicyIdFromEntries(
     if (!entry.directory && entry.erasureCodingPolicyId !== undefined) return entry.erasureCodingPolicyId;
     const policyName = getErasureCodingPolicyNameFromXAttrs(entry.xAttrs);
     if (policyName !== undefined) {
+      if (isHdfsReplicationPolicyName(policyName)) return undefined;
       const policy = getHdfsErasureCodingPolicyByName(policyName, policies);
       if (policy === undefined) {
         throw new IOException(`Unknown HDFS erasure coding policy ${policyName} on ${entry.path}`);
@@ -5094,6 +6362,17 @@ function isPathWithin(root: string, candidate: string): boolean {
   return candidate === root || candidate.startsWith(root === '/' ? '/' : `${root}/`);
 }
 
+function compareNamespacePaths(left: string, right: string): number {
+  const leftParts = left.split('/');
+  const rightParts = right.split('/');
+  for (let index = 0; index < Math.min(leftParts.length, rightParts.length); index += 1) {
+    if (leftParts[index] !== rightParts[index]) {
+      return Buffer.compare(Buffer.from(leftParts[index]!), Buffer.from(rightParts[index]!));
+    }
+  }
+  return leftParts.length - rightParts.length;
+}
+
 function checkContentSummaryDirectoryAccess(
   entries: readonly MutableNamespaceEntry[],
   root: MutableNamespaceEntry | undefined,
@@ -5114,6 +6393,7 @@ function calculateContentSummary(
   snapshotOnlyEntries: readonly MutableNamespaceEntry[],
   quotaEntry: MutableNamespaceEntry | undefined,
   includeStorageTypes: boolean,
+  erasureCodingPolicy: string,
 ): ContentSummary {
   let length = 0n;
   let fileCount = 0n;
@@ -5214,6 +6494,7 @@ function calculateContentSummary(
     snapshotFileCount,
     snapshotDirectoryCount,
     snapshotSpaceConsumed,
+    erasureCodingPolicy,
   });
 }
 
@@ -5283,19 +6564,19 @@ function isRegularFile(entry: MutableNamespaceEntry): boolean {
 }
 
 function checkReadExecute(entry: MutableNamespaceEntry, user: HdfsNamespaceUser): void {
-  if ((permissionBits(entry, user) & 0o5) !== 0o5) throw new IOException(`Permission denied: ${entry.path}`);
+  if ((permissionBits(entry, user) & 0o5) !== 0o5) throw new AccessControlException(`Permission denied: ${entry.path}`);
 }
 
 function checkRead(entry: MutableNamespaceEntry, user: HdfsNamespaceUser): void {
-  if ((permissionBits(entry, user) & 0o4) === 0) throw new IOException(`Permission denied: ${entry.path}`);
+  if ((permissionBits(entry, user) & 0o4) === 0) throw new AccessControlException(`Permission denied: ${entry.path}`);
 }
 
 function checkWrite(entry: MutableNamespaceEntry, user: HdfsNamespaceUser): void {
-  if ((permissionBits(entry, user) & 0o2) === 0) throw new IOException(`Permission denied: ${entry.path}`);
+  if ((permissionBits(entry, user) & 0o2) === 0) throw new AccessControlException(`Permission denied: ${entry.path}`);
 }
 
 function checkWriteExecute(entry: MutableNamespaceEntry, user: HdfsNamespaceUser): void {
-  if ((permissionBits(entry, user) & 0o3) !== 0o3) throw new IOException(`Permission denied: ${entry.path}`);
+  if ((permissionBits(entry, user) & 0o3) !== 0o3) throw new AccessControlException(`Permission denied: ${entry.path}`);
 }
 
 function checkTrashRenameAccess(entries: readonly MutableNamespaceEntry[], user: HdfsNamespaceUser): void {
