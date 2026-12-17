@@ -13,6 +13,11 @@ import {
 export const APPLICATION_MASTER_PROTOCOL_NAME = 'org.apache.hadoop.yarn.api.ApplicationMasterProtocolPB';
 export const APPLICATION_MASTER_PROTOCOL_VERSION = 1n;
 
+export enum YarnApplicationMasterCommand {
+  RESYNC = 1,
+  SHUTDOWN = 2,
+}
+
 export interface YarnApplicationMasterRegistrationRequest {
   readonly host?: string;
   readonly rpcPort?: number;

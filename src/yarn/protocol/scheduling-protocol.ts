@@ -8,6 +8,7 @@ import {
   encodeApplicationId,
   encodePriority,
   encodeResource,
+  parseApplicationAttemptId,
   type YarnApplicationAttemptId,
   type YarnApplicationId,
   type YarnResource,
@@ -27,6 +28,32 @@ export interface YarnResourceRequest {
 export interface YarnContainerId {
   readonly applicationAttemptId: YarnApplicationAttemptId;
   readonly id: bigint;
+}
+
+export function formatContainerId(containerId: YarnContainerId): string {
+  const applicationId = containerId.applicationAttemptId.applicationId;
+  const epoch = containerId.id >> 40n;
+  const sequence = containerId.id & 0xffffffffffn;
+  const epochPrefix = epoch > 0n ? 'e' + epoch.toString().padStart(2, '0') + '_' : '';
+  return 'container_' + epochPrefix + applicationId.clusterTimestamp + '_' + applicationId.id.toString().padStart(4, '0')
+    + '_' + containerId.applicationAttemptId.attemptId.toString().padStart(2, '0')
+    + '_' + sequence.toString().padStart(6, '0');
+}
+
+export function parseContainerId(value: string): YarnContainerId {
+  const match = /^container_(?:e(\d+)_)?(\d+)_(\d{4,})_(\d{2,})_(\d{6,})$/u.exec(value);
+  if (match === null) throw new IOException('Invalid YARN container ID: ' + value);
+  const epoch = BigInt(match[1] ?? '0');
+  const sequence = BigInt(match[5]!);
+  if (epoch > 0x7fffffn || sequence > 0xffffffffffn) {
+    throw new IOException('Invalid YARN container ID: ' + value);
+  }
+  const applicationAttemptId = parseApplicationAttemptId(
+    'appattempt_' + match[2] + '_' + match[3] + '_' + match[4]!.padStart(6, '0'),
+  );
+  const result = { applicationAttemptId, id: (epoch << 40n) | sequence };
+  if (formatContainerId(result) !== value) throw new IOException('Invalid YARN container ID: ' + value);
+  return result;
 }
 
 export interface YarnContainer {
@@ -157,6 +184,21 @@ export enum YarnContainerState {
   NEW = 1,
   RUNNING = 2,
   COMPLETE = 3,
+}
+
+export enum YarnContainerExitStatus {
+  SUCCESS = 0,
+  INVALID = -1000,
+  ABORTED = -100,
+  DISKS_FAILED = -101,
+  PREEMPTED = -102,
+  KILLED_EXCEEDED_VMEM = -103,
+  KILLED_EXCEEDED_PMEM = -104,
+  KILLED_BY_APPMASTER = -105,
+  KILLED_BY_RESOURCEMANAGER = -106,
+  KILLED_AFTER_APP_COMPLETION = -107,
+  KILLED_BY_CONTAINER_SCHEDULER = -108,
+  KILLED_FOR_EXCESS_LOGS = -109,
 }
 
 export interface YarnContainerStatus {

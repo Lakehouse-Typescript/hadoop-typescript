@@ -1,11 +1,18 @@
 import { YarnConfiguration } from '../../common/config/index.js';
 import { ProtobufWriter } from '../../common/io/index.js';
+import { type HadoopRpcClientOptions, type RpcCallOptions } from '../../common/ipc/index.js';
+import { YarnResourceManagerRpcClient } from './resource-manager-rpc-client.js';
+import { encodeYarnNodeResourceUpdates, type YarnNodeResourceUpdate } from '../protocol/node-resource-protocol.js';
 import {
-  HadoopRpcClient,
-  type HadoopRpcClientOptions,
-  type RpcCallOptions,
-} from '../../common/ipc/index.js';
-import { parseYarnRpcAddress } from '../address.js';
+  decodeYarnGetGroupsForUserResponse, encodeYarnGetGroupsForUserRequest,
+} from '../protocol/user-group-protocol.js';
+import {
+  decodeYarnDecommissioningNodes, encodeYarnRefreshNodesRequest, type YarnRefreshNodesOptions,
+} from '../protocol/node-decommission-protocol.js';
+import type { YarnNodeId } from '../protocol/resource-tracker-protocol.js';
+import {
+  encodeYarnNodeAttributeMappingRequest, type YarnNodeAttributeMappingRequest,
+} from '../protocol/node-attribute-protocol.js';
 import {
   RESOURCE_MANAGER_ADMINISTRATION_PROTOCOL_NAME,
   RESOURCE_MANAGER_ADMINISTRATION_PROTOCOL_VERSION,
@@ -26,9 +33,9 @@ export interface YarnResourceManagerAdminClientOptions
 
 /** Client for YARN ResourceManager administration operations. */
 export class YarnResourceManagerAdminClient {
-  readonly #rpc: HadoopRpcClient;
+  readonly #rpc: YarnResourceManagerRpcClient;
 
-  private constructor(rpc: HadoopRpcClient) {
+  private constructor(rpc: YarnResourceManagerRpcClient) {
     this.#rpc = rpc;
   }
 
@@ -39,14 +46,13 @@ export class YarnResourceManagerAdminClient {
       configuration = new YarnConfiguration(),
       ...rpcOptions
     } = options;
-    const address = parseYarnRpcAddress(configuration.getTrimmed(
-      'yarn.resourcemanager.admin.address',
-      defaultResourceManagerAdminAddress,
-    ));
-    const rpc = await HadoopRpcClient.connect({
+    const rpc = await YarnResourceManagerRpcClient.connect({
       ...rpcOptions,
-      host: host ?? address.host,
-      port: port ?? address.port,
+      configuration,
+      ...(host === undefined ? {} : { host }),
+      ...(port === undefined ? {} : { port }),
+      addressKey: 'yarn.resourcemanager.admin.address',
+      defaultAddress: defaultResourceManagerAdminAddress,
       protocolName: RESOURCE_MANAGER_ADMINISTRATION_PROTOCOL_NAME,
     });
     return new YarnResourceManagerAdminClient(rpc);
@@ -54,6 +60,56 @@ export class YarnResourceManagerAdminClient {
 
   close(): void {
     this.#rpc.close();
+  }
+
+  async updateNodeResource(updates: readonly YarnNodeResourceUpdate[], options: RpcCallOptions = {}): Promise<void> {
+    await this.call('updateNodeResource', encodeYarnNodeResourceUpdates(updates), options);
+  }
+
+  async refreshNodesResources(options: RpcCallOptions = {}): Promise<void> {
+    await this.call('refreshNodesResources', Buffer.alloc(0), options);
+  }
+
+  async getGroupsForUser(user: string, options: RpcCallOptions = {}): Promise<string[]> {
+    const response = await this.call('getGroupsForUser', encodeYarnGetGroupsForUserRequest(user), options);
+    return decodeYarnGetGroupsForUserResponse(response.payload);
+  }
+
+  async refreshUserToGroupsMappings(options: RpcCallOptions = {}): Promise<void> {
+    await this.call('refreshUserToGroupsMappings', Buffer.alloc(0), options);
+  }
+
+  async refreshClusterMaxPriority(options: RpcCallOptions = {}): Promise<void> {
+    await this.call('refreshClusterMaxPriority', Buffer.alloc(0), options);
+  }
+
+  async refreshAdminAcls(options: RpcCallOptions = {}): Promise<void> {
+    await this.call('refreshAdminAcls', Buffer.alloc(0), options);
+  }
+
+  async refreshSuperUserGroupsConfiguration(options: RpcCallOptions = {}): Promise<void> {
+    await this.call('refreshSuperUserGroupsConfiguration', Buffer.alloc(0), options);
+  }
+
+  async refreshServiceAcls(options: RpcCallOptions = {}): Promise<void> {
+    await this.call('refreshServiceAcls', Buffer.alloc(0), options);
+  }
+
+  async refreshQueues(options: RpcCallOptions = {}): Promise<void> {
+    await this.call('refreshQueues', Buffer.alloc(0), options);
+  }
+
+  async refreshNodes(options: YarnRefreshNodesOptions = {}, callOptions: RpcCallOptions = {}): Promise<void> {
+    await this.call('refreshNodes', encodeYarnRefreshNodesRequest(options), callOptions);
+  }
+
+  async checkForDecommissioningNodes(options: RpcCallOptions = {}): Promise<YarnNodeId[]> {
+    const response = await this.call('checkForDecommissioningNodes', Buffer.alloc(0), options);
+    return decodeYarnDecommissioningNodes(response.payload);
+  }
+
+  async mapAttributesToNodes(request: YarnNodeAttributeMappingRequest, options: RpcCallOptions = {}): Promise<void> {
+    await this.call('mapAttributesToNodes', encodeYarnNodeAttributeMappingRequest(request), options);
   }
 
   async addToClusterNodeLabels(labels: readonly YarnNodeLabel[], options: RpcCallOptions = {}): Promise<void> {

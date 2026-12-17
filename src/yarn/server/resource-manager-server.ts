@@ -1,38 +1,97 @@
 import { createHmac, randomBytes } from 'node:crypto';
+import type { ServerOptions as HttpsOptions } from 'node:https';
 import { userInfo as getSystemUserInfo } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
-import { YarnConfiguration } from '../../common/config/index.js';
+import { YarnConfiguration, type Configuration } from '../../common/config/index.js';
 import { HadoopGroups, type UserGroupResolver } from '../../common/security/index.js';
+import { AccessControlException } from '../../common/fs/errors.js';
 import { IOException, ProtobufReader, ProtobufWriter } from '../../common/io/index.js';
 import {
-  HadoopRpcServer,
+  HadoopRpcServer, isHadoopRpcSecurityEnabled, getHadoopRpcKerberosServerOptions,
+  createHadoopRpcSecurityPolicy, parseHadoopRpcQop,
+  type HadoopRpcKerberosServerOptions,
   type HadoopRpcTokenResolver,
   type HadoopRpcServerOptions,
 } from '../../common/ipc/index.js';
 import { parseYarnRpcAddress, parseYarnWebAddress } from '../address.js';
+import {
+  parseYarnApplicationTimeout, yarnApplicationLifetimeExpiry, yarnApplicationTimeout, YarnApplicationTimeoutError,
+} from '../application-timeouts.js';
 import { YarnContainerManagementClient } from '../client/container-management-client.js';
+import { normalizeYarnResourceUnits } from '../resource-units.js';
 import {
   APPLICATION_CLIENT_PROTOCOL_NAME,
   APPLICATION_CLIENT_PROTOCOL_VERSION,
   YarnApplicationState,
+  YarnApplicationTimeoutType,
   YarnFinalApplicationStatus,
+  YarnLogAggregationStatus,
   applicationIdKey,
   decodeApplicationId,
+  decodeApplicationAttemptId,
   decodeApplicationSubmissionContext,
+  decodeMoveApplicationAcrossQueuesRequest,
+  decodeNewApplicationResponse,
+  decodeUpdateApplicationPriorityRequest,
+  decodeYarnApplicationTimeoutUpdateRequest,
   encodeApplicationId,
   encodeApplicationReport,
+  encodeApplicationSubmissionContext,
   encodeClusterMetrics,
+  encodePriority,
   encodeResource,
+  encodeYarnApplicationTimeoutUpdates,
+  encodeYarnApplicationTimeoutUpdateRequest,
   formatApplicationAttemptId,
   formatApplicationId,
+  parseApplicationId,
   parseApplicationAttemptId,
   type YarnResource,
   type YarnResourceInformation,
   type YarnApplicationId,
   type YarnApplicationAttemptId,
   type YarnApplicationReport,
+  type YarnApplicationResourceUsage,
   type YarnApplicationSubmissionContext,
 } from '../protocol/application-client-protocol.js';
+import {
+  encodeApplicationAttemptReport, encodeContainerReport, YarnApplicationAttemptState,
+  type YarnApplicationAttemptReport, type YarnContainerReport,
+} from '../protocol/application-history-protocol.js';
+import {
+  decodeYarnApplicationsRequest, decodeYarnClusterNodesRequest,
+  encodeYarnApplicationsResponse, encodeYarnClusterNodesResponse, YarnApplicationsRequestScope,
+  type YarnNodeReport,
+} from '../protocol/cluster-listing-protocol.js';
+import {
+  decodeYarnQueueInfoRequest, encodeYarnQueueInfoResponse, encodeYarnQueueUserAclResponse,
+  YarnQueueAcl, type YarnQueueUserAclInfo,
+} from '../protocol/queue-protocol.js';
+import {
+  decodeYarnResourceProfileRequest, encodeYarnResourceProfileResponse,
+  encodeYarnResourceProfiles, encodeYarnResourceProfilesResponse, encodeYarnResourceTypeInfo,
+  encodeYarnResourceTypeInfoResponse, YarnSchedulerResourceType,
+} from '../protocol/resource-profile-protocol.js';
+import {
+  decodeYarnNodeResourceUpdates, type YarnNodeResourceUpdate,
+} from '../protocol/node-resource-protocol.js';
+import { encodeYarnStrictPreemptionMessage } from '../protocol/preemption-protocol.js';
+import {
+  decodeYarnGetGroupsForUserRequest, encodeYarnGetGroupsForUserResponse,
+} from '../protocol/user-group-protocol.js';
+import {
+  decodeYarnRefreshNodesRequest, encodeYarnDecommissioningNodes, YarnDecommissionType,
+  type YarnRefreshNodesOptions,
+} from '../protocol/node-decommission-protocol.js';
+import { YarnNodesList } from './nodes-list.js';
+import { YarnNodeAttributesManager } from './node-attributes-manager.js';
+import { normalizeYarnDistributedNodeAttributes } from './node-attributes-provider.js';
+import type { YarnNodeAttribute } from '../protocol/node-attribute-record.js';
+import {
+  decodeYarnNodeAttributeHosts, decodeYarnNodeAttributeKeys, decodeYarnNodeAttributeMappingRequest,
+  encodeYarnAttributesToNodes, encodeYarnNodeAttributeInfos, encodeYarnNodeToAttributesResponse,
+  type YarnAttributeToNodes, type YarnNodeAttributeKey, type YarnNodeToAttributes,
+} from '../protocol/node-attribute-protocol.js';
 import {
   DEFAULT_YARN_RESOURCE_CALCULATOR_CLASS,
   createYarnResourceCalculator,
@@ -41,6 +100,8 @@ import {
   getYarnCountableResourceTypes,
   getYarnResourceValue,
   getYarnResourceTypes,
+  multiplyYarnResource,
+  scaleYarnResource,
   subtractNonNegativeYarnResources,
   sumYarnResources,
   type YarnResourceCalculator,
@@ -68,10 +129,12 @@ import {
 } from '../protocol/application-master-protocol.js';
 import {
   YarnExecutionType,
+  YarnContainerExitStatus,
   YarnContainerState,
   YarnPlacementConstraintCompositeType,
   YarnSchedulingRequestRejectionReason,
   decodeContainerId,
+  decodeContainer,
   decodeContainerStatus,
   decodeResourceBlacklistRequest,
   decodeResourceRequest,
@@ -81,6 +144,7 @@ import {
   encodeContainerTokenIdentifier,
   encodeSchedulingRequest,
   encodeRejectedSchedulingRequest,
+  formatContainerId,
   type YarnContainer,
   type YarnContainerId,
   type YarnContainerToken,
@@ -123,6 +187,8 @@ import {
   type CapacitySchedulerReservationAcl,
 } from './capacity-scheduler-queues.js';
 import { CapacitySchedulerQueueMappings } from './capacity-scheduler-queue-mappings.js';
+import { YarnResourceProfiles } from './resource-profiles.js';
+import { loadDynamicNodeResources } from './dynamic-node-resources.js';
 import { YarnNodeLabelManager } from './node-label-manager.js';
 import type { YarnNodeLabelsMappingProvider } from './node-labels-mapping-provider.js';
 import {
@@ -152,7 +218,18 @@ import {
 import {
   YarnResourceManagerWebApp,
   type YarnResourceManagerNodeLabelPartition,
+  type YarnResourceManagerWebappAddresses,
 } from './resource-manager-webapp.js';
+import type { YarnWebAuthenticationOptions, YarnWebIdentity } from './resource-manager-web-authentication.js';
+import {
+  yarnWebScheduler, YarnWebSchedulerHealth, type YarnWebSchedulerOptions,
+} from './resource-manager-web-scheduler.js';
+import { buildYarnQueueInfo, type YarnQueueApplicationHistory } from './queue-report.js';
+import type { YarnSchedulerActivity } from './scheduler-usage.js';
+import {
+  yarnWebResource, type YarnWebApplication, type YarnWebApplicationDiagnostics, type YarnWebNode,
+  type YarnWebNodeLabelMutation, type YarnWebObject,
+} from './resource-manager-web-data.js';
 
 const defaultResourceManagerAddress = '0.0.0.0:8032';
 const defaultResourceTrackerAddress = '0.0.0.0:8031';
@@ -215,8 +292,7 @@ function getConfiguredResourceTypeAllocations(configuration: YarnConfiguration):
     if (seenNames.has(name)) throw new RangeError(`YARN resource type ${name} is configured more than once`);
     seenNames.add(name);
     const typeName = configuration.getTrimmed(`${prefix}${name}.type`, 'COUNTABLE');
-    const type = typeName === 'COUNTABLE' ? 0 : typeName === 'NON_COUNTABLE' ? 1 : undefined;
-    if (type === undefined) throw new RangeError(`Invalid YARN resource type for ${name}: ${typeName}`);
+    if (typeName !== 'COUNTABLE') throw new RangeError(`Invalid YARN resource type for ${name}: ${typeName}`);
     const minimumAllocation = configuration.getLong(`${prefix}${name}.minimum-allocation`, 0n);
     const maximumAllocation = configuration.getLong(`${prefix}${name}.maximum-allocation`, 0x7fffffffffffffffn);
     if (minimumAllocation < 0n || maximumAllocation < minimumAllocation) {
@@ -230,7 +306,7 @@ function getConfiguredResourceTypeAllocations(configuration: YarnConfiguration):
         name,
         value: 0n,
         units,
-        type,
+        type: 0,
         ...(tags.length === 0 ? {} : { tags }),
       },
       minimumAllocation,
@@ -263,11 +339,16 @@ export interface YarnResourceManagerServerOptions {
   readonly adminPort?: number;
   readonly webappHost?: string;
   readonly webappPort?: number;
+  readonly webappHttpsHost?: string;
+  readonly webappHttpsPort?: number;
+  readonly webappTls?: HttpsOptions;
+  readonly webAuthentication?: YarnWebAuthenticationOptions;
   readonly configuration?: YarnConfiguration;
   readonly groupResolver?: UserGroupResolver;
   readonly clock?: () => number;
   readonly maximumRequestLength?: number;
   readonly tokenResolver?: HadoopRpcTokenResolver;
+  readonly kerberos?: HadoopRpcKerberosServerOptions;
   readonly containerTokenMasterKey?: Uint8Array;
   readonly nmTokenMasterKey?: Uint8Array;
   readonly nodeLabelsMappingProvider?: YarnNodeLabelsMappingProvider;
@@ -293,12 +374,16 @@ interface StoredSchedulingRequest {
 interface StoredApplication {
   readonly applicationId: YarnApplicationId;
   readonly user: string;
+  readonly submissionQueue: string;
   queue: string;
   readonly name: string;
   readonly applicationType: string;
   readonly applicationTags: readonly string[];
-  readonly priority: number;
+  priority: number;
   readonly applicationMasterContainerSpec: Buffer;
+  readonly applicationAcls: readonly Buffer[];
+  readonly viewAcl: string;
+  readonly modifyAcl: string;
   readonly applicationMasterResource: YarnResource;
   readonly nodeLabelExpression: string;
   readonly applicationMasterNodeLabelExpression: string;
@@ -307,8 +392,16 @@ interface StoredApplication {
   readonly keepContainersAcrossApplicationAttempts: boolean;
   readonly startTime: bigint;
   readonly submitTime: bigint;
+  readonly resourceMillis: Map<string, bigint>;
+  readonly preemptedResourceMillis: Map<string, bigint>;
+  preemptedResource: YarnResource;
+  numAMContainersPreempted: number;
+  numNonAMContainersPreempted: number;
+  lifetimeExpiry: bigint | undefined;
   currentApplicationAttemptId: YarnApplicationAttemptId;
   applicationMasterContainerId: YarnContainerId | undefined;
+  applicationMasterNodeId: string;
+  applicationMasterNodeHttpAddress: string;
   amHost: string;
   amRpcPort: number;
   trackingUrl: string;
@@ -324,7 +417,15 @@ interface StoredApplication {
 interface StoredApplicationAttempt {
   readonly attemptId: YarnApplicationAttemptId;
   readonly application: StoredApplication;
+  readonly startedAt: bigint;
+  reportState: YarnApplicationAttemptState;
+  reportHost: string;
+  reportRpcPort: number;
+  reportTrackingUrl: string;
+  reportDiagnostics: string;
+  masterContainer: { readonly id: YarnContainerId; readonly nodeId: YarnNodeId; readonly httpAddress: string } | undefined;
   registered: boolean;
+  schedulerRunning: boolean;
   finished: boolean;
   finishedAt: bigint | undefined;
   lastHeartbeatAt: bigint | undefined;
@@ -348,16 +449,25 @@ interface StoredApplicationAttempt {
 interface StoredNodeManager {
   readonly nodeId: YarnNodeId;
   readonly httpPort: number;
-  readonly memory: bigint;
-  readonly virtualCores: number;
-  readonly resources: YarnResource;
+  resources: YarnResource;
+  resourceUpdatePending: boolean;
+  overcommitDeadline: bigint | undefined;
   readonly rackName: string;
-  readonly nodeAttributes: ReadonlyMap<string, string>;
+  nodeAttributes: ReadonlyMap<string, string>;
+  providedNodeAttributes: ReadonlyMap<string, string>;
+  readonly resolvedNodeAttributes: ReadonlyMap<string, string>;
+  readonly version: string;
+  readonly physicalResource: YarnResource | undefined;
   nodeLabel: string;
   lastHeartbeatAt: number;
+  lastHealthReportTime: bigint;
   lastResponseId: number;
   lastHeartbeatResponse: Buffer;
   readonly containersToCleanup: Map<string, YarnContainerId>;
+  readonly runningApplications: Set<string>;
+  healthy: boolean;
+  decommissionStartedAt: number | undefined;
+  decommissionTimeoutSeconds: number | undefined;
   reservation: StoredNodeReservation | undefined;
   state: YarnNodeState;
   healthReport: string;
@@ -390,7 +500,15 @@ interface StoredContainer {
   readonly protocolRecord: Buffer;
   readonly allocationTags: readonly string[];
   readonly applicationMaster: boolean;
+  readonly allocatedAt: bigint;
   state: YarnContainerState;
+}
+
+interface ApplicationResources {
+  readonly containers: ReadonlyMap<StoredApplication, readonly StoredContainer[]>;
+  readonly reservations: ReadonlyMap<StoredApplication, readonly YarnResource[]>;
+  readonly cluster: YarnResource;
+  readonly now: bigint;
 }
 
 /** ResourceManager client protocol over Hadoop IPC with Hadoop's default in-memory recovery model. */
@@ -399,26 +517,34 @@ export class YarnResourceManagerServer {
   readonly #resourceCalculator: YarnResourceCalculator;
   readonly #placementConstraintHandler: PlacementConstraintHandler;
   readonly #reservationSystemEnabled: boolean;
-  readonly #reservationSystem: CapacityReservationSystem | undefined;
+  #reservationSystem: CapacityReservationSystem | undefined;
   readonly #placementConstraintRetryAttempts: number;
   readonly #placementConstraintAlgorithmIterator: PlacementConstraintAlgorithmIterator;
   readonly #placementAlgorithm: YarnPlacementAlgorithm | undefined;
   readonly #nodeRackResolver: (nodeId: YarnNodeId) => string;
   readonly #nodeAttributesResolver: (nodeId: YarnNodeId) => Readonly<Record<string, string>>;
+  readonly #nodeAttributesManager: YarnNodeAttributesManager;
   readonly #clock: () => number;
   readonly #clusterTimestamp: bigint;
   readonly #maximumCapability: YarnResource;
   readonly #maximumApplicationTags: number;
   readonly #maximumApplicationTagLength: number;
   readonly #minimumCapability: YarnResource;
-  readonly #capacityScheduler: CapacitySchedulerQueues;
+  readonly #resourceProfiles: YarnResourceProfiles;
+  #dynamicNodeResources: ReadonlyMap<string, YarnNodeResourceUpdate>;
+  #nodesList: YarnNodesList;
+  #nodeListRefresh: Promise<void> = Promise.resolve();
+  readonly #schedulerResourceTypes: readonly YarnSchedulerResourceType[];
+  #capacityScheduler: CapacitySchedulerQueues;
   readonly #reservationsContinueLooking: boolean;
   readonly #nodeLabelManager: YarnNodeLabelManager;
   readonly #nodeLabelsMappingProvider: YarnNodeLabelsMappingProvider | undefined;
   readonly #nodeLabelsProviderFetchIntervalMs: bigint;
   readonly #nodeLabelsNewNodeUpdateIntervalMs: bigint;
   readonly #groups: HadoopGroups;
-  readonly #capacitySchedulerQueueMappings: CapacitySchedulerQueueMappings;
+  readonly #daemonUser = toShortUserName(getSystemUserInfo().username);
+  #adminAcl: string;
+  #capacitySchedulerQueueMappings: CapacitySchedulerQueueMappings;
   readonly #nodeHeartbeatIntervalMs: bigint;
   readonly #nodeLivenessExpiryMs: bigint;
   readonly #applicationMasterLivenessExpiryMs: bigint;
@@ -435,13 +561,16 @@ export class YarnResourceManagerServer {
   readonly #applicationAttempts = new Map<string, StoredApplicationAttempt>();
   readonly #activeAmrmTokenAttempts = new Set<string>();
   readonly #nodeManagers = new Map<string, StoredNodeManager>();
+  readonly #reportedNodeAttributes = new Map<string, readonly YarnNodeAttribute[]>();
   readonly #newlyRegisteredNodeLabels = new Map<string, bigint>();
   readonly #containers = new Map<string, StoredContainer>();
+  readonly #webSchedulerHealth = new YarnWebSchedulerHealth();
   readonly #allocationTags = new YarnAllocationTagsManager();
   readonly #globalPlacementConstraintMappings = new Map<string, YarnPlacementConstraint>();
   readonly #amrmTokenMasterKey = randomBytes(32);
   readonly #amrmTokenKeyId = 1;
   #applicationMasterLivenessTimer: ReturnType<typeof setInterval> | undefined;
+  #applicationTimeoutMonitor: ReturnType<typeof setInterval> | undefined;
   #capacitySchedulerQueueManagementTimer: ReturnType<typeof setInterval> | undefined;
   #reservationSystemPlanFollowerTimer: ReturnType<typeof setInterval> | undefined;
   #nodeLabelsUpdateTimer: ReturnType<typeof setTimeout> | undefined;
@@ -458,13 +587,18 @@ export class YarnResourceManagerServer {
 
   constructor(options: YarnResourceManagerServerOptions = {}) {
     this.#configuration = options.configuration ?? new YarnConfiguration();
+    this.#adminAcl = this.#configuration.get('yarn.admin.acl', '*');
+    const resourceCalculatorClass = this.#configuration.getTrimmed(
+      'yarn.scheduler.capacity.resource-calculator',
+      DEFAULT_YARN_RESOURCE_CALCULATOR_CLASS,
+    ) || DEFAULT_YARN_RESOURCE_CALCULATOR_CLASS;
     this.#resourceCalculator = createYarnResourceCalculator(
-      this.#configuration.getTrimmed(
-        'yarn.scheduler.capacity.resource-calculator',
-        DEFAULT_YARN_RESOURCE_CALCULATOR_CLASS,
-      ),
+      resourceCalculatorClass,
       options.resourceCalculators,
     );
+    this.#schedulerResourceTypes = resourceCalculatorClass === DEFAULT_YARN_RESOURCE_CALCULATOR_CLASS
+      ? [YarnSchedulerResourceType.MEMORY]
+      : [YarnSchedulerResourceType.MEMORY, YarnSchedulerResourceType.CPU];
     this.#reservationSystemEnabled = this.#configuration.getBoolean(reservationSystemEnabledKey, false);
     const reservationSystemClass = this.#configuration.getTrimmed('yarn.resourcemanager.reservation-system.class');
     if (this.#reservationSystemEnabled && reservationSystemClass !== undefined
@@ -530,6 +664,7 @@ export class YarnResourceManagerServer {
     }
     this.#nodeRackResolver = options.nodeRackResolver ?? (() => '/default-rack');
     this.#nodeAttributesResolver = options.nodeAttributesResolver ?? (() => ({}));
+    this.#nodeAttributesManager = new YarnNodeAttributesManager(this.#configuration);
     this.#capacityScheduler = new CapacitySchedulerQueues(this.#configuration, this.#resourceCalculator);
     this.#reservationsContinueLooking = this.#configuration.getBoolean(
       'yarn.scheduler.capacity.reservations-continue-look-all-nodes',
@@ -644,6 +779,11 @@ export class YarnResourceManagerServer {
         value: resource.minimumAllocation,
       })) }),
     };
+    this.#resourceProfiles = new YarnResourceProfiles(
+      this.#configuration, this.#minimumCapability, this.#maximumCapability,
+    );
+    this.#dynamicNodeResources = loadDynamicNodeResources(this.#configuration, this.#maximumCapability);
+    this.#nodesList = new YarnNodesList(this.#configuration);
     this.#reservationSystem = this.#reservationSystemEnabled
       ? new CapacityReservationSystem({
         configuration: this.#configuration,
@@ -722,9 +862,49 @@ export class YarnResourceManagerServer {
       'yarn.resourcemanager.webapp.address',
       defaultResourceManagerWebappAddress,
     ));
+    const webappHttpsAddress = parseYarnWebAddress(this.#configuration.getTrimmed(
+      'yarn.resourcemanager.webapp.https.address', '0.0.0.0:8090',
+    ));
+    const webappPolicy = this.#configuration.getTrimmed('yarn.http.policy', 'HTTP_ONLY').toUpperCase();
+    if (!['HTTP_ONLY', 'HTTPS_ONLY', 'HTTP_AND_HTTPS'].includes(webappPolicy)) {
+      throw new RangeError('Invalid YARN HTTP policy: ' + webappPolicy);
+    }
     const configuredBindHost = this.#configuration.getTrimmed('yarn.resourcemanager.bind-host');
+    const secureRpc = isHadoopRpcSecurityEnabled(this.#configuration);
+    const protection = parseHadoopRpcQop(this.#configuration.getTrimmed('hadoop.rpc.protection', 'authentication'));
+    const securityConfiguration = yarnRpcSecurityConfiguration(this.#configuration);
+    const securityPolicies: ReturnType<typeof createHadoopRpcSecurityPolicy>[] = [];
+    const createSecurityPolicy = (kerberos?: HadoopRpcKerberosServerOptions) => {
+      const policy = createHadoopRpcSecurityPolicy(securityConfiguration, kerberos, this.#groups);
+      securityPolicies.push(policy);
+      return policy;
+    };
+    const serviceAuthorizationEnabled = securityConfiguration.getBoolean('hadoop.security.authorization', false);
+    const refreshSecurityConfiguration = (serviceAcls: boolean): void => {
+      if (serviceAcls && !serviceAuthorizationEnabled) throw new IOException('Hadoop service authorization is disabled');
+      const next = yarnRpcSecurityConfiguration(this.#configuration.reloaded());
+      for (const policy of securityPolicies) {
+        if (serviceAcls) policy.refreshServiceAcls(next);
+        else policy.refreshProxyUserConfiguration(next);
+      }
+    };
+    const rpcSecurity = (host: string): Partial<HadoopRpcServerOptions> => {
+      const kerberos = options.kerberos ?? getHadoopRpcKerberosServerOptions(
+        this.#configuration, 'yarn.resourcemanager.principal', 'yarn.resourcemanager.keytab', host,
+      );
+      return {
+        requireSaslAuthentication: secureRpc, protection,
+        ...createSecurityPolicy(kerberos),
+        ...(kerberos === undefined ? {} : { kerberos }),
+      };
+    };
+    const rpcHost = options.host ?? address.host;
+    const resourceTrackerHost = options.resourceTrackerHost ?? options.host ?? resourceTrackerAddress.host;
+    const schedulerHost = options.schedulerHost ?? options.host ?? schedulerAddress.host;
+    const adminHost = options.adminHost ?? options.host ?? adminAddress.host;
     const rpcOptions: HadoopRpcServerOptions = {
-      host: options.host ?? address.host,
+      ...rpcSecurity(rpcHost),
+      host: rpcHost,
       port: options.port ?? address.port,
       ...(options.maximumRequestLength === undefined
         ? {}
@@ -733,7 +913,8 @@ export class YarnResourceManagerServer {
     };
     this.#rpc = new HadoopRpcServer(rpcOptions);
     const resourceTrackerOptions: HadoopRpcServerOptions = {
-      host: options.resourceTrackerHost ?? options.host ?? resourceTrackerAddress.host,
+      ...rpcSecurity(resourceTrackerHost),
+      host: resourceTrackerHost,
       port: options.resourceTrackerPort ?? resourceTrackerAddress.port,
       ...(options.maximumRequestLength === undefined
         ? {}
@@ -741,7 +922,8 @@ export class YarnResourceManagerServer {
     };
     this.#resourceTrackerRpc = new HadoopRpcServer(resourceTrackerOptions);
     const applicationMasterOptions: HadoopRpcServerOptions = {
-      host: options.schedulerHost ?? options.host ?? schedulerAddress.host,
+      ...rpcSecurity(schedulerHost),
+      host: schedulerHost,
       port: options.schedulerPort ?? schedulerAddress.port,
       ...(options.maximumRequestLength === undefined
         ? {}
@@ -751,7 +933,8 @@ export class YarnResourceManagerServer {
     };
     this.#applicationMasterRpc = new HadoopRpcServer(applicationMasterOptions);
     const adminOptions: HadoopRpcServerOptions = {
-      host: options.adminHost ?? options.host ?? adminAddress.host,
+      ...rpcSecurity(adminHost),
+      host: adminHost,
       port: options.adminPort ?? adminAddress.port,
       ...(options.maximumRequestLength === undefined
         ? {}
@@ -759,48 +942,169 @@ export class YarnResourceManagerServer {
       ...(options.tokenResolver === undefined ? {} : { tokenResolver: options.tokenResolver }),
     };
     this.#adminRpc = new HadoopRpcServer(adminOptions);
+    const webappHost = options.webappHost ?? options.host
+      ?? (configuredBindHost === undefined || configuredBindHost.length === 0 ? webappAddress.host : configuredBindHost);
+    const webappHttpsHost = options.webappHttpsHost ?? options.webappHost ?? options.host
+      ?? (configuredBindHost === undefined || configuredBindHost.length === 0 ? webappHttpsAddress.host : configuredBindHost);
+    const webappAuthHost = webappPolicy === 'HTTPS_ONLY' ? webappHttpsHost : webappHost;
+    const configuredWebPrincipal = this.#configuration.getTrimmed('yarn.resourcemanager.webapp.spnego-principal', '')
+      || (this.#configuration.getTrimmed('hadoop.http.authentication.type', 'simple').toLowerCase() === 'kerberos'
+        ? this.#configuration.getTrimmed('hadoop.http.authentication.kerberos.principal', '') : '');
+    const webPolicyKerberos = options.webAuthentication?.kerberos
+      ?? (configuredWebPrincipal.length > 0 ? { principal: configuredWebPrincipal } : options.kerberos
+        ?? getHadoopRpcKerberosServerOptions(
+          this.#configuration, 'yarn.resourcemanager.principal', 'yarn.resourcemanager.keytab', webappAuthHost,
+        ));
+    const webGssApi = options.webAuthentication?.kerberos?.gssApi
+      ?? options.webAuthentication?.gssApi ?? options.kerberos?.gssApi;
+    const webPolicyOptions = webPolicyKerberos === undefined ? undefined : {
+      ...webPolicyKerberos, ...(webGssApi === undefined ? {} : { gssApi: webGssApi }),
+    };
     this.#webapp = new YarnResourceManagerWebApp({
-      host: options.webappHost ?? options.host
-        ?? (configuredBindHost === undefined || configuredBindHost.length === 0 ? webappAddress.host : configuredBindHost),
+      host: webappHost,
       port: options.webappPort ?? webappAddress.port,
+      httpEnabled: webappPolicy !== 'HTTPS_ONLY',
+      ...(webappPolicy === 'HTTP_ONLY' ? {} : {
+        httpsAddress: {
+          host: webappHttpsHost,
+          port: options.webappHttpsPort ?? (webappPolicy === 'HTTPS_ONLY' ? options.webappPort : undefined)
+            ?? webappHttpsAddress.port,
+        },
+      }),
+      ...(options.webappTls === undefined ? {} : { tls: options.webappTls }),
+      hostname: webappAuthHost,
+      configuration: this.#configuration,
+      authenticationPolicy: createSecurityPolicy(webPolicyOptions),
+      authentication: { ...options.webAuthentication, ...(webGssApi === undefined ? {} : { gssApi: webGssApi }) },
       getNodeLabelPartitions: () => this.getNodeLabelPartitions(),
+      getClusterInfo: () => this.getWebClusterInfo(),
+      getClusterMetrics: () => this.getWebClusterMetrics(),
+      getScheduler: () => this.getWebScheduler(),
+      getApplications: (identity) => this.getWebApplications(identity),
+      getApplication: (id, identity) => this.getWebApplication(id, identity),
+      getApplicationDiagnostics: (id, identity, includeContainers) => this.getWebApplicationDiagnostics(id, identity, includeContainers),
+      getNodes: () => this.getWebNodes(),
+      getNodeLabels: () => this.#nodeLabelManager.getClusterNodeLabels(),
+      getNodeLabelsForNode: (nodeId) => {
+        const name = this.#nodeLabelManager.getNodeLabel(nodeId);
+        return this.#nodeLabelManager.getClusterNodeLabels().filter((label) => label.name === name);
+      },
+      getNodeToLabels: () => this.#nodeLabelManager.getNodeToLabels(this.getRegisteredNodeIds()),
+      mutateNodeLabels: (mutation, identity) => this.mutateWebNodeLabels(mutation, identity),
+      newApplication: () => {
+        const result = decodeNewApplicationResponse(this.getNewApplication());
+        return { id: formatApplicationId(result.applicationId), maximumCapability: result.maximumCapability };
+      },
+      submitApplication: async (application, identity) => {
+        const request = new ProtobufWriter().writeMessage(1, encodeApplicationSubmissionContext(application)).toBuffer();
+        await this.submitApplication(request, identity.user, identity.realUser);
+      },
+      killApplication: (id, identity, diagnostics) => this.killWebApplication(id, identity, diagnostics),
+      moveApplication: (id, queue, identity) => this.moveApplication(
+        parseApplicationId(id), queue, identity.user, identity.realUser,
+      ),
+      updateApplicationPriority: (id, priority, identity) => this.updateApplicationPriority(
+        parseApplicationId(id), priority, identity.user, identity.realUser,
+      ),
+      getApplicationTimeout: (id) => this.getWebApplicationTimeout(id),
+      updateApplicationTimeout: async (id, expiry, identity) => {
+        const applicationId = parseApplicationId(id);
+        const request = encodeYarnApplicationTimeoutUpdateRequest(applicationId, new Map([[YarnApplicationTimeoutType.LIFETIME, expiry]]));
+        await this.updateApplicationTimeouts(request, identity.user, identity.realUser);
+        return this.getWebApplicationTimeout(id)!;
+      },
     });
     this.#rpc.registerProtocol({
       protocolName: APPLICATION_CLIENT_PROTOCOL_NAME,
       protocolVersion: APPLICATION_CLIENT_PROTOCOL_VERSION,
       methods: {
+        getClusterNodeAttributes: () => encodeYarnNodeAttributeInfos(
+          this.getAttributeToNodes([]).map(({ attribute }) => ({ ...attribute, type: 'STRING' })),
+        ),
+        getNodesToAttributes: (request) => encodeYarnNodeToAttributesResponse(
+          this.getNodeAttributeMappings(decodeYarnNodeAttributeHosts(request)),
+        ),
+        getAttributesToNodes: (request) => encodeYarnAttributesToNodes(
+          this.getAttributeToNodes(decodeYarnNodeAttributeKeys(request)),
+        ),
         getNewApplication: () => this.getNewApplication(),
         getNewReservation: () => this.getNewReservation(),
         submitReservation: (request, context) => this.submitReservation(
           request,
-          context.userInfo?.effectiveUser,
-          context.userInfo?.realUser,
+          context.shortUserName ?? context.userInfo?.effectiveUser,
+          context.shortRealUserName ?? context.userInfo?.realUser,
         ),
         updateReservation: (request, context) => this.updateReservation(
           request,
-          context.userInfo?.effectiveUser,
-          context.userInfo?.realUser,
+          context.shortUserName ?? context.userInfo?.effectiveUser,
+          context.shortRealUserName ?? context.userInfo?.realUser,
         ),
         deleteReservation: (request, context) => this.deleteReservation(
           request,
-          context.userInfo?.effectiveUser,
-          context.userInfo?.realUser,
+          context.shortUserName ?? context.userInfo?.effectiveUser,
+          context.shortRealUserName ?? context.userInfo?.realUser,
         ),
         listReservations: (request, context) => this.listReservations(
           request,
-          context.userInfo?.effectiveUser,
-          context.userInfo?.realUser,
+          context.shortUserName ?? context.userInfo?.effectiveUser,
+          context.shortRealUserName ?? context.userInfo?.realUser,
         ),
-        getApplicationReport: (request, context) => this.getApplicationReport(request, context.userInfo?.effectiveUser),
+        getApplicationReport: (request, context) => this.getApplicationReport(
+          request, context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+        ),
+        getApplications: (request, context) => this.getApplications(
+          request, context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+        ),
+        getQueueInfo: (request, context) => this.getQueueInfo(
+          request, context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+        ),
+        getQueueUserAcls: (_request, context) => this.getQueueUserAcls(
+          context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+        ),
+        getResourceProfiles: () => encodeYarnResourceProfilesResponse(this.#resourceProfiles.getProfiles()),
+        getResourceProfile: (request) => encodeYarnResourceProfileResponse(
+          this.#resourceProfiles.getProfile(decodeYarnResourceProfileRequest(request)),
+        ),
+        getResourceTypeInfo: () => encodeYarnResourceTypeInfoResponse(this.#resourceProfiles.types),
+        getClusterNodes: (request) => this.getClusterNodes(request),
+        getApplicationAttemptReport: (request, context) => this.getApplicationAttemptReport(
+          request, context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+        ),
+        getApplicationAttempts: (request, context) => this.getApplicationAttempts(
+          request, context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+        ),
+        getContainerReport: (request, context) => this.getContainerReport(
+          request, context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+        ),
+        getContainers: (request, context) => this.getContainers(
+          request, context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+        ),
         submitApplication: (request, context) => this.submitApplication(
           request,
-          context.userInfo?.effectiveUser,
-          context.userInfo?.realUser,
+          context.shortUserName ?? context.userInfo?.effectiveUser,
+          context.shortRealUserName ?? context.userInfo?.realUser,
         ),
         forceKillApplication: (request, context) => this.forceKillApplication(
           request,
-          context.userInfo?.effectiveUser,
-          context.userInfo?.realUser,
+          context.shortUserName ?? context.userInfo?.effectiveUser,
+          context.shortRealUserName ?? context.userInfo?.realUser,
+        ),
+        moveApplicationAcrossQueues: async (request, context) => {
+          const { applicationId, targetQueue } = decodeMoveApplicationAcrossQueuesRequest(request);
+          await this.moveApplication(applicationId, targetQueue,
+            context.shortUserName ?? context.userInfo?.effectiveUser,
+            context.shortRealUserName ?? context.userInfo?.realUser);
+          return Buffer.alloc(0);
+        },
+        updateApplicationPriority: async (request, context) => {
+          const { applicationId, priority } = decodeUpdateApplicationPriorityRequest(request);
+          const updated = await this.updateApplicationPriority(applicationId, priority,
+            context.shortUserName ?? context.userInfo?.effectiveUser,
+            context.shortRealUserName ?? context.userInfo?.realUser);
+          return new ProtobufWriter().writeMessage(1, encodePriority(updated)).toBuffer();
+        },
+        updateApplicationTimeouts: (request, context) => this.updateApplicationTimeouts(
+          request, context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
         ),
         getClusterMetrics: () => this.getClusterMetrics(),
         getNodeToLabels: () => encodeGetNodesToLabelsResponse(
@@ -839,20 +1143,111 @@ export class YarnResourceManagerServer {
       protocolName: RESOURCE_MANAGER_ADMINISTRATION_PROTOCOL_NAME,
       protocolVersion: RESOURCE_MANAGER_ADMINISTRATION_PROTOCOL_VERSION,
       methods: {
+        mapAttributesToNodes: async (request, context) => {
+          await this.authorizeYarnAdmin(
+            context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+          );
+          const mapping = decodeYarnNodeAttributeMappingRequest(request);
+          await this.#nodeAttributesManager.update(mapping, new Set([...this.#nodeManagers.values()].map((node) => node.nodeId.host)));
+          for (const node of this.#nodeManagers.values()) {
+            node.nodeAttributes = this.#nodeAttributesManager.getAttributes(node.nodeId.host, node.providedNodeAttributes);
+          }
+          return Buffer.alloc(0);
+        },
+        refreshSuperUserGroupsConfiguration: async (_request, context) => {
+          await this.authorizeYarnAdmin(
+            context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+          );
+          refreshSecurityConfiguration(false);
+          return Buffer.alloc(0);
+        },
+        refreshServiceAcls: async (_request, context) => {
+          await this.authorizeYarnAdmin(
+            context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+          );
+          refreshSecurityConfiguration(true);
+          return Buffer.alloc(0);
+        },
+        refreshNodes: async (request, context) => {
+          await this.authorizeYarnAdmin(
+            context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+          );
+          await this.refreshNodes(decodeYarnRefreshNodesRequest(request));
+          return Buffer.alloc(0);
+        },
+        checkForDecommissioningNodes: async (_request, context) => {
+          await this.authorizeYarnAdmin(
+            context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+          );
+          return encodeYarnDecommissioningNodes([...this.#nodeManagers.values()]
+            .filter((node) => node.state === YarnNodeState.DECOMMISSIONING).map((node) => node.nodeId));
+        },
+        refreshQueues: async (_request, context) => {
+          await this.authorizeYarnAdmin(
+            context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+          );
+          this.refreshQueues();
+          return Buffer.alloc(0);
+        },
+        refreshAdminAcls: async (_request, context) => {
+          await this.authorizeYarnAdmin(
+            context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+          );
+          this.#adminAcl = this.#configuration.reloaded().get('yarn.admin.acl', '*');
+          return Buffer.alloc(0);
+        },
+        refreshClusterMaxPriority: async (_request, context) => {
+          await this.authorizeYarnAdmin(
+            context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+          );
+          this.#capacityScheduler.refreshClusterMaxPriority(this.#configuration.reloaded());
+          return Buffer.alloc(0);
+        },
+        getGroupsForUser: async (request, context) => {
+          await this.authorizeYarnAdmin(
+            context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+          );
+          const user = decodeYarnGetGroupsForUserRequest(request);
+          const shortUser = adminOptions.mapUserName?.(user) ?? toShortUserName(user);
+          return encodeYarnGetGroupsForUserResponse(await this.getGroupsForAdminAcl(shortUser));
+        },
+        refreshUserToGroupsMappings: async (_request, context) => {
+          await this.authorizeYarnAdmin(
+            context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+          );
+          await this.#groups.refresh();
+          return Buffer.alloc(0);
+        },
+        updateNodeResource: async (request, context) => {
+          await this.authorizeYarnAdmin(
+            context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+          );
+          this.applyNodeResourceUpdates(decodeYarnNodeResourceUpdates(request));
+          return Buffer.alloc(0);
+        },
+        refreshNodesResources: async (_request, context) => {
+          await this.authorizeYarnAdmin(
+            context.shortUserName ?? context.userInfo?.effectiveUser, context.shortRealUserName ?? context.userInfo?.realUser,
+          );
+          const updates = loadDynamicNodeResources(this.#configuration.reloaded(), this.#maximumCapability);
+          this.applyNodeResourceUpdates([...updates.values()]);
+          this.#dynamicNodeResources = updates;
+          return Buffer.alloc(0);
+        },
         addToClusterNodeLabels: (request, context) => this.addToClusterNodeLabels(
           request,
-          context.userInfo?.effectiveUser,
-          context.userInfo?.realUser,
+          context.shortUserName ?? context.userInfo?.effectiveUser,
+          context.shortRealUserName ?? context.userInfo?.realUser,
         ),
         removeFromClusterNodeLabels: (request, context) => this.removeFromClusterNodeLabels(
           request,
-          context.userInfo?.effectiveUser,
-          context.userInfo?.realUser,
+          context.shortUserName ?? context.userInfo?.effectiveUser,
+          context.shortRealUserName ?? context.userInfo?.realUser,
         ),
         replaceLabelsOnNodes: (request, context) => this.replaceLabelsOnNodes(
           request,
-          context.userInfo?.effectiveUser,
-          context.userInfo?.realUser,
+          context.shortUserName ?? context.userInfo?.effectiveUser,
+          context.shortRealUserName ?? context.userInfo?.realUser,
         ),
       },
     });
@@ -865,6 +1260,7 @@ export class YarnResourceManagerServer {
     if (this.#closed) throw new IOException('ResourceManager is closed');
     await this.#nodeLabelManager.initialize();
     try {
+      await this.#nodeAttributesManager.initialize();
       if (this.#nodeLabelManager.enabled
         && this.#nodeLabelManager.configurationType === 'delegated-centralized'
         && this.#nodeLabelsMappingProvider !== undefined) {
@@ -881,6 +1277,14 @@ export class YarnResourceManagerServer {
         this.#applicationMasterLivenessMonitorIntervalMs,
       );
       this.#applicationMasterLivenessTimer.unref();
+      const configuredTimeoutInterval = this.#configuration.getLong(
+        'yarn.resourcemanager.application-timeouts.monitor.interval-ms', 3000n,
+      );
+      const timeoutInterval = configuredTimeoutInterval <= 0n ? 3000n : configuredTimeoutInterval;
+      this.#applicationTimeoutMonitor = setInterval(
+        () => this.expireApplicationTimeouts(), Number(timeoutInterval > 2_147_483_647n ? 2_147_483_647n : timeoutInterval),
+      );
+      this.#applicationTimeoutMonitor.unref();
       const queueManagementIntervalMs = this.#configuration.getLong(
         'yarn.resourcemanager.monitor.capacity.queue-management.monitoring-interval',
         1500n,
@@ -895,15 +1299,7 @@ export class YarnResourceManagerServer {
       this.#capacitySchedulerQueueManagementTimer.unref();
       if (this.#reservationSystem !== undefined) {
         this.synchronizeReservationPlanQueues();
-        const maximumTimerDelayMs = 2_147_483_647n;
-        const followerIntervalMs = this.#reservationSystem.planFollowerStepMs > maximumTimerDelayMs
-          ? Number(maximumTimerDelayMs)
-          : Number(this.#reservationSystem.planFollowerStepMs);
-        this.#reservationSystemPlanFollowerTimer = setInterval(
-          () => this.synchronizeReservationPlanQueues(),
-          followerIntervalMs,
-        );
-        this.#reservationSystemPlanFollowerTimer.unref();
+        this.scheduleReservationPlanFollower();
       }
       if (this.#nodeLabelsProviderStarted) this.scheduleNodeLabelsUpdate();
     } catch (error) {
@@ -911,6 +1307,10 @@ export class YarnResourceManagerServer {
       if (this.#applicationMasterLivenessTimer !== undefined) {
         clearInterval(this.#applicationMasterLivenessTimer);
         this.#applicationMasterLivenessTimer = undefined;
+      }
+      if (this.#applicationTimeoutMonitor !== undefined) {
+        clearInterval(this.#applicationTimeoutMonitor);
+        this.#applicationTimeoutMonitor = undefined;
       }
       if (this.#capacitySchedulerQueueManagementTimer !== undefined) {
         clearInterval(this.#capacitySchedulerQueueManagementTimer);
@@ -933,6 +1333,7 @@ export class YarnResourceManagerServer {
         this.#adminRpc.close(),
         this.#webapp.close(),
         this.#nodeLabelManager.close(),
+        this.#nodeAttributesManager.close(),
       ]);
       throw error;
     }
@@ -956,6 +1357,10 @@ export class YarnResourceManagerServer {
 
   getWebappAddress(): { readonly address: string; readonly family: string; readonly port: number } {
     return this.#webapp.getAddress();
+  }
+
+  getWebappAddresses(): YarnResourceManagerWebappAddresses {
+    return this.#webapp.getAddresses();
   }
 
   getNodeResourceUtilization(nodeId: YarnNodeId): YarnNodeUtilizationReport | undefined {
@@ -1016,6 +1421,10 @@ export class YarnResourceManagerServer {
       clearInterval(this.#applicationMasterLivenessTimer);
       this.#applicationMasterLivenessTimer = undefined;
     }
+    if (this.#applicationTimeoutMonitor !== undefined) {
+      clearInterval(this.#applicationTimeoutMonitor);
+      this.#applicationTimeoutMonitor = undefined;
+    }
     if (this.#capacitySchedulerQueueManagementTimer !== undefined) {
       clearInterval(this.#capacitySchedulerQueueManagementTimer);
       this.#capacitySchedulerQueueManagementTimer = undefined;
@@ -1037,6 +1446,7 @@ export class YarnResourceManagerServer {
       this.#adminRpc.close(),
       this.#webapp.close(),
       this.#nodeLabelManager.close(),
+      this.#nodeAttributesManager.close(),
     ]);
   }
 
@@ -1079,12 +1489,264 @@ export class YarnResourceManagerServer {
     return Buffer.alloc(0);
   }
 
+  private applyNodeResourceUpdates(updates: readonly YarnNodeResourceUpdate[]): void {
+    const validated = updates.map((update) => {
+      const key = nodeIdKey(update.nodeId);
+      const node = this.#nodeManagers.get(key);
+      if (node === undefined || (node.state !== YarnNodeState.RUNNING && node.state !== YarnNodeState.UNHEALTHY
+        && node.state !== YarnNodeState.DECOMMISSIONING)) {
+        throw new IOException('Resource update failed on an unrecognized node: ' + key);
+      }
+      const resource = update.resource;
+      if (resource.memory < 0n || !Number.isInteger(resource.virtualCores) || resource.virtualCores < 0
+        || resource.virtualCores > 2_147_483_647) {
+        throw new IOException('Invalid resource capacity for node ' + key);
+      }
+      const known = new Set(getYarnResourceTypes(this.#maximumCapability));
+      const seen = new Set<string>();
+      for (const information of resource.resourceValueMap ?? []) {
+        if (!known.has(information.name) || seen.has(information.name) || information.value < 0n
+          || (information.name === 'memory-mb' && information.value !== resource.memory)
+          || (information.name === 'vcores' && information.value !== BigInt(resource.virtualCores))) {
+          throw new IOException('Invalid resource type for node ' + key + ': ' + information.name);
+        }
+        seen.add(information.name);
+      }
+      const canonical = this.normalizeNodeResourceUnits(resource, key);
+      const normalized = createYarnResource(new Map([...known].map((name) => [name, getYarnResourceValue(canonical, name)])),
+        this.#maximumCapability, canonical);
+      return { node, resource: normalized, timeout: update.overCommitTimeoutMs ?? -1 };
+    });
+    const now = toTimestamp(this.#clock());
+    for (const { node, resource, timeout } of validated) {
+      const changed = getYarnResourceTypes(node.resources, resource)
+        .some((name) => getYarnResourceValue(node.resources, name) !== getYarnResourceValue(resource, name));
+      if (!changed) continue;
+      node.resources = resource;
+      node.resourceUpdatePending = true;
+      node.overcommitDeadline = timeout < 0 ? undefined : now + BigInt(timeout);
+      if (node.reservation !== undefined && !this.#resourceCalculator.fitsIn(node.reservation.resource, resource)) {
+        this.clearNodeReservation(node);
+      }
+      if (timeout === 0) this.enforceNodeOvercommit(node);
+    }
+  }
+
+  private normalizeNodeResourceUnits(resource: YarnResource, node: string): YarnResource {
+    try {
+      return normalizeYarnResourceUnits(resource, this.#maximumCapability);
+    } catch (error) {
+      throw new IOException('Invalid resource units for node ' + node + ': ' + (error instanceof Error ? error.message : String(error)), { cause: error });
+    }
+  }
+
+  private nodeOvercommitCandidates(node: StoredNodeManager): StoredContainer[] {
+    const key = nodeIdKey(node.nodeId);
+    const containers = [...this.#containers.values()].filter((container) => container.nodeKey === key)
+      .sort((left, right) => Number(left.applicationMaster) - Number(right.applicationMaster)
+        || (left.allocatedAt > right.allocatedAt ? -1 : left.allocatedAt < right.allocatedAt ? 1 : 0));
+    let used = sumYarnResources(containers.map((container) => container.resource));
+    const candidates: StoredContainer[] = [];
+    for (const container of containers) {
+      if (this.#resourceCalculator.fitsIn(used, node.resources)) break;
+      candidates.push(container);
+      used = subtractNonNegativeYarnResources(used, container.resource);
+    }
+    return candidates;
+  }
+
+  private enforceNodeOvercommit(node: StoredNodeManager): void {
+    if (node.overcommitDeadline === undefined || node.overcommitDeadline > toTimestamp(this.#clock())) return;
+    for (const container of this.nodeOvercommitCandidates(node)) {
+      const status = encodeContainerStatus({
+        containerId: container.containerId, state: YarnContainerState.COMPLETE,
+        diagnostics: 'Container preempted after node resource capacity was reduced',
+        exitStatus: YarnContainerExitStatus.PREEMPTED, capability: container.resource,
+      });
+      this.completeContainer(container, status, true);
+    }
+  }
+
+  private strictPreemptions(attempt: StoredApplicationAttempt): YarnContainerId[] {
+    const now = toTimestamp(this.#clock());
+    const containers: YarnContainerId[] = [];
+    for (const node of this.#nodeManagers.values()) {
+      if (node.overcommitDeadline === undefined || node.overcommitDeadline <= now) continue;
+      for (const container of this.nodeOvercommitCandidates(node)) {
+        if (container.attempt === attempt) containers.push(container.containerId);
+      }
+    }
+    return containers;
+  }
+
   private async authorizeYarnAdmin(effectiveUser: string | undefined, realUser: string | undefined): Promise<void> {
     const user = toShortUserName(effectiveUser ?? getSystemUserInfo().username);
     const proxyUser = realUser === undefined ? undefined : toShortUserName(realUser);
-    const acl = this.#configuration.get('yarn.admin.acl', '*');
+    if (user === this.#daemonUser) return;
+    const acl = this.#adminAcl;
+    if (aclAllowsYarnAdmin(acl, user, proxyUser, [])) return;
     if (aclAllowsYarnAdmin(acl, user, proxyUser, await this.getGroupsForAdminAcl(user))) return;
-    throw new IOException(`User ${user} is not authorized to administer the YARN ResourceManager`);
+    throw new AccessControlException(`User ${user} is not authorized to administer the YARN ResourceManager`);
+  }
+
+  private getProvidedNodeAttributes(host: string, resolved: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+    const attributes = new Map(resolved);
+    for (const attribute of this.#reportedNodeAttributes.get(host) ?? []) {
+      attributes.set(attribute.prefix + '/' + attribute.name, attribute.value);
+    }
+    return attributes;
+  }
+
+  private updateReportedNodeAttributes(host: string, attributes: readonly YarnNodeAttribute[]): void {
+    const normalized = normalizeYarnDistributedNodeAttributes(attributes);
+    this.#reportedNodeAttributes.set(host, normalized);
+    for (const node of this.#nodeManagers.values()) {
+      if (node.nodeId.host !== host) continue;
+      node.providedNodeAttributes = this.getProvidedNodeAttributes(host, node.resolvedNodeAttributes);
+      node.nodeAttributes = this.#nodeAttributesManager.getAttributes(host, node.providedNodeAttributes);
+    }
+  }
+
+  private getNodeAttributeMappings(hosts: readonly string[] = []): YarnNodeToAttributes[] {
+    const mappings = new Map<string, ReadonlyMap<string, string>>();
+    for (const host of this.#nodeAttributesManager.getHosts()) {
+      mappings.set(host, this.#nodeAttributesManager.getAttributes(host, new Map()));
+    }
+    for (const node of this.#nodeManagers.values()) mappings.set(node.nodeId.host, node.nodeAttributes);
+    const filter = new Set(hosts);
+    return [...mappings].filter(([host]) => filter.size === 0 || filter.has(host))
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([node, attributes]) => ({
+        node,
+        attributes: [...attributes].map(([key, value]) => {
+          const separator = key.indexOf('/');
+          return {
+            prefix: separator < 0 ? 'rm.yarn.io' : key.slice(0, separator),
+            name: separator < 0 ? key : key.slice(separator + 1),
+            value,
+          };
+        }),
+      }));
+  }
+
+  private getAttributeToNodes(keys: readonly YarnNodeAttributeKey[]): YarnAttributeToNodes[] {
+    const filter = new Set(keys.map((key) => key.prefix + '/' + key.name));
+    const mappings = new Map<string, { attribute: YarnNodeAttributeKey; nodes: Array<{ host: string; value: string }> }>();
+    for (const { node, attributes } of this.getNodeAttributeMappings()) {
+      for (const { prefix, name, value } of attributes) {
+        const key = prefix + '/' + name;
+        if (filter.size > 0 && !filter.has(key)) continue;
+        const mapping = mappings.get(key) ?? { attribute: { prefix, name }, nodes: [] };
+        mapping.nodes.push({ host: node, value });
+        mappings.set(key, mapping);
+      }
+    }
+    return [...mappings.values()];
+  }
+
+  private refreshQueues(): void {
+    const configuration = this.#configuration.reloaded();
+    const applications = [...this.#applications.entries()]
+      .filter(([, application]) => !isFinalState(application.state))
+      .map(([applicationKey, application]) => ({
+        applicationKey, queuePath: application.queue, submitTime: application.submitTime,
+      }));
+    const scheduler = this.#capacityScheduler.reconfigured(configuration, applications);
+    const mappings = new CapacitySchedulerQueueMappings(configuration, scheduler, this.#groups);
+    const reservations = this.#reservationSystem?.reconfigured(configuration, scheduler);
+    const moves: Array<readonly [string, string, readonly string[]]> = [];
+    reservations?.synchronizePlanQueues((from, to, keys) => {
+      for (const key of keys) scheduler.unregisterApplication(key);
+      moves.push([from, to, keys]);
+    });
+
+    this.#capacityScheduler = scheduler;
+    this.#capacitySchedulerQueueMappings = mappings;
+    this.#reservationSystem = reservations;
+    for (const [from, to, keys] of moves) this.moveReservationApplicationsOnExpiry(from, to, keys);
+    this.#lastReservationPlanFollowerError = undefined;
+    if (this.#reservationSystemPlanFollowerTimer !== undefined) this.scheduleReservationPlanFollower();
+  }
+
+  private refreshNodes(options: YarnRefreshNodesOptions): Promise<void> {
+    const refresh = this.#nodeListRefresh.then(async () => {
+      const mode = options.decommissionType ?? YarnDecommissionType.NORMAL;
+      if (mode === YarnDecommissionType.FORCEFUL) {
+        for (const node of this.#nodeManagers.values()) {
+          if (node.state === YarnNodeState.DECOMMISSIONING) this.decommissionNode(node, 'Forced decommission');
+        }
+        return;
+      }
+      const next = new YarnNodesList(this.#configuration.reloaded());
+      const addresses = new Map<string, string>();
+      for (;;) {
+        const hosts = [...new Set([...this.#nodeManagers.values()].map((node) => node.nodeId.host))]
+          .filter((host) => !addresses.has(host));
+        if (hosts.length === 0) break;
+        await Promise.all(hosts.map(async (host) => { addresses.set(host, await next.resolve(host)); }));
+      }
+      this.#nodesList = next;
+      const now = this.#clock();
+      toTimestamp(now);
+      for (const node of this.#nodeManagers.values()) {
+        const host = node.nodeId.host;
+        const valid = next.isValid(host, addresses.get(host) ?? host);
+        if (valid) {
+          if (node.state === YarnNodeState.DECOMMISSIONING) {
+            node.state = node.healthy ? YarnNodeState.RUNNING : YarnNodeState.UNHEALTHY;
+            node.decommissionStartedAt = undefined;
+            node.decommissionTimeoutSeconds = undefined;
+          }
+          continue;
+        }
+        if (node.state !== YarnNodeState.RUNNING && node.state !== YarnNodeState.UNHEALTHY
+          && node.state !== YarnNodeState.DECOMMISSIONING) continue;
+        if (mode === YarnDecommissionType.NORMAL) {
+          this.decommissionNode(node, 'Node excluded by ResourceManager');
+        } else {
+          if (node.state !== YarnNodeState.DECOMMISSIONING) node.decommissionStartedAt = now;
+          node.state = YarnNodeState.DECOMMISSIONING;
+          node.decommissionTimeoutSeconds = next.timeoutFor(
+            host, options.decommissionTimeoutSeconds ?? next.defaultTimeoutSeconds,
+          );
+          this.clearNodeReservation(node);
+        }
+      }
+    });
+    this.#nodeListRefresh = refresh.catch(() => undefined);
+    return refresh;
+  }
+
+  private nodeReadyForDecommission(node: StoredNodeManager, now: number): boolean {
+    const timeout = node.decommissionTimeoutSeconds;
+    if (timeout !== undefined && timeout >= 0 && node.decommissionStartedAt !== undefined
+      && now - node.decommissionStartedAt >= timeout * 1000) return true;
+    for (const key of node.runningApplications) {
+      const application = this.#applications.get(key);
+      if (application === undefined || isFinalState(application.state)) node.runningApplications.delete(key);
+    }
+    if (node.runningApplications.size > 0) return false;
+    const key = nodeIdKey(node.nodeId);
+    return ![...this.#containers.values()].some((container) => container.nodeKey === key);
+  }
+
+  private decommissionNode(node: StoredNodeManager, diagnostics: string): void {
+    node.state = YarnNodeState.DECOMMISSIONED;
+    node.decommissionStartedAt = undefined;
+    node.decommissionTimeoutSeconds = undefined;
+    const key = nodeIdKey(node.nodeId);
+    this.#newlyRegisteredNodeLabels.delete(key);
+    this.releaseNodeContainers(key, diagnostics);
+  }
+
+  private scheduleReservationPlanFollower(): void {
+    if (this.#reservationSystemPlanFollowerTimer !== undefined) clearInterval(this.#reservationSystemPlanFollowerTimer);
+    this.#reservationSystemPlanFollowerTimer = undefined;
+    if (this.#reservationSystem === undefined) return;
+    const step = this.#reservationSystem.planFollowerStepMs;
+    const interval = Number(step > 2_147_483_647n ? 2_147_483_647n : step);
+    this.#reservationSystemPlanFollowerTimer = setInterval(() => this.synchronizeReservationPlanQueues(), interval);
+    this.#reservationSystemPlanFollowerTimer.unref();
   }
 
   private async getGroupsForAdminAcl(user: string): Promise<readonly string[]> {
@@ -1445,37 +2107,588 @@ export class YarnResourceManagerServer {
     }
   }
 
-  private getApplicationReport(request: Uint8Array, effectiveUser: string | undefined): Buffer {
+  private getWebClusterInfo(): YarnWebObject {
+    return {
+      id: this.#clusterTimestamp,
+      startedOn: this.#clusterTimestamp,
+      state: 'STARTED',
+      haState: 'ACTIVE',
+      rmStateStoreName: 'org.apache.hadoop.yarn.server.resourcemanager.recovery.NullRMStateStore',
+      resourceManagerVersion: YARN_PROTOCOL_VERSION,
+      resourceManagerBuildVersion: YARN_PROTOCOL_VERSION,
+      resourceManagerVersionBuiltOn: '',
+      hadoopVersion: YARN_PROTOCOL_VERSION,
+      hadoopBuildVersion: YARN_PROTOCOL_VERSION,
+      hadoopVersionBuiltOn: '',
+      haZooKeeperConnectionState: 'ResourceManager HA is not enabled.',
+    };
+  }
+
+  private async mutateWebNodeLabels(mutation: YarnWebNodeLabelMutation, identity: YarnWebIdentity): Promise<void> {
+    await this.authorizeYarnAdmin(identity.user, identity.realUser);
+    if (mutation.kind === 'add') {
+      await this.#nodeLabelManager.addToClusterNodeLabels(mutation.labels);
+    } else if (mutation.kind === 'remove') {
+      await this.#nodeLabelManager.removeFromClusterNodeLabels(mutation.labels);
+      await this.refreshNodeLabelAssignments();
+    } else {
+      await this.#nodeLabelManager.replaceLabelsOnNodes(mutation.mappings, new Set(this.#nodeManagers.keys()), false);
+      await this.refreshNodeLabelAssignments();
+    }
+  }
+
+  private async authorizeApplicationModification(
+    application: StoredApplication, effectiveUser: string | undefined, realUser: string | undefined,
+  ): Promise<{ readonly identity: YarnWebIdentity; readonly groups: readonly string[] }> {
+    const user = toShortUserName(effectiveUser ?? getSystemUserInfo().username);
+    const identity = { user, ...(realUser === undefined ? {} : { realUser: toShortUserName(realUser) }) };
+    const groups = await this.getUserGroupsForAcl(user);
+    if (!this.canAccessApplication(application, 'modify', identity, groups)) {
+      throw new AccessControlException(`User ${user} cannot modify ${formatApplicationId(application.applicationId)}`);
+    }
+    return { identity, groups };
+  }
+
+  private async moveApplication(
+    applicationId: YarnApplicationId, targetQueue: string, effectiveUser: string | undefined, realUser: string | undefined,
+  ): Promise<string> {
+    validateApplicationId(applicationId);
+    const key = applicationIdKey(applicationId);
+    const application = this.#applications.get(key);
+    if (application === undefined) throw new YarnApplicationNotFoundError(applicationId);
+    const { identity, groups } = await this.authorizeApplicationModification(application, effectiveUser, realUser);
+    if (targetQueue.length === 0 || targetQueue.length > 1024 || /[\x00-\x1f\x7f]/.test(targetQueue)) {
+      throw new AccessControlException('Invalid target queue');
+    }
+    let queue: string;
+    try {
+      queue = this.#capacityScheduler.resolveSubmissionQueue(targetQueue).path;
+    } catch (error) {
+      if (error instanceof CapacitySchedulerQueueError) throw new AccessControlException('Target queue is unavailable: ' + targetQueue);
+      throw error;
+    }
+    if (!this.#capacityScheduler.isAccessAllowed(queue, 'submit', identity.user, groups, identity.realUser)
+      && !this.#capacityScheduler.isAccessAllowed(queue, 'administer', identity.user, groups, identity.realUser)) {
+      throw new AccessControlException(`User ${identity.user} cannot move ${formatApplicationId(applicationId)} to ${queue}`);
+    }
+    if (application.state !== YarnApplicationState.ACCEPTED && application.state !== YarnApplicationState.RUNNING) {
+      throw new IOException('Application in ' + YarnApplicationState[application.state] + ' state cannot be moved');
+    }
+    if (queue === application.queue) return queue;
+    const attempt = this.#applicationAttempts.get(formatApplicationAttemptId(application.currentApplicationAttemptId));
+    const labels = new Set([
+      application.nodeLabelExpression,
+      ...(application.unmanagedApplication ? [] : [application.applicationMasterNodeLabelExpression]),
+      ...[...(attempt?.resourceRequests.values() ?? [])].map((request) => request.nodeLabelExpression ?? ''),
+    ]);
+    for (const label of labels) this.validateNodeLabelExpression(label, queue, 'application move');
+    this.#capacityScheduler.unregisterApplication(key);
+    application.queue = queue;
+    this.#capacityScheduler.registerApplication(queue, key, application.submitTime);
+    return queue;
+  }
+
+  private async updateApplicationPriority(
+    applicationId: YarnApplicationId, requested: number, effectiveUser: string | undefined, realUser: string | undefined,
+  ): Promise<number> {
+    validateApplicationId(applicationId);
+    const application = this.#applications.get(applicationIdKey(applicationId));
+    if (application === undefined) throw new YarnApplicationNotFoundError(applicationId);
+    const { identity, groups } = await this.authorizeApplicationModification(application, effectiveUser, realUser);
+    if (isFinalState(application.state)) return application.priority;
+    if (application.state !== YarnApplicationState.ACCEPTED && application.state !== YarnApplicationState.RUNNING) {
+      throw new IOException('Application in ' + YarnApplicationState[application.state] + ' state cannot update priority');
+    }
+    const priority = this.#capacityScheduler.resolveApplicationPriority(
+      application.queue, requested, identity.user, groups, identity.realUser,
+    );
+    if (priority === undefined) {
+      throw new AccessControlException(`User ${identity.user} cannot update ${formatApplicationId(applicationId)} to the requested priority`);
+    }
+    application.priority = priority;
+    return priority;
+  }
+
+  private async killWebApplication(
+    id: string, identity: YarnWebIdentity, diagnostics?: string,
+  ): Promise<{ readonly state: string; readonly completed: boolean }> {
+    const applicationId = parseApplicationId(id);
+    const request = new ProtobufWriter().writeMessage(1, encodeApplicationId(applicationId));
+    if (diagnostics !== undefined) request.writeString(2, diagnostics);
+    const response = new ProtobufReader(await this.forceKillApplication(request.toBuffer(), identity.user, identity.realUser));
+    let completed = false;
+    for (let field = response.nextField(); field !== null; field = response.nextField()) {
+      if (field.fieldNumber === 1) completed = response.readBool(field);
+      else response.skipField(field);
+    }
+    const application = this.#applications.get(applicationIdKey(applicationId));
+    if (application === undefined) throw new YarnApplicationNotFoundError(applicationId);
+    return { state: YarnApplicationState[application.state]!, completed };
+  }
+
+  private getWebScheduler(): YarnWebObject {
+    return yarnWebScheduler(this.getSchedulerSnapshot());
+  }
+
+  private getSchedulerSnapshot(): YarnWebSchedulerOptions {
+    this.refreshNodeLiveness();
+    const cluster = new Map<string, YarnResource>();
+    for (const name of ['', ...this.#nodeLabelManager.getClusterNodeLabels().map((label) => label.name)]) {
+      cluster.set(name, this.getClusterResourcesForNodeLabel(name));
+    }
+    const applications = [...this.#applications.values()]
+      .filter((application) => !isFinalState(application.state))
+      .map((application) => ({
+        queue: application.queue, user: application.user,
+        active: application.state === YarnApplicationState.RUNNING || application.unmanagedApplication
+          || application.applicationMasterContainerId !== undefined,
+      }));
+    const activities: YarnSchedulerActivity[] = [];
+    for (const container of this.#containers.values()) {
+      const node = this.#nodeManagers.get(container.nodeKey);
+      if (node === undefined) continue;
+      const { queue, user } = container.attempt.application;
+      activities.push({
+        queue, user, partition: node.nodeLabel, kind: 'used', resource: container.resource,
+        count: 1, applicationMaster: container.applicationMaster,
+      });
+    }
+    for (const node of this.#nodeManagers.values()) {
+      const reservation = node.reservation;
+      if (reservation === undefined) continue;
+      const { queue, user } = reservation.attempt.application;
+      activities.push({ queue, user, partition: node.nodeLabel, kind: 'reserved', resource: reservation.resource, count: 1 });
+    }
+    for (const attempt of this.#applicationAttempts.values()) {
+      const application = attempt.application;
+      if (attempt.finished || isFinalState(application.state)) continue;
+      const { queue, user } = application;
+      for (const request of attempt.resourceRequests.values()) {
+        if (request.resourceName !== '*' || request.numContainers <= 0) continue;
+        activities.push({
+          queue, user, partition: this.getRequestNodeLabel(attempt, request), kind: 'pending',
+          resource: multiplyYarnResource(request.capability, request.numContainers), count: request.numContainers,
+        });
+      }
+      for (const { request } of attempt.schedulingRequests.values()) {
+        const count = request.resourceSizing?.numAllocations ?? 0;
+        const resource = request.resourceSizing?.resources;
+        if (count <= 0 || resource === undefined) continue;
+        activities.push({
+          queue, user, partition: application.nodeLabelExpression, kind: 'pending',
+          resource: multiplyYarnResource(resource, count), count,
+        });
+      }
+      if (application.state === YarnApplicationState.ACCEPTED && !application.unmanagedApplication
+        && application.applicationMasterContainerId === undefined) {
+        activities.push({
+          queue, user, partition: application.applicationMasterNodeLabelExpression, kind: 'pending',
+          resource: application.applicationMasterResource, count: 1,
+        });
+      }
+    }
+    return {
+      configuration: this.#configuration, queues: this.#capacityScheduler, calculator: this.#resourceCalculator,
+      minimumAllocation: this.#minimumCapability, maximumAllocation: this.#maximumCapability,
+      cluster, applications, activities, health: this.#webSchedulerHealth.snapshot(this.#maximumCapability),
+    };
+  }
+
+  private getWebClusterMetrics(): YarnWebObject {
+    this.refreshNodeLiveness();
+    const nodes = [...this.#nodeManagers.values()];
+    const applications = [...this.#applications.values()];
+    const containers = [...this.#containers.values()];
+    const runningNodes = nodes.filter((node) => node.state === YarnNodeState.RUNNING);
+    const total = sumYarnResources(runningNodes.map((node) => node.resources));
+    const allocated = sumYarnResources(containers.map((container) => container.resource));
+    const available = subtractNonNegativeYarnResources(total, allocated);
+    const reservations = nodes.flatMap((node) => node.reservation === undefined ? [] : [node.reservation.resource]);
+    const reserved = sumYarnResources(reservations);
+    const pendingResources: YarnResource[] = [];
+    let containersPending = 0;
+    for (const attempt of this.#applicationAttempts.values()) {
+      if (attempt.finished) continue;
+      for (const request of attempt.resourceRequests.values()) {
+        if (request.resourceName !== '*' || request.numContainers <= 0) continue;
+        containersPending += request.numContainers;
+        pendingResources.push(multiplyYarnResource(request.capability, request.numContainers));
+      }
+      for (const { request } of attempt.schedulingRequests.values()) {
+        const count = request.resourceSizing?.numAllocations ?? 0;
+        const resource = request.resourceSizing?.resources;
+        if (count <= 0 || resource === undefined) continue;
+        containersPending += count;
+        pendingResources.push(multiplyYarnResource(resource, count));
+      }
+      if (attempt.application.state === YarnApplicationState.ACCEPTED
+        && !attempt.application.unmanagedApplication
+        && attempt.application.applicationMasterContainerId === undefined) {
+        containersPending++;
+        pendingResources.push(attempt.application.applicationMasterResource);
+      }
+    }
+    const pending = sumYarnResources(pendingResources);
+    const utilizedMemory = nodes.reduce((sum, node) => sum + BigInt(node.nodeUtilization?.physicalMemoryMb ?? 0), 0n);
+    const utilizedCores = nodes.reduce((sum, node) => sum + Math.max(0, node.nodeUtilization?.cpu ?? 0), 0);
+    const nodeCount = (state: YarnNodeState): number => nodes.filter((node) => node.state === state).length;
+    const appCount = (state: YarnApplicationState): number => applications.filter((app) => app.state === state).length;
+    return {
+      appsSubmitted: applications.length,
+      appsCompleted: appCount(YarnApplicationState.FINISHED),
+      appsPending: applications.filter((app) => app.state === YarnApplicationState.NEW
+        || app.state === YarnApplicationState.NEW_SAVING || app.state === YarnApplicationState.SUBMITTED
+        || app.state === YarnApplicationState.ACCEPTED).length,
+      appsRunning: appCount(YarnApplicationState.RUNNING),
+      appsFailed: appCount(YarnApplicationState.FAILED),
+      appsKilled: appCount(YarnApplicationState.KILLED),
+      reservedMB: reserved.memory,
+      availableMB: available.memory,
+      allocatedMB: allocated.memory,
+      pendingMB: pending.memory,
+      reservedVirtualCores: reserved.virtualCores,
+      availableVirtualCores: available.virtualCores,
+      allocatedVirtualCores: allocated.virtualCores,
+      pendingVirtualCores: pending.virtualCores,
+      containersAllocated: containers.length,
+      containersReserved: reservations.length,
+      containersPending,
+      totalMB: total.memory,
+      utilizedMB: utilizedMemory,
+      totalVirtualCores: total.virtualCores,
+      utilizedVirtualCores: Math.floor(utilizedCores),
+      utilizedMBPercent: total.memory === 0n ? 0 : Number(utilizedMemory * 100n / total.memory),
+      utilizedVirtualCoresPercent: total.virtualCores === 0 ? 0 : Math.floor(utilizedCores * 100 / total.virtualCores),
+      rmSchedulerBusyPercent: -1,
+      totalNodes: nodes.length,
+      lostNodes: nodeCount(YarnNodeState.LOST),
+      unhealthyNodes: nodeCount(YarnNodeState.UNHEALTHY),
+      decommissioningNodes: nodeCount(YarnNodeState.DECOMMISSIONING),
+      decommissionedNodes: nodeCount(YarnNodeState.DECOMMISSIONED),
+      rebootedNodes: nodeCount(YarnNodeState.REBOOTED),
+      activeNodes: runningNodes.length,
+      shutdownNodes: nodeCount(YarnNodeState.SHUTDOWN),
+      totalUsedResourcesAcrossPartition: yarnWebResource(allocated),
+      totalClusterResourcesAcrossPartition: yarnWebResource(total),
+      totalReservedResourcesAcrossPartition: yarnWebResource(reserved),
+      totalAllocatedContainersAcrossPartition: containers.length,
+      crossPartitionMetricsAvailable: true,
+    };
+  }
+
+  private async getWebApplications(identity: YarnWebIdentity | null): Promise<readonly YarnWebApplication[]> {
+    const groups = identity === null ? [] : await this.getUserGroupsForAcl(identity.user);
+    const resources = this.getApplicationResources();
+    return [...this.#applications.values()]
+      .sort((left, right) => right.applicationId.id - left.applicationId.id)
+      .map((application) => this.getWebApplicationInfo(application, identity, groups, resources));
+  }
+
+  private async getWebApplication(id: string, identity: YarnWebIdentity | null): Promise<YarnWebApplication | undefined> {
+    const application = this.#applications.get(applicationIdKey(parseApplicationId(id)));
+    if (application === undefined) return undefined;
+    const groups = identity === null ? [] : await this.getUserGroupsForAcl(identity.user);
+    return this.getWebApplicationInfo(application, identity, groups, this.getApplicationResources());
+  }
+
+  private getWebApplicationTimeout(id: string): YarnWebObject | undefined {
+    const application = this.#applications.get(applicationIdKey(parseApplicationId(id)));
+    return application === undefined ? undefined : this.webApplicationTimeout(application, toTimestamp(this.#clock()), false);
+  }
+
+  private async getWebApplicationDiagnostics(
+    id: string, identity: YarnWebIdentity | null, includeContainers: boolean,
+  ): Promise<YarnWebApplicationDiagnostics | undefined> {
+    this.refreshNodeLiveness();
+    const application = this.#applications.get(applicationIdKey(parseApplicationId(id)));
+    if (application === undefined) return undefined;
+    const groups = identity === null ? [] : await this.getUserGroupsForAcl(identity.user);
+    const canView = this.canAccessApplication(application, 'view', identity, groups);
+    const scheme = this.#configuration.getTrimmed('yarn.http.policy', 'HTTP_ONLY').toUpperCase() === 'HTTPS_ONLY'
+      ? 'https://' : 'http://';
+    const logServer = this.#configuration.getTrimmed('yarn.log.server.url', '');
+    const now = toTimestamp(this.#clock());
+    const attempts = [...this.#applicationAttempts.values()].filter((attempt) => attempt.application === application)
+      .map((attempt) => {
+        const report = this.applicationAttemptReport(attempt);
+        const master = canView ? attempt.masterContainer : undefined;
+        const containerId = master === undefined ? '' : formatContainerId(master.id);
+        const nodeId = master === undefined ? '' : nodeIdKey(master.nodeId);
+        const final = attempt.finished;
+        const logsLink = master === undefined ? '' : final && logServer.length > 0
+          ? [logServer.replace(/\/+$/, ''), nodeId, containerId, containerId, application.user].join('/')
+          : scheme + master.httpAddress + '/node/containerlogs/' + containerId + '/' + application.user;
+        const summary: YarnWebObject = {
+          id: attempt.attemptId.attemptId, appAttemptId: formatApplicationAttemptId(attempt.attemptId),
+          startTime: report.startTime, finishedTime: report.finishTime,
+          appAttemptState: YarnApplicationAttemptState[report.state]!,
+          containerId, nodeId, nodeHttpAddress: master?.httpAddress ?? '', logsLink,
+          blacklistedNodes: canView ? [...attempt.blacklistedLocations].join(', ') : '',
+          exportPorts: master === undefined ? '' : 'null',
+        };
+        const detail: YarnWebObject = {
+          appAttemptId: formatApplicationAttemptId(report.attemptId), host: report.host, rpcPort: report.rpcPort,
+          trackingUrl: report.trackingUrl, originalTrackingUrl: report.originalTrackingUrl,
+          diagnosticsInfo: report.diagnostics, appAttemptState: YarnApplicationAttemptState[report.state]!,
+          amContainerId: report.amContainerId === undefined ? undefined : formatContainerId(report.amContainerId),
+          startedTime: report.startTime, finishedTime: report.finishTime,
+        };
+        const containers = !canView || !includeContainers ? [] : [...this.#containers.values()]
+          .filter((container) => container.attempt === attempt
+            || sameApplicationAttemptId(container.containerId.applicationAttemptId, attempt.attemptId))
+          .map((container) => {
+            const value = this.containerReport(container);
+            const id = formatContainerId(value.containerId);
+            const node = value.nodeId === undefined ? undefined : nodeIdKey(value.nodeId);
+            const resource = value.resource;
+            const info: YarnWebObject = {
+              containerId: id, allocatedMB: resource?.memory ?? 0n, allocatedVCores: resource?.virtualCores ?? 0,
+              assignedNodeId: node, priority: value.priority, startedTime: value.creationTime,
+              finishedTime: value.finishTime, elapsedTime: now > value.creationTime ? now - value.creationTime : 0n,
+              logUrl: value.logUrl, containerExitStatus: value.exitStatus, containerState: YarnContainerState[value.state]!,
+              nodeHttpAddress: value.nodeHttpAddress, nodeId: node,
+              allocatedResources: resource === undefined ? undefined : getYarnResourceTypes(resource).map((name) => ({
+                key: name, value: getYarnResourceValue(resource, name).toString(),
+              })),
+              exposedPorts: value.exposedPorts,
+            };
+            return { id, info, listed: container.attempt === attempt };
+          });
+        return { id: formatApplicationAttemptId(attempt.attemptId), summary, ...(canView ? { detail } : {}), containers };
+      });
+    return { canView, attempts };
+  }
+
+  private getApplicationResources(): ApplicationResources {
+    this.refreshNodeLiveness();
+    const containers = new Map<StoredApplication, StoredContainer[]>();
+    const reservations = new Map<StoredApplication, YarnResource[]>();
+    for (const container of this.#containers.values()) {
+      const application = container.attempt.application;
+      const entries = containers.get(application) ?? [];
+      entries.push(container);
+      containers.set(application, entries);
+    }
+    for (const node of this.#nodeManagers.values()) {
+      if (node.reservation === undefined) continue;
+      const application = node.reservation.attempt.application;
+      const entries = reservations.get(application) ?? [];
+      entries.push(node.reservation.resource);
+      reservations.set(application, entries);
+    }
+    const cluster = sumYarnResources([...this.#nodeManagers.values()]
+      .filter((node) => node.state === YarnNodeState.RUNNING).map((node) => node.resources));
+    return { containers, reservations, cluster, now: toTimestamp(this.#clock()) };
+  }
+
+  private canAccessApplication(
+    application: StoredApplication, access: 'view' | 'modify', identity: YarnWebIdentity | null, groups: readonly string[],
+  ): boolean {
+    if (!this.#configuration.getBoolean('yarn.acl.enable', false)) return true;
+    if (identity === null) return false;
+    if (identity.user === application.user) return true;
+    if (aclAllowsYarnAdmin(this.#configuration.get('yarn.admin.acl', '*'), identity.user, identity.realUser, groups)) return true;
+    if (this.#capacityScheduler.isAccessAllowed(application.queue, 'administer', identity.user, groups, identity.realUser)) return true;
+    return aclAllowsYarnAdmin(access === 'view' ? application.viewAcl : application.modifyAcl, identity.user, identity.realUser, groups);
+  }
+
+  private getWebApplicationInfo(
+    application: StoredApplication, identity: YarnWebIdentity | null, groups: readonly string[], resources: ApplicationResources,
+  ): YarnWebApplication {
+    const id = formatApplicationId(application.applicationId);
+    const state = YarnApplicationState[application.state]!;
+    const finalStatus = YarnFinalApplicationStatus[application.finalStatus]!;
+    const canView = this.canAccessApplication(application, 'view', identity, groups);
+    const attempt = this.#applicationAttempts.get(formatApplicationAttemptId(application.currentApplicationAttemptId));
+    const containers = resources.containers.get(application) ?? [];
+    const allocated = sumYarnResources(containers.map((container) => container.resource));
+    const reservations = resources.reservations.get(application) ?? [];
+    const reserved = sumYarnResources(reservations);
+    let memoryMillis = application.resourceMillis.get('memory-mb') ?? 0n;
+    let vcoreMillis = application.resourceMillis.get('vcores') ?? 0n;
+    const now = resources.now;
+    for (const container of containers) {
+      const elapsed = now > container.allocatedAt ? now - container.allocatedAt : 0n;
+      memoryMillis += container.resource.memory * elapsed;
+      vcoreMillis += BigInt(container.resource.virtualCores) * elapsed;
+    }
+    const cluster = resources.cluster;
+    const queueCapacity = scaleYarnResource(cluster, (this.#capacityScheduler.getConfiguredQueue(application.queue)?.capacity ?? 0) / 100);
+    const percentage = (denominator: YarnResource): number => {
+      if (this.#resourceCalculator.isAllInvalidDivisor(cluster)) return 0;
+      const result = this.#resourceCalculator.divide(cluster, allocated, denominator) * 100;
+      return Number.isFinite(result) ? result : 0;
+    };
+    const ready = canView && application.trackingUrl !== defaultApplicationHost && application.trackingUrl.length > 0
+      && application.state !== YarnApplicationState.NEW && application.state !== YarnApplicationState.NEW_SAVING
+      && application.state !== YarnApplicationState.SUBMITTED && application.state !== YarnApplicationState.ACCEPTED;
+    const scheme = this.#configuration.getTrimmed('yarn.http.policy', 'HTTP_ONLY') === 'HTTPS_ONLY' ? 'https://' : 'http://';
+    const trackingUrl = ready
+      ? (/^[a-z][a-z\d+.-]*:\/\//i.test(application.trackingUrl) ? application.trackingUrl : scheme + application.trackingUrl)
+      : undefined;
+    const elapsedTime = application.finishTime > 0n ? application.finishTime - application.startTime : now - application.startTime;
+    const requests = [...(attempt?.resourceRequests.values() ?? [])].map((request) => ({
+      capability: { memory: request.capability.memory, virtualCores: request.capability.virtualCores },
+      nodeLabelExpression: request.nodeLabelExpression ?? '',
+      numContainers: request.numContainers,
+      priority: { priority: request.priority },
+      relaxLocality: request.relaxLocality,
+      resourceName: request.resourceName,
+      allocationRequestId: request.allocationRequestId,
+    }));
+    const masterId = application.applicationMasterContainerId;
+    const masterHttp = application.applicationMasterNodeHttpAddress;
+    const info: YarnWebObject = {
+      id, user: application.user, name: application.name, queue: application.queue, state, finalStatus,
+      progress: canView ? application.progress * 100 : 0,
+      trackingUI: ready ? (application.finishTime === 0n ? 'ApplicationMaster' : 'History') : 'UNASSIGNED',
+      trackingUrl,
+      diagnostics: canView ? application.diagnostics : 'N/A',
+      clusterId: application.applicationId.clusterTimestamp,
+      applicationType: application.applicationType,
+      applicationTags: application.applicationTags.join(','),
+      priority: application.priority,
+      startedTime: canView ? application.startTime : 0n,
+      launchTime: canView ? application.launchTime : 0n,
+      finishedTime: canView ? application.finishTime : 0n,
+      elapsedTime: canView && elapsedTime > 0n ? elapsedTime : 0n,
+      amContainerLogs: canView && masterId !== undefined && masterHttp.length > 0
+        ? scheme + masterHttp + '/node/containerlogs/' + formatContainerId(masterId) + '/' + encodeURIComponent(application.user)
+        : undefined,
+      amHostHttpAddress: canView && masterHttp.length > 0 ? masterHttp : undefined,
+      amRPCAddress: canView && application.amHost !== defaultApplicationHost && application.amRpcPort >= 0
+        ? formatNodeHttpAddress(application.amHost, application.amRpcPort) : undefined,
+      masterNodeId: canView ? application.applicationMasterNodeId : undefined,
+      allocatedMB: canView ? allocated.memory : 0n,
+      allocatedVCores: canView ? allocated.virtualCores : 0,
+      reservedMB: canView ? reserved.memory : 0n,
+      reservedVCores: canView ? reserved.virtualCores : 0,
+      runningContainers: canView ? containers.length : 0,
+      memorySeconds: canView ? memoryMillis / 1000n : 0n,
+      vcoreSeconds: canView ? vcoreMillis / 1000n : 0n,
+      queueUsagePercentage: canView ? percentage(queueCapacity) : 0,
+      clusterUsagePercentage: canView ? percentage(cluster) : 0,
+      preemptedResourceMB: canView ? application.preemptedResource.memory : 0n,
+      preemptedResourceVCores: canView ? application.preemptedResource.virtualCores : 0,
+      numNonAMContainerPreempted: canView ? application.numNonAMContainersPreempted : 0,
+      numAMContainerPreempted: canView ? application.numAMContainersPreempted : 0,
+      preemptedMemorySeconds: canView ? (application.preemptedResourceMillis.get('memory-mb') ?? 0n) / 1000n : 0n,
+      preemptedVcoreSeconds: canView ? (application.preemptedResourceMillis.get('vcores') ?? 0n) / 1000n : 0n,
+      resourceRequests: canView ? requests : undefined,
+      logAggregationStatus: canView ? (this.#configuration.getBoolean('yarn.log-aggregation-enable', false) ? 'NOT_START' : 'DISABLED') : undefined,
+      unmanagedApplication: canView ? application.unmanagedApplication : false,
+      appNodeLabelExpression: canView ? application.nodeLabelExpression : undefined,
+      amNodeLabelExpression: canView && !application.unmanagedApplication ? application.applicationMasterNodeLabelExpression : undefined,
+      timeouts: canView ? { timeout: [this.webApplicationTimeout(application, now)] } : undefined,
+    };
+    return {
+      id, state, finalStatus, user: application.user, queue: application.queue, name: application.name,
+      applicationType: application.applicationType, tags: application.applicationTags,
+      startedTime: application.startTime, finishedTime: application.finishTime, canView, info,
+    };
+  }
+
+  private getWebNodes(): readonly YarnWebNode[] {
+    this.refreshNodeLiveness();
+    const containersByNode = new Map<string, StoredContainer[]>();
+    for (const container of this.#containers.values()) {
+      const entries = containersByNode.get(container.nodeKey) ?? [];
+      entries.push(container);
+      containersByNode.set(container.nodeKey, entries);
+    }
+    return [...this.#nodeManagers.values()].map((node) => {
+      const id = nodeIdKey(node.nodeId);
+      const state = YarnNodeState[node.state]!;
+      const active = node.state === YarnNodeState.RUNNING || node.state === YarnNodeState.UNHEALTHY
+        || node.state === YarnNodeState.DECOMMISSIONING;
+      const containers = containersByNode.get(id) ?? [];
+      const used = sumYarnResources(containers.map((container) => container.resource));
+      const available = active ? subtractNonNegativeYarnResources(node.resources, used) : sumYarnResources([]);
+      const utilization = node.nodeUtilization;
+      const containerUtilization = node.containersUtilization;
+      const physicalMemory = node.physicalResource?.memory ?? node.resources.memory;
+      const physicalCores = node.physicalResource?.virtualCores ?? 1;
+      const nodeAttributeInfo = [...node.nodeAttributes].map(([key, value]) => {
+        const separator = key.indexOf('/');
+        return {
+          prefix: separator < 0 ? 'rm.yarn.io' : key.slice(0, separator),
+          name: separator < 0 ? key : key.slice(separator + 1), type: 'STRING', value,
+        };
+      });
+      return {
+        id, state,
+        info: {
+          rack: node.rackName, state, id, nodeHostName: node.nodeId.host,
+          nodeHTTPAddress: active ? formatNodeHttpAddress(node.nodeId.host, node.httpPort) : '',
+          lastHealthUpdate: node.lastHealthReportTime, version: node.version, healthReport: node.healthReport,
+          numContainers: containers.length, usedMemoryMB: used.memory, availMemoryMB: available.memory,
+          usedVirtualCores: used.virtualCores, availableVirtualCores: available.virtualCores,
+          memUtilization: physicalMemory > 0n ? (utilization?.physicalMemoryMb ?? 0) * 100 / Number(physicalMemory) : 0,
+          cpuUtilization: physicalCores > 0 ? (utilization?.cpu ?? 0) * 100 / physicalCores : 0,
+          numRunningOpportContainers: 0, usedMemoryOpportGB: 0, usedVirtualCoresOpport: 0, numQueuedContainers: 0,
+          nodeLabels: node.nodeLabel.length === 0 ? [] : [node.nodeLabel],
+          decommissioningTimeout: node.decommissionTimeoutSeconds,
+          resourceUtilization: {
+            nodePhysicalMemoryMB: utilization?.physicalMemoryMb ?? 0,
+            nodeVirtualMemoryMB: utilization?.virtualMemoryMb ?? 0,
+            nodeCPUUsage: utilization?.cpu ?? 0,
+            aggregatedContainersPhysicalMemoryMB: containerUtilization?.physicalMemoryMb ?? 0,
+            aggregatedContainersVirtualMemoryMB: containerUtilization?.virtualMemoryMb ?? 0,
+            containersCPUUsage: containerUtilization?.cpu ?? 0,
+          },
+          usedResource: active ? yarnWebResource(used) : undefined,
+          availableResource: active ? yarnWebResource(available) : undefined,
+          nodeAttributesInfo: { nodeAttributeInfo },
+          totalResource: yarnWebResource(node.resources),
+        },
+      };
+    });
+  }
+
+  private async getApplicationReport(
+    request: Uint8Array, effectiveUser: string | undefined, realUser: string | undefined,
+  ): Promise<Buffer> {
     const applicationId = decodeApplicationIdRequest(request, 'GetApplicationReportRequestProto');
     const application = this.#applications.get(applicationIdKey(applicationId));
     if (application === undefined) throw new YarnApplicationNotFoundError(applicationId);
-    const attempt = this.#applicationAttempts.get(formatApplicationAttemptId(application.currentApplicationAttemptId));
     const requester = toShortUserName(effectiveUser ?? getSystemUserInfo().username);
-    const amrmToken = application.unmanagedApplication
+    const identity = {
+      user: requester, ...(realUser === undefined ? {} : { realUser: toShortUserName(realUser) }),
+    };
+    const canView = this.canAccessApplication(application, 'view', identity, await this.getUserGroupsForAcl(requester));
+    const report = this.applicationReport(application, requester, canView, this.getApplicationResources());
+    return new ProtobufWriter().writeMessage(1, encodeApplicationReport(report)).toBuffer();
+  }
+
+  private applicationReport(
+    application: StoredApplication, requester: string, canView: boolean, resources: ApplicationResources,
+  ): YarnApplicationReport {
+    const attempt = this.#applicationAttempts.get(formatApplicationAttemptId(application.currentApplicationAttemptId));
+    const amrmToken = canView && application.unmanagedApplication
       && application.user === requester
       && attempt !== undefined
-      && !attempt.registered
-      && !attempt.finished
+      && attempt.reportState === YarnApplicationAttemptState.LAUNCHED
       ? attempt.amrmToken
       : undefined;
-    const report: YarnApplicationReport = {
+    return {
       applicationId: application.applicationId,
       user: application.user,
       queue: application.queue,
       name: application.name,
-      host: application.amHost,
-      rpcPort: application.amRpcPort,
+      host: canView ? application.amHost : defaultApplicationHost,
+      rpcPort: canView ? application.amRpcPort : -1,
       state: application.state,
-      trackingUrl: application.trackingUrl,
-      diagnostics: application.diagnostics,
+      trackingUrl: canView ? application.trackingUrl : defaultApplicationHost,
+      originalTrackingUrl: canView ? application.trackingUrl : defaultApplicationHost,
+      diagnostics: canView ? application.diagnostics : defaultApplicationHost,
       startTime: application.startTime,
       finishTime: application.finishTime,
       finalStatus: application.finalStatus,
-      progress: application.progress,
+      progress: canView ? application.progress : 0,
       applicationType: application.applicationType,
       submitTime: application.submitTime,
       launchTime: application.launchTime,
-      currentApplicationAttemptId: application.currentApplicationAttemptId,
+      currentApplicationAttemptId: canView ? application.currentApplicationAttemptId : { applicationId: application.applicationId, attemptId: -1 },
       ...(amrmToken === undefined ? {} : {
         amrmToken: {
           identifier: amrmToken.identifier,
@@ -1487,8 +2700,264 @@ export class YarnResourceManagerServer {
       applicationTags: application.applicationTags,
       unmanagedApplication: application.unmanagedApplication,
       priority: application.priority,
+      resourceUsage: this.applicationResourceUsage(application, canView, resources),
+      ...(canView && attempt !== undefined ? { logAggregationStatus: this.#configuration.getBoolean('yarn.log-aggregation-enable', false)
+        ? YarnLogAggregationStatus.NOT_START : YarnLogAggregationStatus.DISABLED } : {}),
+      applicationNodeLabelExpression: application.nodeLabelExpression,
+      applicationTimeouts: new Map([[
+        YarnApplicationTimeoutType.LIFETIME, yarnApplicationTimeout(application.lifetimeExpiry, resources.now, isFinalState(application.state)),
+      ]]),
+      ...(application.unmanagedApplication ? {} : { applicationMasterNodeLabelExpression: application.applicationMasterNodeLabelExpression }),
     };
-    return new ProtobufWriter().writeMessage(1, encodeApplicationReport(report)).toBuffer();
+  }
+
+  private webApplicationTimeout(application: StoredApplication, now: bigint, useFinalState = true): YarnWebObject {
+    const timeout = yarnApplicationTimeout(application.lifetimeExpiry, now, useFinalState && isFinalState(application.state));
+    return { type: YarnApplicationTimeoutType[timeout.type]!, expiryTime: timeout.expiryTime, remainingTimeInSeconds: timeout.remainingTime };
+  }
+
+  private applicationResourceUsage(
+    application: StoredApplication, canView: boolean, resources: ApplicationResources,
+  ): YarnApplicationResourceUsage {
+    if (!canView) {
+      const unavailable = { memory: -1n, virtualCores: -1 };
+      return { numUsedContainers: -1, numReservedContainers: -1, used: unavailable, reserved: unavailable, needed: unavailable,
+        resourceSeconds: new Map([['memory-mb', 0n], ['vcores', 0n]]), preemptedResourceSeconds: new Map([['memory-mb', 0n], ['vcores', 0n]]),
+        queueUsagePercentage: 0, clusterUsagePercentage: 0 };
+    }
+    const containers = resources.containers.get(application) ?? [];
+    const reservations = resources.reservations.get(application) ?? [];
+    const used = sumYarnResources(containers.map((container) => container.resource));
+    const reserved = sumYarnResources(reservations);
+    const millis = new Map(application.resourceMillis);
+    if (!millis.has('memory-mb')) millis.set('memory-mb', 0n);
+    if (!millis.has('vcores')) millis.set('vcores', 0n);
+    for (const container of containers) {
+      const elapsed = resources.now > container.allocatedAt ? resources.now - container.allocatedAt : 0n;
+      for (const name of getYarnCountableResourceTypes(container.resource)) {
+        millis.set(name, (millis.get(name) ?? 0n) + getYarnResourceValue(container.resource, name) * elapsed);
+      }
+    }
+    const resourceSeconds = new Map([...millis].map(([name, value]) => [name, value / 1000n]));
+    const percentage = (denominator: YarnResource): number => {
+      if (this.#resourceCalculator.isAllInvalidDivisor(resources.cluster)) return 0;
+      const value = this.#resourceCalculator.divide(resources.cluster, used, denominator) * 100;
+      return Number.isFinite(value) ? value : 0;
+    };
+    return {
+      numUsedContainers: containers.length, numReservedContainers: reservations.length,
+      used, reserved, needed: addYarnResources(used, reserved), resourceSeconds,
+      preemptedResourceSeconds: new Map([
+        ['memory-mb', 0n], ['vcores', 0n],
+        ...[...application.preemptedResourceMillis].map(([name, millis]): [string, bigint] => [name, millis / 1000n]),
+      ]),
+      queueUsagePercentage: percentage(scaleYarnResource(resources.cluster, (this.#capacityScheduler.getConfiguredQueue(application.queue)?.capacity ?? 0) / 100)),
+      clusterUsagePercentage: percentage(resources.cluster),
+    };
+  }
+
+  private async getApplications(
+    bytes: Uint8Array, effectiveUser: string | undefined, realUser: string | undefined,
+  ): Promise<Buffer> {
+    const request = decodeYarnApplicationsRequest(bytes);
+    const user = toShortUserName(effectiveUser ?? getSystemUserInfo().username);
+    const identity = { user, ...(realUser === undefined ? {} : { realUser: toShortUserName(realUser) }) };
+    const groups = await this.getUserGroupsForAcl(user);
+    const resources = this.getApplicationResources();
+    const types = new Set(request.applicationTypes?.map((type) => type.toLowerCase()));
+    const states = new Set(request.applicationStates), users = new Set(request.users), tags = new Set(request.applicationTags);
+    const queues = (request.queues ?? []).map((name) => this.#capacityScheduler.getConfiguredQueue(name)?.path ?? name);
+    const filterByUser = this.#configuration.getBoolean('yarn.webapp.filter-entity-list-by-user', false);
+    const reports: YarnApplicationReport[] = [];
+    const applications = [...this.#applications.values()].sort((left, right) =>
+      right.applicationId.clusterTimestamp > left.applicationId.clusterTimestamp ? 1
+        : right.applicationId.clusterTimestamp < left.applicationId.clusterTimestamp ? -1 : right.applicationId.id - left.applicationId.id);
+    for (const application of applications) {
+      if (BigInt(reports.length) >= (request.limit ?? 0x7fff_ffff_ffff_ffffn)) break;
+      if (request.scope === YarnApplicationsRequestScope.OWN && application.user !== user) continue;
+      if (queues.length > 0 && !queues.some((path) => application.queue === path
+        || !isFinalState(application.state) && application.queue.startsWith(path + '.'))) continue;
+      if (types.size > 0 && !types.has(application.applicationType.toLowerCase())) continue;
+      if (states.size > 0 && !states.has(application.state)) continue;
+      if (users.size > 0 && !users.has(application.user)) continue;
+      if (request.name !== undefined && request.name !== application.name) continue;
+      if (tags.size > 0 && !application.applicationTags.some((tag) => tags.has(tag))) continue;
+      if (request.startRange !== undefined && (application.startTime < (request.startRange.begin ?? 0n)
+        || application.startTime > (request.startRange.end ?? 0x7fff_ffff_ffff_ffffn))) continue;
+      if (request.finishRange !== undefined && (application.finishTime < (request.finishRange.begin ?? 0n)
+        || application.finishTime > (request.finishRange.end ?? 0x7fff_ffff_ffff_ffffn))) continue;
+      const canView = this.canAccessApplication(application, 'view', identity, groups);
+      if (!canView && (filterByUser || request.scope === YarnApplicationsRequestScope.VIEWABLE)) continue;
+      reports.push(this.applicationReport(application, user, canView, resources));
+    }
+    return encodeYarnApplicationsResponse(reports);
+  }
+
+  private async getQueueInfo(
+    bytes: Uint8Array, effectiveUser: string | undefined, realUser: string | undefined,
+  ): Promise<Buffer> {
+    const request = decodeYarnQueueInfoRequest(bytes);
+    const queue = this.#capacityScheduler.getConfiguredQueue(request.queueName);
+    if (queue === undefined) return encodeYarnQueueInfoResponse(undefined);
+    const snapshot = this.getSchedulerSnapshot();
+    const history: YarnQueueApplicationHistory[] = [...this.#applications.values()].map((application) => ({
+      queue: application.queue, submissionQueue: application.submissionQueue, state: application.state,
+      schedulerRunning: this.#applicationAttempts.get(formatApplicationAttemptId(application.currentApplicationAttemptId))
+        ?.schedulerRunning ?? false,
+    }));
+    const applicationReports: YarnApplicationReport[] = [];
+    if (request.includeApplications) {
+      const user = toShortUserName(effectiveUser ?? getSystemUserInfo().username);
+      const identity = { user, ...(realUser === undefined ? {} : { realUser: toShortUserName(realUser) }) };
+      const groups = await this.getUserGroupsForAcl(user);
+      const resources = this.getApplicationResources();
+      for (const application of this.#applications.values()) {
+        if (isFinalState(application.state) || !queueIsWithin(application.queue, queue.path)) continue;
+        if (this.canAccessApplication(application, 'view', identity, groups)) {
+          applicationReports.push(this.applicationReport(application, user, true, resources));
+        }
+      }
+    }
+    return encodeYarnQueueInfoResponse(buildYarnQueueInfo(queue, request, { ...snapshot, history, applicationReports }));
+  }
+
+  private async getQueueUserAcls(effectiveUser: string | undefined, realUser: string | undefined): Promise<Buffer> {
+    const user = toShortUserName(effectiveUser ?? getSystemUserInfo().username);
+    const real = realUser === undefined ? undefined : toShortUserName(realUser);
+    const groups = await this.getUserGroupsForAcl(user);
+    const entries: YarnQueueUserAclInfo[] = [];
+    const visit = (queue: ReturnType<CapacitySchedulerQueues['getRootQueue']>): void => {
+      const userAcls: YarnQueueAcl[] = [];
+      if (this.#capacityScheduler.isAccessAllowed(queue.path, 'submit', user, groups, real)) {
+        userAcls.push(YarnQueueAcl.SUBMIT_APPLICATIONS);
+      }
+      if (this.#capacityScheduler.isAccessAllowed(queue.path, 'administer', user, groups, real)) {
+        userAcls.push(YarnQueueAcl.ADMINISTER_QUEUE);
+      }
+      entries.push({ queueName: queue.path, userAcls });
+      for (const child of queue.children) visit(child);
+    };
+    visit(this.#capacityScheduler.getRootQueue());
+    return encodeYarnQueueUserAclResponse(entries);
+  }
+
+  private getClusterNodes(bytes: Uint8Array): Buffer {
+    const states = new Set(decodeYarnClusterNodesRequest(bytes));
+    this.refreshNodeLiveness();
+    const containersByNode = new Map<string, StoredContainer[]>();
+    for (const container of this.#containers.values()) {
+      const entries = containersByNode.get(container.nodeKey) ?? [];
+      entries.push(container);
+      containersByNode.set(container.nodeKey, entries);
+    }
+    const reports: YarnNodeReport[] = [];
+    for (const node of this.#nodeManagers.values()) {
+      if (states.size > 0 && !states.has(node.state)) continue;
+      const containers = containersByNode.get(nodeIdKey(node.nodeId)) ?? [];
+      reports.push({
+        nodeId: node.nodeId, httpAddress: formatNodeHttpAddress(node.nodeId.host, node.httpPort), rackName: node.rackName,
+        used: sumYarnResources(containers.map((container) => container.resource)), capability: node.resources,
+        numContainers: containers.length, state: node.state, healthReport: node.healthReport,
+        lastHealthReportTime: node.lastHealthReportTime, nodeLabels: node.nodeLabel.length === 0 ? [] : [node.nodeLabel],
+        ...(node.decommissionTimeoutSeconds === undefined ? {} : { decommissioningTimeout: node.decommissionTimeoutSeconds }),
+        nodeAttributes: [...node.nodeAttributes].map(([key, value]) => {
+          const separator = key.indexOf('/');
+          return { prefix: separator < 0 ? 'rm.yarn.io' : key.slice(0, separator), name: separator < 0 ? key : key.slice(separator + 1), value };
+        }),
+        ...(node.containersUtilization === undefined ? {} : { containersUtilization: node.containersUtilization }),
+        ...(node.nodeUtilization === undefined ? {} : { nodeUtilization: node.nodeUtilization }),
+      });
+    }
+    return encodeYarnClusterNodesResponse(reports);
+  }
+
+  private async requireReportApplication(
+    applicationId: YarnApplicationId, effectiveUser: string | undefined, realUser: string | undefined,
+  ): Promise<StoredApplication> {
+    const application = this.#applications.get(applicationIdKey(applicationId));
+    if (application === undefined) throw new YarnApplicationNotFoundError(applicationId);
+    const user = toShortUserName(effectiveUser ?? getSystemUserInfo().username);
+    const identity = { user, ...(realUser === undefined ? {} : { realUser: toShortUserName(realUser) }) };
+    if (!this.canAccessApplication(application, 'view', identity, await this.getUserGroupsForAcl(user))) {
+      throw new AccessControlException('User ' + user + ' does not have privilege to view ' + formatApplicationId(applicationId));
+    }
+    return application;
+  }
+
+  private requireReportAttempt(attemptId: YarnApplicationAttemptId): StoredApplicationAttempt {
+    const attempt = this.#applicationAttempts.get(formatApplicationAttemptId(attemptId));
+    if (attempt === undefined) throw new YarnApplicationAttemptNotFoundError(attemptId);
+    return attempt;
+  }
+
+  private applicationAttemptReport(attempt: StoredApplicationAttempt): YarnApplicationAttemptReport {
+    return {
+      attemptId: attempt.attemptId, host: attempt.reportHost, rpcPort: attempt.reportRpcPort,
+      trackingUrl: attempt.reportTrackingUrl, originalTrackingUrl: attempt.reportTrackingUrl,
+      diagnostics: attempt.reportDiagnostics, state: attempt.reportState,
+      startTime: attempt.startedAt, finishTime: attempt.finishedAt ?? 0n,
+      ...(attempt.masterContainer === undefined ? {} : { amContainerId: attempt.masterContainer.id }),
+    };
+  }
+
+  private containerReport(container: StoredContainer): YarnContainerReport {
+    const record = decodeContainer(container.protocolRecord);
+    const scheme = this.#configuration.getTrimmed('yarn.http.policy', 'HTTP_ONLY').toUpperCase() === 'HTTPS_ONLY'
+      ? 'https://' : 'http://';
+    const address = scheme + record.nodeHttpAddress;
+    return {
+      containerId: container.containerId, resource: container.resource, nodeId: container.nodeId,
+      priority: record.priority, creationTime: container.allocatedAt, finishTime: 0n,
+      diagnostics: 'N/A', exitStatus: 0, state: YarnContainerState.RUNNING,
+      nodeHttpAddress: address,
+      logUrl: address + '/node/containerlogs/' + formatContainerId(container.containerId) + '/' + container.attempt.application.user,
+      executionType: record.executionType ?? YarnExecutionType.GUARANTEED,
+    };
+  }
+
+  private async getApplicationAttempts(
+    request: Uint8Array, effectiveUser: string | undefined, realUser: string | undefined,
+  ): Promise<Buffer> {
+    const applicationId = decodeApplicationIdRequest(request, 'GetApplicationAttemptsRequestProto');
+    const application = await this.requireReportApplication(applicationId, effectiveUser, realUser);
+    const response = new ProtobufWriter();
+    for (const attempt of this.#applicationAttempts.values()) {
+      if (attempt.application === application) response.writeMessage(1, encodeApplicationAttemptReport(this.applicationAttemptReport(attempt)));
+    }
+    return response.toBuffer();
+  }
+
+  private async getApplicationAttemptReport(
+    request: Uint8Array, effectiveUser: string | undefined, realUser: string | undefined,
+  ): Promise<Buffer> {
+    const attemptId = decodeRequiredMessage(request, 'GetApplicationAttemptReportRequestProto', decodeApplicationAttemptId);
+    await this.requireReportApplication(attemptId.applicationId, effectiveUser, realUser);
+    const attempt = this.requireReportAttempt(attemptId);
+    return new ProtobufWriter().writeMessage(1, encodeApplicationAttemptReport(this.applicationAttemptReport(attempt))).toBuffer();
+  }
+
+  private async getContainers(
+    request: Uint8Array, effectiveUser: string | undefined, realUser: string | undefined,
+  ): Promise<Buffer> {
+    const attemptId = decodeRequiredMessage(request, 'GetContainersRequestProto', decodeApplicationAttemptId);
+    await this.requireReportApplication(attemptId.applicationId, effectiveUser, realUser);
+    const attempt = this.requireReportAttempt(attemptId);
+    const response = new ProtobufWriter();
+    for (const container of this.#containers.values()) {
+      if (container.attempt === attempt) response.writeMessage(1, encodeContainerReport(this.containerReport(container)));
+    }
+    return response.toBuffer();
+  }
+
+  private async getContainerReport(
+    request: Uint8Array, effectiveUser: string | undefined, realUser: string | undefined,
+  ): Promise<Buffer> {
+    const containerId = decodeRequiredMessage(request, 'GetContainerReportRequestProto', decodeContainerId);
+    await this.requireReportApplication(containerId.applicationAttemptId.applicationId, effectiveUser, realUser);
+    this.requireReportAttempt(containerId.applicationAttemptId);
+    const container = this.#containers.get(containerIdKey(containerId));
+    if (container === undefined) throw new YarnContainerNotFoundError(containerId);
+    return new ProtobufWriter().writeMessage(1, encodeContainerReport(this.containerReport(container))).toBuffer();
   }
 
   private async submitApplication(
@@ -1503,9 +2972,16 @@ export class YarnResourceManagerServer {
     this.validateApplicationTags(applicationTags);
     const key = applicationIdKey(applicationId);
     if (this.#applications.has(key)) return Buffer.alloc(0);
-    if (submission.applicationMasterContainerSpec === undefined) {
+    const requestedLifetime = submission.applicationTimeouts?.get(YarnApplicationTimeoutType.LIFETIME);
+    if (requestedLifetime !== undefined && requestedLifetime <= 0n) {
+      throw new YarnApplicationTimeoutError('Application lifetime must be positive');
+    }
+    const applicationMasterContainerSpec = submission.applicationMasterContainerSpec
+      ?? (submission.unmanagedApplication ? Buffer.alloc(0) : undefined);
+    if (applicationMasterContainerSpec === undefined) {
       throw new IOException('ApplicationSubmissionContextProto is missing am_container_spec');
     }
+    const applicationAcls = decodeApplicationAcls(applicationMasterContainerSpec);
     const user = toShortUserName(effectiveUser ?? getSystemUserInfo().username);
     const proxyUser = realUser === undefined ? undefined : toShortUserName(realUser);
     const name = submission.applicationName ?? defaultApplicationName;
@@ -1540,6 +3016,10 @@ export class YarnResourceManagerServer {
     if (!this.#capacityScheduler.isAccessAllowed(queue, 'submit', user, userGroups, proxyUser)) {
       throw new YarnQueueAccessControlError(user, queue, applicationId, 'submit');
     }
+    const priority = this.#capacityScheduler.resolveApplicationPriority(queue, submission.priority, user, userGroups, proxyUser);
+    if (priority === undefined) {
+      throw new AccessControlException(`User ${user} cannot submit ${formatApplicationId(applicationId)} at the requested priority`);
+    }
 
     let applicationType = submission.applicationType ?? defaultApplicationType;
     if (applicationType.length > maximumApplicationTypeLength) {
@@ -1564,16 +3044,24 @@ export class YarnResourceManagerServer {
     this.validateNodeLabelExpression(nodeLabelExpression, queue, 'application');
     this.validateNodeLabelExpression(applicationMasterNodeLabelExpression, queue, 'ApplicationMaster');
     const now = toTimestamp(this.#clock());
+    const lifetimeLimits = this.#capacityScheduler.getApplicationLifetimeLimits(queue);
+    let lifetime = requestedLifetime ?? lifetimeLimits.defaultLifetime;
+    if (lifetimeLimits.maximum > 0n && lifetime > lifetimeLimits.maximum) lifetime = lifetimeLimits.maximum;
+    const lifetimeExpiry = lifetime > 0n ? yarnApplicationLifetimeExpiry(now, lifetime) : undefined;
     const currentApplicationAttemptId: YarnApplicationAttemptId = { applicationId, attemptId: 1 };
     const application: StoredApplication = {
       applicationId,
       user,
+      submissionQueue: queue,
       queue,
       name,
       applicationType,
       applicationTags,
-      priority: submission.priority ?? 0,
-      applicationMasterContainerSpec: Buffer.from(submission.applicationMasterContainerSpec),
+      priority,
+      applicationMasterContainerSpec: Buffer.from(applicationMasterContainerSpec),
+      applicationAcls: applicationAcls.records,
+      viewAcl: applicationAcls.view,
+      modifyAcl: applicationAcls.modify,
       applicationMasterResource,
       nodeLabelExpression,
       applicationMasterNodeLabelExpression,
@@ -1582,8 +3070,16 @@ export class YarnResourceManagerServer {
       keepContainersAcrossApplicationAttempts: submission.keepContainersAcrossApplicationAttempts ?? false,
       startTime: now,
       submitTime: now,
+      resourceMillis: new Map(),
+      preemptedResourceMillis: new Map(),
+      preemptedResource: sumYarnResources([]),
+      numAMContainersPreempted: 0,
+      numNonAMContainersPreempted: 0,
+      lifetimeExpiry,
       currentApplicationAttemptId,
       applicationMasterContainerId: undefined,
+      applicationMasterNodeId: '',
+      applicationMasterNodeHttpAddress: '',
       amHost: defaultApplicationHost,
       amRpcPort: -1,
       trackingUrl: defaultApplicationHost,
@@ -1596,7 +3092,7 @@ export class YarnResourceManagerServer {
       finalStatus: YarnFinalApplicationStatus.UNDEFINED,
     };
     this.#applications.set(key, application);
-    this.#capacityScheduler.registerApplication(queue, key, application.priority, application.submitTime);
+    this.#capacityScheduler.registerApplication(queue, key, application.submitTime);
     this.createApplicationAttempt(application, currentApplicationAttemptId);
     return Buffer.alloc(0);
   }
@@ -1622,7 +3118,12 @@ export class YarnResourceManagerServer {
     const attempt: StoredApplicationAttempt = {
       attemptId,
       application,
+      startedAt: toTimestamp(this.#clock()),
+      reportState: application.unmanagedApplication ? YarnApplicationAttemptState.LAUNCHED : YarnApplicationAttemptState.SCHEDULED,
+      reportHost: defaultApplicationHost, reportRpcPort: -1, reportTrackingUrl: defaultApplicationHost,
+      reportDiagnostics: '', masterContainer: undefined,
       registered: false,
+      schedulerRunning: false,
       finished: false,
       finishedAt: undefined,
       lastHeartbeatAt: undefined,
@@ -1665,26 +3166,64 @@ export class YarnResourceManagerServer {
       const proxyUser = realUser === undefined ? undefined : toShortUserName(realUser);
       if (user !== application.user) {
         const userGroups = await this.getUserGroupsForAcl(user);
-        if (!this.#capacityScheduler.isAccessAllowed(application.queue, 'administer', user, userGroups, proxyUser)) {
+        if (!this.canAccessApplication(application, 'modify', {
+          user, ...(proxyUser === undefined ? {} : { realUser: proxyUser }),
+        }, userGroups)) {
           throw new YarnQueueAccessControlError(user, application.queue, application.applicationId, 'administer');
         }
       }
       const diagnostics = parsed.diagnostics?.trim();
-      application.diagnostics = `Application ${formatApplicationId(application.applicationId)} was killed by user ${user}`
-        + (diagnostics === undefined || diagnostics.length === 0 ? '' : ` with diagnostic message: ${diagnostics}`);
-      application.state = YarnApplicationState.KILLED;
-      application.finishTime = toTimestamp(this.#clock());
-      application.finalStatus = YarnFinalApplicationStatus.KILLED;
-      const attempt = this.#applicationAttempts.get(formatApplicationAttemptId(application.currentApplicationAttemptId));
-      if (attempt !== undefined) {
-        attempt.finished = true;
-        this.#activeAmrmTokenAttempts.delete(formatApplicationAttemptId(attempt.attemptId));
-        this.releaseAttemptContainers(attempt, application.diagnostics);
-      }
-      this.#capacityScheduler.unregisterApplication(applicationIdKey(application.applicationId));
+      this.killStoredApplication(application,
+        `Application ${formatApplicationId(application.applicationId)} was killed by user ${user}`
+        + (diagnostics === undefined || diagnostics.length === 0 ? '' : ` with diagnostic message: ${diagnostics}`));
       isKillCompleted = application.unmanagedApplication;
     }
     return new ProtobufWriter().writeBool(1, isKillCompleted).toBuffer();
+  }
+
+  private killStoredApplication(application: StoredApplication, diagnostics: string): void {
+    if (isFinalState(application.state)) return;
+    application.diagnostics = diagnostics;
+    application.state = YarnApplicationState.KILLED;
+    application.finishTime = toTimestamp(this.#clock());
+    application.finalStatus = YarnFinalApplicationStatus.KILLED;
+    const attempt = this.#applicationAttempts.get(formatApplicationAttemptId(application.currentApplicationAttemptId));
+    if (attempt !== undefined) {
+      attempt.finished = true;
+      attempt.finishedAt = application.finishTime;
+      attempt.reportState = YarnApplicationAttemptState.KILLED;
+      attempt.reportDiagnostics = diagnostics;
+      this.#activeAmrmTokenAttempts.delete(formatApplicationAttemptId(attempt.attemptId));
+      this.releaseAttemptContainers(attempt, diagnostics);
+    }
+    this.#capacityScheduler.unregisterApplication(applicationIdKey(application.applicationId));
+  }
+
+  private async updateApplicationTimeouts(
+    bytes: Uint8Array, effectiveUser: string | undefined, realUser: string | undefined,
+  ): Promise<Buffer> {
+    const { applicationId, timeouts } = decodeYarnApplicationTimeoutUpdateRequest(bytes);
+    const application = this.#applications.get(applicationIdKey(applicationId));
+    if (application === undefined) throw new YarnApplicationNotFoundError(applicationId);
+    const user = toShortUserName(effectiveUser ?? getSystemUserInfo().username);
+    const identity = { user, ...(realUser === undefined ? {} : { realUser: toShortUserName(realUser) }) };
+    if (!this.canAccessApplication(application, 'modify', identity, await this.getUserGroupsForAcl(user))) {
+      throw new AccessControlException('User ' + user + ' does not have privilege to modify ' + formatApplicationId(applicationId));
+    }
+    if (timeouts.size === 0) throw new YarnApplicationTimeoutError('At least one application timeout must be configured');
+    if (isFinalState(application.state)) return encodeYarnApplicationTimeoutUpdates(timeouts);
+    const now = toTimestamp(this.#clock());
+    const requested = timeouts.get(YarnApplicationTimeoutType.LIFETIME)!;
+    let expiry = parseYarnApplicationTimeout(requested);
+    if (expiry < now) throw new YarnApplicationTimeoutError('Application timeout is earlier than the current time');
+    const maximum = this.#capacityScheduler.getApplicationLifetimeLimits(application.queue).maximum;
+    const limit = application.submitTime + maximum * 1000n;
+    if (maximum > 0n && expiry > limit) {
+      expiry = limit;
+      timeouts.set(YarnApplicationTimeoutType.LIFETIME, yarnApplicationTimeout(expiry, now, false).expiryTime);
+    }
+    application.lifetimeExpiry = expiry;
+    return encodeYarnApplicationTimeoutUpdates(timeouts);
   }
 
   private async getUserGroupsForAcl(user: string): Promise<readonly string[]> {
@@ -1696,10 +3235,22 @@ export class YarnResourceManagerServer {
     }
   }
 
-  private registerNodeManager(request: Uint8Array): Buffer {
+  private async registerNodeManager(request: Uint8Array): Promise<Buffer> {
     const registration = decodeNodeRegistration(request);
     const { nodeId, httpPort } = registration;
-    const reportedResource = registration.resource;
+    let nodesList: YarnNodesList;
+    let address: string;
+    do {
+      nodesList = this.#nodesList;
+      address = await nodesList.resolve(nodeId.host);
+    } while (nodesList !== this.#nodesList);
+    if (!nodesList.isValid(nodeId.host, address)) {
+      return encodeNodeRegistrationResponse({
+        action: YarnNodeAction.SHUTDOWN, diagnosticsMessage: 'NodeManager is excluded: ' + nodeIdKey(nodeId),
+      });
+    }
+    const dynamicResource = this.#dynamicNodeResources.get(nodeIdKey(nodeId));
+    const reportedResource = dynamicResource?.resource ?? registration.resource;
     if (reportedResource.memory < 0n || reportedResource.virtualCores < 0) {
       throw new IOException(`NodeManager ${nodeId.host}:${nodeId.port} reported a negative resource capability`);
     }
@@ -1725,11 +3276,12 @@ export class YarnResourceManagerServer {
     if (unknownResource !== undefined) {
       throw new IOException(`NodeManager ${nodeId.host}:${nodeId.port} reported unconfigured resource type ${unknownResource.name}`);
     }
+    const canonicalResource = this.normalizeNodeResourceUnits(reportedResource, nodeIdKey(nodeId));
     const resource = createYarnResource(
-      new Map(getYarnResourceTypes(this.#maximumCapability, reportedResource)
-        .map((name) => [name, getYarnResourceValue(reportedResource, name)])),
+      new Map(getYarnResourceTypes(this.#maximumCapability, canonicalResource)
+        .map((name) => [name, getYarnResourceValue(canonicalResource, name)])),
       this.#maximumCapability,
-      reportedResource,
+      canonicalResource,
     );
     const missingMinimum = getYarnCountableResourceTypes(this.#minimumCapability, resource)
       .find((name) => getYarnResourceValue(resource, name) < getYarnResourceValue(this.#minimumCapability, name));
@@ -1761,17 +3313,35 @@ export class YarnResourceManagerServer {
     toTimestamp(now);
     const rackName = this.#nodeRackResolver(nodeId).trim();
     if (rackName.length === 0) throw new IOException(`NodeManager ${nodeId.host}:${nodeId.port} has no rack name`);
-    const nodeAttributes = new Map(Object.entries(this.#nodeAttributesResolver(nodeId)));
+    const resolvedNodeAttributes = new Map(Object.entries(this.#nodeAttributesResolver(nodeId)));
+    let areNodeAttributesAcceptedByRM = false;
+    let nodeAttributeDiagnostics: string | undefined;
+    if (registration.nodeAttributes !== undefined) {
+      try {
+        this.updateReportedNodeAttributes(nodeId.host, registration.nodeAttributes);
+        areNodeAttributesAcceptedByRM = true;
+      } catch (error) {
+        nodeAttributeDiagnostics = error instanceof Error ? error.message : String(error);
+      }
+    }
+    const providedNodeAttributes = this.getProvidedNodeAttributes(nodeId.host, resolvedNodeAttributes);
+    const nodeAttributes = this.#nodeAttributesManager.getAttributes(nodeId.host, providedNodeAttributes);
+    const nodeKey = nodeIdKey(nodeId);
     const node: StoredNodeManager = {
       nodeId,
       httpPort,
-      memory: resource.memory,
-      virtualCores: resource.virtualCores,
       resources: resource,
+      resourceUpdatePending: false,
+      overcommitDeadline: undefined,
       rackName,
       nodeAttributes,
+      providedNodeAttributes,
+      resolvedNodeAttributes,
+      version: registration.version ?? '',
+      physicalResource: registration.physicalResource,
       nodeLabel: this.#nodeLabelManager.getNodeLabel(nodeId),
       lastHeartbeatAt: now,
+      lastHealthReportTime: registration.nodeStatus?.lastHealthReportTime ?? BigInt(now),
       lastResponseId: 0,
       lastHeartbeatResponse: encodeNodeHeartbeatResponse({
         action: YarnNodeAction.NORMAL,
@@ -1779,13 +3349,16 @@ export class YarnResourceManagerServer {
         nextHeartbeatIntervalMs: this.#nodeHeartbeatIntervalMs,
       }),
       containersToCleanup: new Map(),
+      runningApplications: new Set(this.#nodeManagers.get(nodeKey)?.runningApplications ?? []),
+      healthy: registration.healthy !== false,
+      decommissionStartedAt: undefined,
+      decommissionTimeoutSeconds: undefined,
       reservation: undefined,
       state: registration.healthy === false ? YarnNodeState.UNHEALTHY : YarnNodeState.RUNNING,
-      healthReport: '',
+      healthReport: registration.nodeStatus?.healthReport ?? '',
       containersUtilization: registration.nodeStatus?.containersUtilization,
       nodeUtilization: registration.nodeStatus?.nodeUtilization,
     };
-    const nodeKey = nodeIdKey(nodeId);
     const reportedContainerStatuses = registration.nodeStatus?.containersStatuses ?? [];
     const preservedContainerKeys = new Set<string>();
     for (const encodedStatus of reportedContainerStatuses) {
@@ -1807,8 +3380,12 @@ export class YarnResourceManagerServer {
       rmVersion: YARN_PROTOCOL_VERSION,
       containerTokenMasterKey: this.#containerTokenMasterKey,
       nmTokenMasterKey: this.#nmTokenMasterKey,
+      ...(dynamicResource === undefined ? {} : { resource }),
       ...(registration.nodeLabels === undefined ? {} : { areNodeLabelsAcceptedByRM }),
-      ...(nodeLabelDiagnostics === undefined ? {} : { diagnosticsMessage: nodeLabelDiagnostics }),
+      ...(registration.nodeAttributes === undefined ? {} : { areNodeAttributesAcceptedByRM }),
+      ...([nodeLabelDiagnostics, nodeAttributeDiagnostics].some((message) => message !== undefined)
+        ? { diagnosticsMessage: [nodeLabelDiagnostics, nodeAttributeDiagnostics].filter((message) => message !== undefined).join('\n') }
+        : {}),
     });
   }
 
@@ -1824,6 +3401,11 @@ export class YarnResourceManagerServer {
     }
     const now = this.#clock();
     toTimestamp(now);
+    if (node.state === YarnNodeState.DECOMMISSIONED) {
+      return encodeNodeHeartbeatResponse({
+        action: YarnNodeAction.SHUTDOWN, diagnosticsMessage: 'NodeManager was decommissioned: ' + key,
+      });
+    }
     if (BigInt(now) - BigInt(node.lastHeartbeatAt) >= this.#nodeLivenessExpiryMs) {
       node.state = YarnNodeState.LOST;
       this.#newlyRegisteredNodeLabels.delete(key);
@@ -1860,13 +3442,35 @@ export class YarnResourceManagerServer {
       }
     }
 
-    node.state = status.healthy ? YarnNodeState.RUNNING : YarnNodeState.UNHEALTHY;
+    let areNodeAttributesAcceptedByRM = false;
+    let nodeAttributeDiagnostics: string | undefined;
+    if (status.nodeAttributes !== undefined) {
+      try {
+        this.updateReportedNodeAttributes(status.nodeId.host, status.nodeAttributes);
+        areNodeAttributesAcceptedByRM = true;
+      } catch (error) {
+        nodeAttributeDiagnostics = error instanceof Error ? error.message : String(error);
+      }
+    }
+
+    node.healthy = status.healthy;
+    if (node.state !== YarnNodeState.DECOMMISSIONING) {
+      node.state = status.healthy ? YarnNodeState.RUNNING : YarnNodeState.UNHEALTHY;
+    }
     node.healthReport = status.healthReport ?? '';
+    node.lastHealthReportTime = status.lastHealthReportTime ?? BigInt(now);
     if (status.containersUtilization !== undefined) {
       node.containersUtilization = status.containersUtilization;
     }
     if (status.nodeUtilization !== undefined) node.nodeUtilization = status.nodeUtilization;
     this.processNodeContainerStatuses(key, status.containersStatuses ?? []);
+    if (node.state === YarnNodeState.DECOMMISSIONING && this.nodeReadyForDecommission(node, now)) {
+      this.decommissionNode(node, 'Graceful decommission completed');
+      return encodeNodeHeartbeatResponse({
+        action: YarnNodeAction.SHUTDOWN, diagnosticsMessage: 'NodeManager decommission completed: ' + key,
+      });
+    }
+    this.enforceNodeOvercommit(node);
     if (node.state === YarnNodeState.RUNNING && node.containersToCleanup.size === 0) {
       await this.scheduleNode(node);
     }
@@ -1874,8 +3478,11 @@ export class YarnResourceManagerServer {
       action: YarnNodeAction.NORMAL,
       responseId: nextNodeResponseId(node.lastResponseId),
       containersToCleanup: [...node.containersToCleanup.values()],
+      ...(node.resourceUpdatePending || this.#dynamicNodeResources.has(key) ? { resource: node.resources } : {}),
       nextHeartbeatIntervalMs: this.#nodeHeartbeatIntervalMs,
-      ...(nodeLabelDiagnostics === undefined ? {} : { diagnosticsMessage: nodeLabelDiagnostics }),
+      ...([nodeLabelDiagnostics, nodeAttributeDiagnostics].some((message) => message !== undefined)
+        ? { diagnosticsMessage: [nodeLabelDiagnostics, nodeAttributeDiagnostics].filter((message) => message !== undefined).join('\n') }
+        : {}),
       ...(status.lastKnownContainerTokenMasterKey?.keyId === this.#containerTokenMasterKey.keyId
         ? {}
         : { containerTokenMasterKey: this.#containerTokenMasterKey }),
@@ -1883,7 +3490,9 @@ export class YarnResourceManagerServer {
         ? {}
         : { nmTokenMasterKey: this.#nmTokenMasterKey }),
       ...(status.nodeLabels === undefined ? {} : { areNodeLabelsAcceptedByRM }),
+      ...(status.nodeAttributes === undefined ? {} : { areNodeAttributesAcceptedByRM }),
     });
+    node.resourceUpdatePending = false;
     node.containersToCleanup.clear();
     const responseId = nextNodeResponseId(node.lastResponseId);
     node.lastResponseId = responseId;
@@ -1935,6 +3544,10 @@ export class YarnResourceManagerServer {
     application.amHost = registration.host ?? defaultApplicationHost;
     application.amRpcPort = registration.rpcPort ?? -1;
     application.trackingUrl = registration.trackingUrl ?? defaultApplicationHost;
+    attempt.reportHost = application.amHost;
+    attempt.reportRpcPort = application.amRpcPort;
+    attempt.reportTrackingUrl = application.trackingUrl || defaultApplicationHost;
+    attempt.reportState = YarnApplicationAttemptState.RUNNING;
     if (application.launchTime === 0n) application.launchTime = launchTime;
     application.state = YarnApplicationState.RUNNING;
     attempt.registered = true;
@@ -1956,12 +3569,14 @@ export class YarnResourceManagerServer {
 
     return encodeRegisterApplicationMasterResponse({
       maximumCapability: this.#maximumCapability,
-      applicationAcls: [],
+      applicationAcls: application.applicationAcls,
       containersFromPreviousAttempts: transferredContainers.map((container) => container.protocolRecord),
       queue: application.queue,
       nmTokensFromPreviousAttempts: [...transferredNodeTokens.values()],
-      schedulerResourceTypes: [],
-      resourceTypes: [],
+      schedulerResourceTypes: this.#schedulerResourceTypes,
+      ...(this.#resourceProfiles.enabled
+        ? { resourceProfiles: encodeYarnResourceProfiles(this.#resourceProfiles.getProfiles()) } : {}),
+      resourceTypes: this.#resourceProfiles.types.map(encodeYarnResourceTypeInfo),
     });
   }
 
@@ -2006,6 +3621,7 @@ export class YarnResourceManagerServer {
         : progress;
     if (allocationRequest.trackingUrl !== undefined) {
       attempt.application.trackingUrl = allocationRequest.trackingUrl;
+      attempt.reportTrackingUrl = allocationRequest.trackingUrl || defaultApplicationHost;
     }
     for (const encodedRequest of asks) {
       this.updateResourceRequest(attempt, decodeResourceRequest(encodedRequest));
@@ -2025,6 +3641,7 @@ export class YarnResourceManagerServer {
       this.processPlacementProcessorSchedulingRequests(attempt);
     }
     const responseId = nextApplicationMasterResponseId(attempt.responseId);
+    const strictPreemptions = this.strictPreemptions(attempt);
     const response = encodeAllocateResponse({
       ...createEmptyAllocateResponse(responseId),
       allocatedContainers: [...attempt.newlyAllocatedContainers],
@@ -2033,6 +3650,7 @@ export class YarnResourceManagerServer {
       nmTokens: [...attempt.newlyAllocatedNmTokens],
       limit: this.getAvailableNodeResource(),
       numClusterNodes: this.getSchedulerNodeCount(),
+      ...(strictPreemptions.length === 0 ? {} : { preemptionMessage: encodeYarnStrictPreemptionMessage(strictPreemptions) }),
     });
     attempt.responseId = responseId;
     attempt.lastAllocateResponse = response;
@@ -2068,6 +3686,10 @@ export class YarnResourceManagerServer {
     application.finishTime = toTimestamp(this.#clock());
     application.state = applicationStateForFinalStatus(finalStatus);
     attempt.finished = true;
+    attempt.finishedAt = application.finishTime;
+    attempt.reportState = YarnApplicationAttemptState.FINISHED;
+    if (finish.diagnostics !== undefined) attempt.reportDiagnostics = finish.diagnostics;
+    if (finish.trackingUrl !== undefined) attempt.reportTrackingUrl = finish.trackingUrl || defaultApplicationHost;
     this.#activeAmrmTokenAttempts.delete(formatApplicationAttemptId(attempt.attemptId));
     this.releaseAttemptContainers(attempt, 'Application completed');
     this.#capacityScheduler.unregisterApplication(applicationIdKey(application.applicationId));
@@ -2627,11 +4249,17 @@ export class YarnResourceManagerServer {
       seenResourceNames.add(information.name);
     }
 
+    let canonicalResource: YarnResource;
+    try {
+      canonicalResource = normalizeYarnResourceUnits(resource, this.#maximumCapability);
+    } catch (error) {
+      throw new YarnInvalidResourceRequestError(error instanceof Error ? error.message : String(error));
+    }
     const requestedResource = createYarnResource(
-      new Map(getYarnResourceTypes(this.#maximumCapability, resource)
-        .map((name) => [name, getYarnResourceValue(resource, name)])),
+      new Map(getYarnResourceTypes(this.#maximumCapability, canonicalResource)
+        .map((name) => [name, getYarnResourceValue(canonicalResource, name)])),
       this.#maximumCapability,
-      resource,
+      canonicalResource,
     );
     const overMaximum = getYarnResourceTypes(this.#maximumCapability, requestedResource)
       .find((name) => getYarnResourceValue(requestedResource, name)
@@ -2650,16 +4278,6 @@ export class YarnResourceManagerServer {
     );
     const normalizedValues = new Map(getYarnResourceTypes(this.#maximumCapability, normalized)
       .map((name) => [name, getYarnResourceValue(normalized, name)]));
-    normalizedValues.set('memory-mb', normalizeResourceDimension(
-      getYarnResourceValue(requestedResource, 'memory-mb'),
-      this.#minimumCapability.memory,
-      this.#maximumCapability.memory,
-    ));
-    normalizedValues.set('vcores', normalizeResourceDimension(
-      BigInt(resource.virtualCores),
-      BigInt(this.#minimumCapability.virtualCores),
-      BigInt(this.#maximumCapability.virtualCores),
-    ));
     return createYarnResource(normalizedValues, this.#maximumCapability, requestedResource, normalized);
   }
 
@@ -2723,6 +4341,29 @@ export class YarnResourceManagerServer {
   private completeContainer(container: StoredContainer, encodedStatus: Buffer, scheduleCleanup = false): void {
     const key = containerIdKey(container.containerId);
     if (!this.#containers.delete(key)) return;
+    const now = toTimestamp(this.#clock());
+    this.#webSchedulerHealth.record('release', now, nodeIdKey(container.nodeId),
+      formatContainerId(container.containerId), container.attempt.application.queue, container.resource);
+    const elapsed = now - container.allocatedAt;
+    const status = decodeContainerStatus(encodedStatus);
+    const application = container.attempt.application;
+    if (status.exitStatus === YarnContainerExitStatus.PREEMPTED) {
+      application.preemptedResource = addYarnResources(application.preemptedResource, container.resource);
+      if (container.applicationMaster) application.numAMContainersPreempted++;
+      else application.numNonAMContainersPreempted++;
+      if (elapsed > 0n) {
+        for (const name of getYarnCountableResourceTypes(container.resource)) {
+          application.preemptedResourceMillis.set(name, (application.preemptedResourceMillis.get(name) ?? 0n)
+            + getYarnResourceValue(container.resource, name) * elapsed);
+        }
+      }
+    }
+    if (elapsed > 0n) {
+      const millis = container.attempt.application.resourceMillis;
+      for (const name of getYarnCountableResourceTypes(container.resource)) {
+        millis.set(name, (millis.get(name) ?? 0n) + getYarnResourceValue(container.resource, name) * elapsed);
+      }
+    }
     this.#allocationTags.remove(key);
     if (scheduleCleanup) {
       this.#nodeManagers.get(container.nodeKey)?.containersToCleanup.set(key, container.containerId);
@@ -2730,7 +4371,6 @@ export class YarnResourceManagerServer {
     if (!isFinalState(container.attempt.application.state)) {
       container.attempt.completedContainerStatuses.push(Buffer.from(encodedStatus));
       if (container.applicationMaster && !container.attempt.finished) {
-        const status = decodeContainerStatus(encodedStatus);
         const diagnostics = status.diagnostics?.trim()
           || `ApplicationMaster container ${containerIdKey(container.containerId)} completed with exit status `
             + `${status.exitStatus ?? 'unknown'}`;
@@ -2751,6 +4391,8 @@ export class YarnResourceManagerServer {
       || !uncountedApplicationMasterFailureExitStatuses.has(exitStatus);
     attempt.finished = true;
     attempt.finishedAt = finishedAt;
+    attempt.reportState = YarnApplicationAttemptState.FAILED;
+    attempt.reportDiagnostics = diagnostics;
     attempt.countsTowardAttemptLimit = countsTowardAttemptLimit;
     this.#activeAmrmTokenAttempts.delete(formatApplicationAttemptId(attempt.attemptId));
 
@@ -2774,6 +4416,8 @@ export class YarnResourceManagerServer {
       };
       application.currentApplicationAttemptId = nextAttemptId;
       application.applicationMasterContainerId = undefined;
+      application.applicationMasterNodeId = '';
+      application.applicationMasterNodeHttpAddress = '';
       application.amHost = defaultApplicationHost;
       application.amRpcPort = -1;
       application.trackingUrl = defaultApplicationHost;
@@ -2821,6 +4465,7 @@ export class YarnResourceManagerServer {
     for (const container of this.#containers.values()) {
       if (container.attempt === previousAttempt && !container.applicationMaster) {
         container.attempt = nextAttempt;
+        nextAttempt.schedulerRunning = true;
       }
     }
   }
@@ -2878,6 +4523,8 @@ export class YarnResourceManagerServer {
               defaultPartitionRequest:
                 applicationMaster.attempt.application.applicationMasterNodeLabelExpression.length === 0,
             };
+            this.#webSchedulerHealth.record('reservation', toTimestamp(this.#clock()), nodeIdKey(node.nodeId),
+              undefined, applicationMaster.attempt.application.queue, node.reservation.resource);
           }
           allocated = true;
           break;
@@ -3001,6 +4648,8 @@ export class YarnResourceManagerServer {
               ignorePartitionExclusivity,
               defaultPartitionRequest: request.defaultPartitionRequest,
             };
+            this.#webSchedulerHealth.record('reservation', toTimestamp(this.#clock()), nodeIdKey(node.nodeId),
+              undefined, attempt.application.queue, node.reservation.resource);
             attempt.reReservationCounts.set(request.request.priority, 0);
             attempt.missedNonPartitionedRequestOpportunities.set(request.request.priority, 0);
           }
@@ -3447,11 +5096,12 @@ export class YarnResourceManagerServer {
         );
         return;
       }
-      if (application.state === YarnApplicationState.KILLED) {
+      if (attempt.finished || application.state === YarnApplicationState.KILLED) {
         return;
       }
-      application.amHost = node.nodeId.host;
+      if (!attempt.registered) application.amHost = node.nodeId.host;
       const launchTime = toTimestamp(this.#clock());
+      if (!attempt.finished && !attempt.registered) attempt.reportState = YarnApplicationAttemptState.LAUNCHED;
       if (application.launchTime === 0n) application.launchTime = launchTime;
       attempt.lastHeartbeatAt = launchTime;
     } catch (error) {
@@ -3475,6 +5125,9 @@ export class YarnResourceManagerServer {
     };
     const application = attempt.application;
     const resource = application.applicationMasterResource;
+    const allocatedAt = toTimestamp(this.#clock());
+    attempt.reportState = YarnApplicationAttemptState.ALLOCATED;
+    attempt.masterContainer = { id: containerId, nodeId: node.nodeId, httpAddress: formatNodeHttpAddress(node.nodeId.host, node.httpPort) };
     const container: YarnContainer = {
       id: containerId,
       nodeId: node.nodeId,
@@ -3499,9 +5152,16 @@ export class YarnResourceManagerServer {
       protocolRecord: encodeContainer(container),
       allocationTags: [],
       applicationMaster: true,
+      allocatedAt,
       state: YarnContainerState.NEW,
     });
+    node.runningApplications.add(applicationIdKey(application.applicationId));
+    attempt.schedulerRunning = true;
+    this.#webSchedulerHealth.record('allocation', allocatedAt, nodeIdKey(node.nodeId),
+      formatContainerId(containerId), application.queue, resource);
     application.applicationMasterContainerId = containerId;
+    application.applicationMasterNodeId = nodeIdKey(node.nodeId);
+    application.applicationMasterNodeHttpAddress = formatNodeHttpAddress(node.nodeId.host, node.httpPort);
     return container;
   }
 
@@ -3612,10 +5272,15 @@ export class YarnResourceManagerServer {
       protocolRecord: Buffer.from(protocolRecord),
       allocationTags: [...allocationTags],
       applicationMaster: false,
+      allocatedAt: toTimestamp(this.#clock()),
       state: YarnContainerState.NEW,
     };
     const key = containerIdKey(containerId);
     this.#containers.set(key, stored);
+    node.runningApplications.add(applicationIdKey(attempt.application.applicationId));
+    attempt.schedulerRunning = true;
+    this.#webSchedulerHealth.record('allocation', stored.allocatedAt, nodeIdKey(node.nodeId),
+      formatContainerId(containerId), attempt.application.queue, stored.resource);
     if (allocationTags.length > 0) {
       this.#allocationTags.add(
         key,
@@ -3705,7 +5370,7 @@ export class YarnResourceManagerServer {
     if (queueComparison !== 0) return queueComparison;
 
     if (left.application.priority !== right.application.priority) {
-      return left.application.priority - right.application.priority;
+      return right.application.priority - left.application.priority;
     }
     if (left.application.submitTime < right.application.submitTime) return -1;
     if (left.application.submitTime > right.application.submitTime) return 1;
@@ -3897,14 +5562,14 @@ export class YarnResourceManagerServer {
       else if (node.state === YarnNodeState.SHUTDOWN) shutdownNodeManagers++;
     }
     const metrics = encodeClusterMetrics({
-      nodeManagers: this.#nodeManagers.size,
-      decommissionedNodeManagers,
-      activeNodeManagers,
-      lostNodeManagers,
-      unhealthyNodeManagers,
-      rebootedNodeManagers,
-      decommissioningNodeManagers,
-      shutdownNodeManagers,
+      numNodeManagers: this.#nodeManagers.size,
+      numDecommissionedNodeManagers: decommissionedNodeManagers,
+      numActiveNodeManagers: activeNodeManagers,
+      numLostNodeManagers: lostNodeManagers,
+      numUnhealthyNodeManagers: unhealthyNodeManagers,
+      numRebootedNodeManagers: rebootedNodeManagers,
+      numDecommissioningNodeManagers: decommissioningNodeManagers,
+      numShutdownNodeManagers: shutdownNodeManagers,
     });
     return new ProtobufWriter().writeMessage(1, metrics).toBuffer();
   }
@@ -3913,7 +5578,8 @@ export class YarnResourceManagerServer {
     const now = this.#clock();
     toTimestamp(now);
     for (const node of this.#nodeManagers.values()) {
-      if (node.state !== YarnNodeState.LOST
+      if (node.state !== YarnNodeState.LOST && node.state !== YarnNodeState.DECOMMISSIONED
+        && node.state !== YarnNodeState.SHUTDOWN
         && BigInt(now) - BigInt(node.lastHeartbeatAt) >= this.#nodeLivenessExpiryMs) {
         node.state = YarnNodeState.LOST;
         const nodeKey = nodeIdKey(node.nodeId);
@@ -3934,6 +5600,14 @@ export class YarnResourceManagerServer {
         `ApplicationMaster attempt ${formatApplicationAttemptId(attempt.attemptId)} `
           + `did not report within ${this.#applicationMasterLivenessExpiryMs} ms`,
       );
+    }
+  }
+
+  private expireApplicationTimeouts(): void {
+    const now = toTimestamp(this.#clock());
+    for (const application of this.#applications.values()) {
+      if (application.lifetimeExpiry === undefined || application.lifetimeExpiry > now || isFinalState(application.state)) continue;
+      this.killStoredApplication(application, 'Application is killed by ResourceManager as it has exceeded the lifetime period.');
     }
   }
 }
@@ -3992,6 +5666,14 @@ class YarnApplicationAttemptNotFoundError extends Error {
   }
 }
 
+class YarnContainerNotFoundError extends Error {
+  override readonly name = 'org.apache.hadoop.yarn.exceptions.ContainerNotFoundException';
+
+  constructor(containerId: YarnContainerId) {
+    super('Container with id ' + formatContainerId(containerId) + " doesn't exist in RM.");
+  }
+}
+
 class YarnApplicationMasterNotRegisteredError extends Error {
   override readonly name = 'org.apache.hadoop.yarn.exceptions.ApplicationMasterNotRegisteredException';
 }
@@ -4032,6 +5714,17 @@ function decodeApplicationIdRequest(bytes: Uint8Array, messageName: string): Yar
   return applicationId;
 }
 
+function decodeRequiredMessage<T>(bytes: Uint8Array, messageName: string, decode: (value: Uint8Array) => T): T {
+  const reader = new ProtobufReader(bytes);
+  let value: T | undefined;
+  for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+    if (field.fieldNumber === 1) value = decode(reader.readBytes(field));
+    else reader.skipField(field);
+  }
+  if (value === undefined) throw new IOException(messageName + ' is missing its required identifier');
+  return value;
+}
+
 function decodeSubmissionRequest(bytes: Uint8Array): YarnApplicationSubmissionContext {
   const reader = new ProtobufReader(bytes);
   let submission: YarnApplicationSubmissionContext | undefined;
@@ -4043,6 +5736,31 @@ function decodeSubmissionRequest(bytes: Uint8Array): YarnApplicationSubmissionCo
     throw new IOException('SubmitApplicationRequestProto is missing application_submission_context');
   }
   return submission;
+}
+
+function decodeApplicationAcls(bytes: Uint8Array): {
+  readonly records: readonly Buffer[]; readonly view: string; readonly modify: string;
+} {
+  const reader = new ProtobufReader(bytes);
+  const records: Buffer[] = [];
+  let view = ' ';
+  let modify = ' ';
+  for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+    if (field.fieldNumber !== 6) { reader.skipField(field); continue; }
+    const record = reader.readBytes(field);
+    records.push(record);
+    const acl = new ProtobufReader(record);
+    let accessType = 1;
+    let value = ' ';
+    for (let entry = acl.nextField(); entry !== null; entry = acl.nextField()) {
+      if (entry.fieldNumber === 1) accessType = acl.readEnum(entry);
+      else if (entry.fieldNumber === 2) value = acl.readString(entry);
+      else acl.skipField(entry);
+    }
+    if (accessType === 1) view = value;
+    else if (accessType === 2) modify = value;
+  }
+  return { records, view, modify };
 }
 
 function decodeKillRequest(bytes: Uint8Array): { readonly applicationId: YarnApplicationId; readonly diagnostics?: string } {
@@ -4106,6 +5824,17 @@ function toShortUserName(user: string): string {
   return user.split(/[\/@]/, 1)[0] ?? user;
 }
 
+function yarnRpcSecurityConfiguration(configuration: Configuration): Configuration {
+  const result = configuration.clone();
+  const prefix = 'yarn.resourcemanager.proxyuser.';
+  for (const entry of configuration) {
+    if (entry.name.startsWith(prefix)) {
+      result.set('hadoop.proxyuser.' + entry.name.slice(prefix.length), entry.value);
+    }
+  }
+  return result;
+}
+
 function queueIsWithin(queuePath: string, parentPath: string): boolean {
   return queuePath === parentPath || queuePath.startsWith(`${parentPath}.`);
 }
@@ -4120,12 +5849,6 @@ function nextNodeResponseId(responseId: number): number {
 
 function nextApplicationMasterResponseId(responseId: number): number {
   return (responseId + 1) & 0x7fffffff;
-}
-
-function normalizeResourceDimension(value: bigint, increment: bigint, maximum: bigint): bigint {
-  const requested = value < increment ? increment : value;
-  const rounded = ((requested + increment - 1n) / increment) * increment;
-  return rounded > maximum ? maximum : rounded;
 }
 
 function resourceRequestKey(priority: number, resourceName: string): string {

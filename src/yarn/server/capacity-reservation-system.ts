@@ -142,6 +142,33 @@ export class CapacityReservationSystem {
     }
   }
 
+  reconfigured(configuration: YarnConfiguration, capacityScheduler: CapacitySchedulerQueues): CapacityReservationSystem {
+    const replacement = new CapacityReservationSystem({
+      configuration,
+      capacityScheduler,
+      clusterTimestamp: this.#clusterTimestamp,
+      clock: this.#clock,
+      getClusterResources: this.#getClusterResources,
+      maximumAllocation: this.#maximumAllocation,
+      resourceCalculator: this.#resourceCalculator,
+      handleExpiredReservationQueue: this.#handleExpiredReservationQueue,
+    });
+    for (const [path, plan] of this.#plans) {
+      const updated = replacement.#plans.get(path);
+      if (updated === undefined) {
+        if (plan.reservations.size > 0) {
+          throw new CapacityReservationPlanningError(`Cannot remove reservation plan with active reservations: ${path}`);
+        }
+        continue;
+      }
+      for (const [key, reservation] of plan.reservations) {
+        updated.reservations.set(key, reservation);
+        replacement.#reservationPlans.set(key, path);
+      }
+    }
+    return replacement;
+  }
+
   get planFollowerStepMs(): bigint {
     return this.#stepMs;
   }
@@ -287,7 +314,7 @@ export class CapacityReservationSystem {
     }));
   }
 
-  synchronizePlanQueues(): void {
+  synchronizePlanQueues(handleExpiredQueue = this.#handleExpiredReservationQueue): void {
     const now = roundUp(BigInt(Math.floor(this.#clock())), this.#stepMs);
     for (const plan of this.#plans.values()) {
       const planResources = scaleResource(this.#getClusterResources(), plan.queue.absoluteCapacity);
@@ -308,7 +335,7 @@ export class CapacityReservationSystem {
       this.#capacityScheduler.setReservationQueueEntitlements(
         plan.queue.path,
         entitlements,
-        this.#handleExpiredReservationQueue,
+        handleExpiredQueue,
       );
       this.archiveCompletedReservations(plan, now);
     }

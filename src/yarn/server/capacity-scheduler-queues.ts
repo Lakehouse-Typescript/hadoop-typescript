@@ -80,7 +80,6 @@ interface DynamicQueueTemplate {
 
 interface ActiveQueueApplication {
   readonly queuePath: string;
-  readonly priority: number;
   readonly submitTime: bigint;
 }
 
@@ -126,6 +125,7 @@ export class CapacitySchedulerQueues {
   readonly #dynamicQueueStates = new Map<string, DynamicQueueState>();
   readonly #dynamicApplicationQueues = new Map<string, string>();
   readonly #root: CapacitySchedulerQueue;
+  #maximumApplicationPriority: number;
 
   constructor(
     configuration: YarnConfiguration,
@@ -133,6 +133,7 @@ export class CapacitySchedulerQueues {
   ) {
     this.#configuration = configuration;
     this.#resourceCalculator = resourceCalculator;
+    this.#maximumApplicationPriority = readMaximumApplicationPriority(configuration);
     const root = this.createQueue({
       name: rootPath,
       path: rootPath,
@@ -158,6 +159,45 @@ export class CapacitySchedulerQueues {
     this.#root = root;
     this.#queuesByPath.set(this.#root.path, this.#root);
     this.buildChildren(this.#root, configuration.getTrimmedStrings(`${propertyPrefix}root.queues`));
+  }
+
+  /** Builds a replacement from new settings while retaining live queue state. */
+  reconfigured(
+    configuration: YarnConfiguration,
+    applications: readonly { readonly queuePath: string; readonly applicationKey: string; readonly submitTime: bigint }[],
+  ): CapacitySchedulerQueues {
+    const replacement = new CapacitySchedulerQueues(configuration, this.#resourceCalculator);
+    replacement.#maximumApplicationPriority = this.#maximumApplicationPriority;
+    const dynamicQueues = [...this.#dynamicQueueStates.entries()]
+      .sort(([left], [right]) => pathDepth(left) - pathDepth(right));
+    for (const [path, state] of dynamicQueues) {
+      if (replacement.#queuesByPath.has(path)) continue;
+      const queue = this.#queuesByPath.get(path);
+      if (queue === undefined) continue;
+      if (state.mode === 'legacy') {
+        replacement.createAutoCreatedLeafQueue(path, true, state.lastSubmittedAt);
+      } else if (state.mode === 'flexible') {
+        replacement.createAutoCreatedQueuePath(path, true, state.lastSubmittedAt, queue.isParent);
+      } else if (queue.parentPath !== undefined && replacement.#queuesByPath.get(queue.parentPath)?.reservable) {
+        replacement.setReservationQueueEntitlement(
+          queue.parentPath, parseReservationId(queue.name), queue.capacity / 100, queue.maximumCapacity / 100,
+        );
+      }
+    }
+    for (const application of [...applications].sort((left, right) => (
+      left.submitTime < right.submitTime ? -1 : left.submitTime > right.submitTime ? 1 : 0
+    ))) {
+      const queue = replacement.#queuesByPath.get(application.queuePath);
+      if (queue === undefined || queue.isParent) {
+        throw new CapacitySchedulerQueueError(`Live applications require leaf queue ${application.queuePath}`);
+      }
+      replacement.registerApplication(application.queuePath, application.applicationKey, application.submitTime);
+    }
+    for (const [path, state] of dynamicQueues) {
+      const updated = replacement.#dynamicQueueStates.get(path);
+      if (updated !== undefined) updated.lastSubmittedAt = state.lastSubmittedAt;
+    }
+    return replacement;
   }
 
   resolve(queueName: string): CapacitySchedulerQueue {
@@ -448,6 +488,7 @@ export class CapacitySchedulerQueues {
     queuePath: string,
     allowCreate: boolean,
     now = Date.now(),
+    asParent = false,
   ): CapacitySchedulerQueue | undefined {
     const existing = this.#queuesByPath.get(queuePath);
     if (existing !== undefined) return existing;
@@ -493,7 +534,7 @@ export class CapacitySchedulerQueues {
     for (let index = firstMissingIndex; index < parts.length; index++) {
       if (!planningParent.isParent
         || !isFlexibleAutoCreationEnabled(planningParent, this.#dynamicQueueStates)) return undefined;
-      const isLeaf = index === parts.length - 1;
+      const isLeaf = index === parts.length - 1 && !asParent;
       if (planningParent.children.length >= planningParent.autoQueueCreationMaxQueues) return undefined;
       if (planningParent.children.some((child) => child.capacityMode !== 'weight')) return undefined;
       const path = parts.slice(0, index + 1).join('.');
@@ -587,7 +628,7 @@ export class CapacitySchedulerQueues {
     return created;
   }
 
-  registerApplication(queuePath: string, applicationKey: string, priority: number, submitTime: bigint): void {
+  registerApplication(queuePath: string, applicationKey: string, submitTime: bigint): void {
     const queue = this.#queuesByPath.get(queuePath);
     if (queue?.autoCreated !== true) return;
     const state = this.#dynamicQueueStates.get(queuePath);
@@ -600,7 +641,7 @@ export class CapacitySchedulerQueues {
     const parentState = this.#dynamicQueueParents.get(queue.parentPath);
     if (parentState === undefined) return;
 
-    parentState.applications.set(applicationKey, { queuePath, priority, submitTime });
+    parentState.applications.set(applicationKey, { queuePath, submitTime });
     this.#dynamicApplicationParents.set(applicationKey, queue.parentPath);
     this.updateDynamicQueueCapacities(parentState);
   }
@@ -650,6 +691,81 @@ export class CapacitySchedulerQueues {
     return matches.length === 1 ? matches[0] : undefined;
   }
 
+  getRootQueue(): CapacitySchedulerQueue {
+    return this.#root;
+  }
+
+  getQueuePropertyKey(queue: CapacitySchedulerQueue, property: string): string {
+    const direct = propertyPrefix + queue.path + '.' + property;
+    if (this.#configuration.get(direct) !== undefined || !queue.autoCreated || queue.parentPath === undefined) return direct;
+    const parent = this.#queuesByPath.get(queue.parentPath);
+    if (parent === undefined) return direct;
+    const mode = this.#dynamicQueueStates.get(queue.path)?.mode;
+    const templates = mode === 'legacy' ? [propertyPrefix + parent.path + '.leaf-queue-template.' + property]
+      : mode === 'flexible' ? [
+        ...getTemplateQueuePaths(parent.path, parent.maximumAutoCreatedQueueDepth).map((path) =>
+          propertyPrefix + path + '.auto-queue-creation-v2.' + (queue.isParent ? 'parent' : 'leaf') + '-template.' + property),
+        ...getTemplateQueuePaths(parent.path, parent.maximumAutoCreatedQueueDepth).map((path) =>
+          propertyPrefix + path + '.auto-queue-creation-v2.template.' + property),
+      ] : [];
+    return templates.find((key) => this.#configuration.get(key) !== undefined) ?? direct;
+  }
+
+  getApplicationLifetimeLimits(queuePath: string): { readonly maximum: bigint; readonly defaultLifetime: bigint } {
+    const ancestors = this.ancestors(queuePath).reverse();
+    let maximum = -1n, defaultLifetime = -1n, defaultSpecified = false;
+    for (const [index, queue] of ancestors.entries()) {
+      const configuredMaximum = this.#configuration.getLong(this.getQueuePropertyKey(queue, 'maximum-application-lifetime'), -1n);
+      const configuredDefault = this.#configuration.getLong(this.getQueuePropertyKey(queue, 'default-application-lifetime'), -1n);
+      if (index === 0) {
+        maximum = configuredMaximum;
+        defaultLifetime = configuredDefault;
+        defaultSpecified = configuredDefault >= 0n;
+        continue;
+      }
+      if (configuredMaximum >= 0n) maximum = configuredMaximum;
+      const specifiedHere = configuredDefault >= 0n;
+      defaultLifetime = specifiedHere ? configuredDefault
+        : defaultSpecified ? (defaultLifetime < maximum ? defaultLifetime : maximum) : maximum;
+      if (maximum > 0n && defaultLifetime > maximum) {
+        throw new ConfigurationError('Default application lifetime exceeds the maximum for ' + queue.path);
+      }
+      if (defaultLifetime <= 0n) defaultLifetime = maximum;
+      defaultSpecified ||= specifiedHere;
+    }
+    return { maximum, defaultLifetime };
+  }
+
+  getQueueCreationMethod(queue: CapacitySchedulerQueue): 'static' | 'dynamicLegacy' | 'dynamicFlexible' {
+    const mode = this.#dynamicQueueStates.get(queue.path)?.mode;
+    if (mode === 'legacy') return 'dynamicLegacy';
+    if (mode === 'flexible') return 'dynamicFlexible';
+    return 'static';
+  }
+
+  getPartitionCapacities(queue: CapacitySchedulerQueue, partition: string): {
+    readonly capacity: number; readonly maximumCapacity: number;
+    readonly absoluteCapacity: number; readonly absoluteMaximumCapacity: number;
+    readonly weight: number; readonly normalizedWeight: number;
+  } {
+    if (partition.length === 0 || queue.path === rootPath) {
+      return {
+        capacity: queue.capacity, maximumCapacity: queue.maximumCapacity,
+        absoluteCapacity: queue.absoluteCapacity, absoluteMaximumCapacity: queue.absoluteMaximumCapacity,
+        weight: queue.capacityMode === 'weight' ? queue.configuredCapacity : -1,
+        normalizedWeight: queue.capacityMode === 'weight' ? queue.capacity / 100 : 0,
+      };
+    }
+    const absolute = this.getNodeLabelPartitionCapacity(queue.path, partition);
+    const prefix = propertyPrefix + queue.path + '.accessible-node-labels.' + partition + '.';
+    const maximum = readCapacity(this.#configuration, prefix + 'maximum-capacity', 100, true);
+    return {
+      capacity: readCapacity(this.#configuration, prefix + 'capacity', 0),
+      maximumCapacity: maximum === -1 ? 100 : maximum,
+      ...absolute, weight: -1, normalizedWeight: 0,
+    };
+  }
+
   getReservableQueues(): readonly CapacitySchedulerQueue[] {
     return [...this.#queuesByPath.values()].filter((queue) => queue.reservable);
   }
@@ -664,6 +780,29 @@ export class CapacitySchedulerQueues {
     if (!this.#configuration.getBoolean('yarn.acl.enable', false)) return true;
     const aclProperty = access === 'submit' ? 'aclSubmitApplications' : 'aclAdministerQueue';
     return this.ancestors(queuePath).some((queue) => aclAllows(queue[aclProperty], user, groups, realUser));
+  }
+
+  refreshClusterMaxPriority(configuration: YarnConfiguration = this.#configuration.reloaded()): void {
+    this.#maximumApplicationPriority = readMaximumApplicationPriority(configuration);
+  }
+
+  resolveApplicationPriority(
+    queuePath: string, requested: number | undefined, user: string, groups: readonly string[], realUser?: string,
+  ): number | undefined {
+    const maximum = this.#maximumApplicationPriority;
+    if (requested !== undefined && (!Number.isInteger(requested) || requested < -0x80000000 || requested > 0x7fffffff)) {
+      throw new CapacitySchedulerQueueError('Invalid application priority');
+    }
+    const prefix = propertyPrefix + queuePath + '.';
+    const queueDefault = this.#configuration.getInt(prefix + 'default-application-priority', 0);
+    const configured = this.#configuration.getTrimmed(prefix + 'acl_application_max_priority', '*');
+    const rules = this.#configuration.getBoolean('yarn.acl.enable', false)
+      ? parseApplicationPriorityAcls(configured, maximum) : [];
+    const matching = rules.filter((rule) => aclAllows(rule.acl, user, groups, realUser));
+    const defaultRule = matching.at(-1);
+    const priority = Math.min(requested ?? defaultRule?.defaultPriority ?? queueDefault, maximum);
+    if (rules.length > 0 && !matching.some((rule) => priority <= rule.maximum)) return undefined;
+    return priority;
   }
 
   isReservationAccessAllowed(
@@ -1031,6 +1170,7 @@ export class CapacitySchedulerQueues {
       }
       seenNames.add(name);
       const path = `${parent.path}.${name}`;
+      const childQueueNames = this.#configuration.getTrimmedStrings(`${propertyPrefix}${path}.queues`);
       const defaultCapacity = parent.path === rootPath && names.length === 1 && name === 'default' ? 100 : 0;
       const capacityConfiguration = readCapacityConfiguration(
         this.#configuration,
@@ -1087,7 +1227,7 @@ export class CapacitySchedulerQueues {
         `${propertyPrefix}${path}.auto-queue-creation-v2.enabled`,
         false,
       );
-      if (autoCreateChildQueue && (parent.path === rootPath || names.length > 0)) {
+      if (autoCreateChildQueue && childQueueNames.length > 0) {
         throw new ConfigurationError(
           `CapacityScheduler auto-created leaf queue parent ${path} cannot have configured child queues`,
         );
@@ -1123,7 +1263,7 @@ export class CapacitySchedulerQueues {
           flexibleQueueCreation,
         ),
         maximumAutoCreatedQueueDepth: readMaximumAutoCreatedQueueDepth(this.#configuration, path),
-        isParent: reservable || configuredNames.length > 0 || autoCreateChildQueue || flexibleQueueCreation,
+        isParent: reservable || childQueueNames.length > 0 || autoCreateChildQueue || flexibleQueueCreation,
         autoCreated: false,
       });
       parent.children.push(queue);
@@ -1138,7 +1278,7 @@ export class CapacitySchedulerQueues {
           applications: new Map(),
         });
       }
-      this.buildChildren(queue, this.#configuration.getTrimmedStrings(`${propertyPrefix}${path}.queues`));
+      this.buildChildren(queue, childQueueNames);
     }
 
     if (parent.children.length > 0) this.validateSiblingCapacities(parent);
@@ -1507,15 +1647,13 @@ export class CapacitySchedulerQueues {
     for (const application of parentState.applications.values()) {
       const current = priorityByQueue.get(application.queuePath);
       if (current === undefined
-        || application.priority < current.priority
-        || application.priority === current.priority && application.submitTime < current.submitTime) {
+        || application.submitTime < current.submitTime) {
         priorityByQueue.set(application.queuePath, application);
       }
     }
 
     const activeQueues = [...priorityByQueue.entries()]
       .sort((left, right) => {
-        if (left[1].priority !== right[1].priority) return left[1].priority - right[1].priority;
         if (left[1].submitTime !== right[1].submitTime) return left[1].submitTime < right[1].submitTime ? -1 : 1;
         return left[0].localeCompare(right[0]);
       });
@@ -1644,7 +1782,7 @@ function readMaximumAutoCreatedQueueDepth(
   return value;
 }
 
-function getTemplateQueuePaths(parentPath: string, maximumDepth: number): string[] {
+export function getTemplateQueuePaths(parentPath: string, maximumDepth: number): string[] {
   const parts = parentPath.split('.');
   const paths = [parentPath];
   const wildcardParts = [...parts];
@@ -1704,6 +1842,48 @@ function readDefaultNodeLabelExpression(
     : parent.accessibleNodeLabels.every((label) => accessibleNodeLabels.includes('*')
       || accessibleNodeLabels.includes(label));
   return parentLabelsAreAccessible ? parent.defaultNodeLabelExpression : '';
+}
+
+function readMaximumApplicationPriority(configuration: YarnConfiguration): number {
+  const maximum = configuration.getInt('yarn.cluster.max-application-priority', 0);
+  if (maximum < 0) throw new ConfigurationError('Maximum application priority must be non-negative');
+  return maximum;
+}
+
+function parseApplicationPriorityAcls(
+  value: string, clusterMaximum: number,
+): { readonly acl: string; readonly maximum: number; readonly defaultPriority: number }[] {
+  if (value === '*' || value.length === 0) return [];
+  const rules: { acl: string; maximum: number; defaultPriority: number }[] = [];
+  for (const match of value.matchAll(/\[([^\]]+)\]/g)) {
+    const fields = new Map<string, string>();
+    for (const token of match[1]!.trim().split(/\s+/u)) {
+      const separator = token.indexOf('=');
+      if (separator < 1) throw new ConfigurationError('Invalid application priority ACL');
+      const key = token.slice(0, separator).toLowerCase();
+      if (!['user', 'group', 'max_priority', 'default_priority'].includes(key) || fields.has(key)) {
+        throw new ConfigurationError('Invalid application priority ACL');
+      }
+      fields.set(key, token.slice(separator + 1));
+    }
+    const integer = (key: string, fallback?: number): number => {
+      const raw = fields.get(key);
+      if (raw === undefined && fallback !== undefined) return fallback;
+      if (raw === undefined || !/^-?\d{1,10}$/.test(raw)) throw new ConfigurationError('Invalid application priority ACL');
+      const parsed = Number(raw);
+      if (parsed < -0x80000000 || parsed > 0x7fffffff) throw new ConfigurationError('Invalid application priority ACL');
+      return parsed;
+    };
+    const users = fields.get('user') ?? '';
+    const groups = fields.get('group') ?? '';
+    rules.push({
+      acl: users === '*' || groups === '*' ? '*' : users + ' ' + groups,
+      maximum: Math.min(integer('max_priority'), clusterMaximum),
+      defaultPriority: Math.max(0, integer('default_priority', 0)),
+    });
+  }
+  if (rules.length === 0) throw new ConfigurationError('Invalid application priority ACL');
+  return rules.sort((left, right) => right.maximum - left.maximum);
 }
 
 function aclAllows(acl: string, user: string, groups: readonly string[], realUser?: string): boolean {

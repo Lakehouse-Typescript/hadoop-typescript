@@ -323,7 +323,9 @@ function nodeAttributeConstraintMatches(
   }
   const requestedValue = target.targetValues[0];
   if (requestedValue === undefined) return true;
-  const actualValue = target.targetKey === undefined ? undefined : context.nodeAttributes.get(target.targetKey);
+  const key = target.targetKey;
+  const actualValue = key === undefined ? undefined : context.nodeAttributes.get(key)
+    ?? (key.startsWith('rm.yarn.io/') ? context.nodeAttributes.get(key.slice('rm.yarn.io/'.length)) : undefined);
   const operator = constraint.attributeOpCode ?? YarnNodeAttributeOpCode.NO_OP;
   if (operator === YarnNodeAttributeOpCode.EQ) return actualValue === requestedValue;
   if (operator === YarnNodeAttributeOpCode.NE) return actualValue !== requestedValue;

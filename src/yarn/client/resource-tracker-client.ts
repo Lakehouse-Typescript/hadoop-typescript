@@ -1,11 +1,7 @@
 import { YarnConfiguration } from '../../common/config/index.js';
 import { ProtobufWriter } from '../../common/io/index.js';
-import {
-  HadoopRpcClient,
-  type HadoopRpcClientOptions,
-  type RpcCallOptions,
-} from '../../common/ipc/index.js';
-import { parseYarnRpcAddress } from '../address.js';
+import { type HadoopRpcClientOptions, type RpcCallOptions } from '../../common/ipc/index.js';
+import { YarnResourceManagerRpcClient } from './resource-manager-rpc-client.js';
 import {
   RESOURCE_TRACKER_PROTOCOL_NAME,
   RESOURCE_TRACKER_PROTOCOL_VERSION,
@@ -31,9 +27,9 @@ export interface YarnResourceTrackerClientOptions extends Omit<HadoopRpcClientOp
 
 /** NodeManager-facing client for the ResourceManager ResourceTracker protocol. */
 export class YarnResourceTrackerClient {
-  readonly #rpc: HadoopRpcClient;
+  readonly #rpc: YarnResourceManagerRpcClient;
 
-  private constructor(rpc: HadoopRpcClient) {
+  private constructor(rpc: YarnResourceManagerRpcClient) {
     this.#rpc = rpc;
   }
 
@@ -44,14 +40,13 @@ export class YarnResourceTrackerClient {
       configuration = new YarnConfiguration(),
       ...rpcOptions
     } = options;
-    const address = parseYarnRpcAddress(configuration.getTrimmed(
-      'yarn.resourcemanager.resource-tracker.address',
-      defaultResourceTrackerAddress,
-    ));
-    const rpc = await HadoopRpcClient.connect({
+    const rpc = await YarnResourceManagerRpcClient.connect({
       ...rpcOptions,
-      host: host ?? address.host,
-      port: port ?? address.port,
+      configuration,
+      ...(host === undefined ? {} : { host }),
+      ...(port === undefined ? {} : { port }),
+      addressKey: 'yarn.resourcemanager.resource-tracker.address',
+      defaultAddress: defaultResourceTrackerAddress,
       protocolName: RESOURCE_TRACKER_PROTOCOL_NAME,
     });
     return new YarnResourceTrackerClient(rpc);

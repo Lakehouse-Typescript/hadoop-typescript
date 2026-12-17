@@ -6,6 +6,7 @@ export const DOMINANT_YARN_RESOURCE_CALCULATOR_CLASS =
   'org.apache.hadoop.yarn.util.resource.DominantResourceCalculator';
 export const YARN_MEMORY_RESOURCE_NAME = 'memory-mb';
 export const YARN_VCORES_RESOURCE_NAME = 'vcores';
+export const YARN_EXTERNAL_VOLUME_RESOURCE_TAG = 'system:csi-volume';
 
 /** TypeScript form of Hadoop's resource-comparison and normalization contract. */
 export interface YarnResourceCalculator {
@@ -77,9 +78,14 @@ export function getYarnResourceTypes(...resources: readonly YarnResource[]): str
 
 export function getYarnCountableResourceTypes(...resources: readonly YarnResource[]): string[] {
   const names = new Set([YARN_MEMORY_RESOURCE_NAME, YARN_VCORES_RESOURCE_NAME]);
+  const seen = new Set(names);
   for (const resource of resources) {
     for (const information of resource.resourceValueMap ?? []) {
-      if (information.type !== 1) names.add(information.name);
+      if (seen.has(information.name)) continue;
+      seen.add(information.name);
+      if (information.type !== 1 && !information.tags?.includes(YARN_EXTERNAL_VOLUME_RESOURCE_TAG)) {
+        names.add(information.name);
+      }
     }
   }
   return [...names];
@@ -222,18 +228,17 @@ export class DefaultYarnResourceCalculator implements YarnResourceCalculator {
 
   normalize(resource: YarnResource, minimumResource: YarnResource,
     maximumResource: YarnResource, stepFactor: YarnResource): YarnResource {
-    const memory = clampRoundUp(resource.memory, minimumResource.memory, maximumResource.memory, stepFactor.memory);
-    return updateResourceValues(resource, new Map([[YARN_MEMORY_RESOURCE_NAME, memory]]));
+    const step = stepFactor.memory === 0n ? minimumResource.memory : stepFactor.memory;
+    const memory = clampRoundUp(resource.memory, minimumResource.memory, maximumResource.memory, step);
+    return defaultCalculatorResource(memory, resource, minimumResource, maximumResource, stepFactor);
   }
 
   roundUp(resource: YarnResource, stepFactor: YarnResource): YarnResource {
-    return updateResourceValues(resource, new Map([[YARN_MEMORY_RESOURCE_NAME,
-      roundUpBigInt(resource.memory, stepFactor.memory)]]));
+    return defaultCalculatorResource(roundUpBigInt(resource.memory, stepFactor.memory), resource, stepFactor);
   }
 
   roundDown(resource: YarnResource, stepFactor: YarnResource): YarnResource {
-    return updateResourceValues(resource, new Map([[YARN_MEMORY_RESOURCE_NAME,
-      roundDownBigInt(resource.memory, stepFactor.memory)]]));
+    return defaultCalculatorResource(roundDownBigInt(resource.memory, stepFactor.memory), resource, stepFactor);
   }
 
   divide(_clusterResource: YarnResource, numerator: YarnResource, denominator: YarnResource): number {
@@ -253,8 +258,7 @@ export class DefaultYarnResourceCalculator implements YarnResourceCalculator {
   }
 
   divideAndCeil(resource: YarnResource, denominator: number): YarnResource {
-    return updateResourceValues(resource, new Map([[YARN_MEMORY_RESOURCE_NAME,
-      divideAndCeilBigInt(resource.memory, denominator)]]));
+    return defaultCalculatorResource(divideAndCeilBigInt(resource.memory, denominator), resource);
   }
 
   fitsIn(smaller: YarnResource, bigger: YarnResource): boolean {
@@ -421,7 +425,9 @@ function combineYarnResources(resources: readonly YarnResource[], combine: (left
   const names = getYarnResourceTypes(...resources);
   const values = new Map<string, bigint>();
   for (const name of names) {
-    values.set(name, resources.reduce((total, resource) => combine(total, getYarnResourceValue(resource, name)), 0n));
+    const first = resources[0];
+    values.set(name, first === undefined ? 0n : resources.slice(1)
+      .reduce((total, resource) => combine(total, getYarnResourceValue(resource, name)), getYarnResourceValue(first, name)));
   }
   return createYarnResource(values, ...resources);
 }
@@ -441,12 +447,19 @@ function updateResourceValues(resource: YarnResource, updates: ReadonlyMap<strin
 function normalizeMemoryProduct(resource: YarnResource, factor: number, stepFactor: YarnResource, up: boolean): YarnResource {
   if (!Number.isFinite(factor) || factor < 0) throw new RangeError('YARN resource multiplier must be finite and non-negative');
   const product = BigInt(up
-    ? Math.ceil(Number(resource.memory) * factor)
+    ? Math.floor(Number(resource.memory) * factor + 0.5)
     : Math.floor(Number(resource.memory) * factor));
   const memory = stepFactor.memory === 0n
     ? product
     : up ? roundUpBigInt(product, stepFactor.memory) : roundDownBigInt(product, stepFactor.memory);
-  return updateResourceValues(resource, new Map([[YARN_MEMORY_RESOURCE_NAME, memory]]));
+  return defaultCalculatorResource(memory, resource, stepFactor);
+}
+
+function defaultCalculatorResource(memory: bigint, ...sources: readonly YarnResource[]): YarnResource {
+  const values = new Map(getYarnResourceTypes(...sources).map((name) => [name, 0n]));
+  values.set(YARN_MEMORY_RESOURCE_NAME, memory);
+  values.set(YARN_VCORES_RESOURCE_NAME, memory > 0n ? 1n : 0n);
+  return createYarnResource(values, ...sources);
 }
 
 function clampRoundUp(value: bigint, minimum: bigint, maximumValue: bigint, step: bigint): bigint {

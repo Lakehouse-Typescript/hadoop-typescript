@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict';
+import { userInfo } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
+import { test } from 'vitest';
+import { YarnConfiguration } from '../src/common/config/index.js';
+import {
+  YarnApplicationMasterClient,
+  YarnApplicationState,
+  YarnClient,
+  YarnFinalApplicationStatus,
+  YarnNodeManagerServer,
+  YarnResourceManagerServer,
+} from '../src/yarn/index.js';
+import { getYarnAMRMTokenFromCredentials } from '../src/yarn/protocol/amrm-token.js';
+import { encodeYarnContainerLaunchContext } from '../src/yarn/protocol/container-management-protocol.js';
+import { decodeContainer, encodeResourceRequest } from '../src/yarn/protocol/scheduling-protocol.js';
+
+test('Managed YARN applications launch and allocate containers', async () => {
+  const configuration = new YarnConfiguration();
+  configuration.set('yarn.resourcemanager.nodemanagers.heartbeat-interval-ms', '60000');
+  const rm = new YarnResourceManagerServer({
+    host: '127.0.0.1',
+    port: 0,
+    resourceTrackerPort: 0,
+    schedulerPort: 0,
+    adminPort: 0,
+    webappPort: 0,
+    configuration,
+  });
+  let nm, client, am, launched;
+  try {
+    await rm.listen();
+    configuration.set('yarn.resourcemanager.resource-tracker.address', '127.0.0.1:' + rm.getResourceTrackerAddress().port);
+    nm = new YarnNodeManagerServer({
+      host: '127.0.0.1',
+      port: 0,
+      nodeHost: '127.0.0.1',
+      resource: { memory: 8192n, virtualCores: 8 },
+      configuration,
+      containerExecutor: {
+        startContainer(input) {
+          launched = input;
+          let complete;
+          const completion = new Promise((resolve) => { complete = resolve; });
+          return { completion, stop() { complete({ exitStatus: 0 }); } };
+        },
+      },
+    });
+    await nm.listen();
+    client = await YarnClient.connect({
+      host: '127.0.0.1',
+      port: rm.getAddress().port,
+      configuration,
+      userInfo: { effectiveUser: userInfo().username },
+    });
+    const { applicationId } = await client.getNewApplication();
+    await client.submitApplication({
+      applicationId,
+      applicationName: 'managed-smoke',
+      resource: { memory: 1024n, virtualCores: 1 },
+      applicationMasterContainerSpec: encodeYarnContainerLaunchContext({ commands: ['example'] }),
+    });
+    for (let i = 0; i < 15 && !launched; i++) {
+      await nm.heartbeat();
+      await delay(20);
+    }
+    assert.ok(launched);
+    const token = getYarnAMRMTokenFromCredentials(launched.launchContextSpec.tokens);
+    assert.ok(token);
+    am = await YarnApplicationMasterClient.connect({
+      host: '127.0.0.1',
+      port: rm.getApplicationMasterAddress().port,
+      configuration,
+      token,
+    });
+    assert.ok((await am.registerApplicationMaster({ host: '127.0.0.1', rpcPort: 12345 })).maximumCapability);
+    const ask = encodeResourceRequest({
+      priority: 1,
+      resourceName: '*',
+      capability: { memory: 1024n, virtualCores: 1 },
+      numContainers: 1,
+      relaxLocality: true,
+      allocationRequestId: 0n,
+    });
+    let allocation = await am.allocate({ responseId: 0, asks: [ask] });
+    for (let i = 0; i < 15 && !allocation.allocatedContainers.length; i++) {
+      await nm.heartbeat();
+      await delay(20);
+      allocation = await am.allocate({ responseId: allocation.responseId });
+    }
+    assert.equal(allocation.allocatedContainers.length, 1);
+    assert.equal(decodeContainer(allocation.allocatedContainers[0]).resource.memory, 1024n);
+    assert.equal((await client.getApplicationReport(applicationId)).state, YarnApplicationState.RUNNING);
+    await am.finishApplicationMaster({ finalStatus: YarnFinalApplicationStatus.SUCCEEDED });
+    assert.equal((await client.getApplicationReport(applicationId)).finalStatus, YarnFinalApplicationStatus.SUCCEEDED);
+  } finally {
+    am?.close();
+    client?.close();
+    await nm?.close();
+    await rm.close();
+  }
+});

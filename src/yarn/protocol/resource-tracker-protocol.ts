@@ -10,6 +10,7 @@ import {
   encodeNodeLabelsProto,
   type YarnNodeLabel,
 } from './node-label-record.js';
+import { decodeYarnNodeAttributes, encodeYarnNodeAttributes, type YarnNodeAttribute } from './node-attribute-record.js';
 
 export const RESOURCE_TRACKER_PROTOCOL_NAME = 'org.apache.hadoop.yarn.server.api.ResourceTrackerPB';
 export const RESOURCE_TRACKER_PROTOCOL_VERSION = 1n;
@@ -66,6 +67,7 @@ export interface YarnNodeStatus {
   readonly lastKnownContainerTokenMasterKey?: YarnMasterKey;
   readonly lastKnownNmTokenMasterKey?: YarnMasterKey;
   readonly nodeLabels?: readonly YarnNodeLabel[];
+  readonly nodeAttributes?: readonly YarnNodeAttribute[];
 }
 
 export interface YarnNodeRegistration {
@@ -75,6 +77,7 @@ export interface YarnNodeRegistration {
   readonly physicalResource?: YarnResource;
   readonly version?: string;
   readonly nodeLabels?: readonly YarnNodeLabel[];
+  readonly nodeAttributes?: readonly YarnNodeAttribute[];
   readonly nodeStatus?: YarnNodeStatus;
 }
 
@@ -87,17 +90,20 @@ export interface YarnNodeRegistrationResponse {
   readonly containerTokenMasterKey?: YarnMasterKey;
   readonly nmTokenMasterKey?: YarnMasterKey;
   readonly areNodeLabelsAcceptedByRM?: boolean;
+  readonly areNodeAttributesAcceptedByRM?: boolean;
 }
 
 export interface YarnNodeHeartbeatResponse {
   readonly action: YarnNodeAction;
   readonly responseId?: number;
   readonly containersToCleanup?: readonly YarnContainerId[];
+  readonly resource?: YarnResource;
   readonly nextHeartbeatIntervalMs?: bigint;
   readonly diagnosticsMessage?: string;
   readonly containerTokenMasterKey?: YarnMasterKey;
   readonly nmTokenMasterKey?: YarnMasterKey;
   readonly areNodeLabelsAcceptedByRM?: boolean;
+  readonly areNodeAttributesAcceptedByRM?: boolean;
 }
 
 export function encodeNodeId(nodeId: YarnNodeId): Buffer {
@@ -194,6 +200,7 @@ export function encodeNodeRegistration(registration: YarnNodeRegistration): Buff
   writer.writeString(5, registration.version ?? YARN_PROTOCOL_VERSION);
   if (registration.physicalResource !== undefined) writer.writeMessage(9, encodeResource(registration.physicalResource));
   if (registration.nodeLabels !== undefined) writer.writeMessage(8, encodeNodeLabelsProto(registration.nodeLabels));
+  if (registration.nodeAttributes !== undefined) writer.writeMessage(11, encodeYarnNodeAttributes(registration.nodeAttributes));
   if (registration.nodeStatus !== undefined) writer.writeMessage(12, encodeNodeStatus(registration.nodeStatus));
   return writer.toBuffer();
 }
@@ -207,6 +214,7 @@ export function decodeNodeRegistration(bytes: Uint8Array): YarnNodeRegistration 
   let version: string | undefined;
   let healthy: boolean | undefined;
   let nodeLabels: YarnNodeLabel[] | undefined;
+  let nodeAttributes: YarnNodeAttribute[] | undefined;
   let nodeStatus: YarnNodeStatus | undefined;
   for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
     if (field.fieldNumber === 1) nodeId = decodeNodeId(reader.readBytes(field));
@@ -215,6 +223,7 @@ export function decodeNodeRegistration(bytes: Uint8Array): YarnNodeRegistration 
     else if (field.fieldNumber === 5) version = reader.readString(field);
     else if (field.fieldNumber === 8) nodeLabels = decodeNodeLabelsProto(reader.readBytes(field));
     else if (field.fieldNumber === 9) physicalResource = decodeResource(reader.readBytes(field));
+    else if (field.fieldNumber === 11) nodeAttributes = decodeYarnNodeAttributes(reader.readBytes(field));
     else if (field.fieldNumber === 12) {
       nodeStatus = decodeNodeStatus(reader.readBytes(field));
       healthy = nodeStatus.healthy;
@@ -237,6 +246,7 @@ export function decodeNodeRegistration(bytes: Uint8Array): YarnNodeRegistration 
     ...(version === undefined ? {} : { version }),
     ...(healthy === undefined ? {} : { healthy }),
     ...(nodeLabels === undefined ? {} : { nodeLabels }),
+    ...(nodeAttributes === undefined ? {} : { nodeAttributes }),
     ...(nodeStatus === undefined ? {} : { nodeStatus }),
   };
 }
@@ -256,6 +266,7 @@ export function encodeNodeRegistrationResponse(response: YarnNodeRegistrationRes
     writer.writeBool(7, response.areNodeLabelsAcceptedByRM);
   }
   if (response.resource !== undefined) writer.writeMessage(8, encodeResource(response.resource));
+  if (response.areNodeAttributesAcceptedByRM !== undefined) writer.writeBool(9, response.areNodeAttributesAcceptedByRM);
   return writer.toBuffer();
 }
 
@@ -269,6 +280,7 @@ export function decodeNodeRegistrationResponse(bytes: Uint8Array): YarnNodeRegis
   let containerTokenMasterKey: YarnMasterKey | undefined;
   let nmTokenMasterKey: YarnMasterKey | undefined;
   let areNodeLabelsAcceptedByRM: boolean | undefined;
+  let areNodeAttributesAcceptedByRM: boolean | undefined;
   for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
     if (field.fieldNumber === 1) containerTokenMasterKey = decodeMasterKey(reader.readBytes(field));
     else if (field.fieldNumber === 2) nmTokenMasterKey = decodeMasterKey(reader.readBytes(field));
@@ -278,6 +290,7 @@ export function decodeNodeRegistrationResponse(bytes: Uint8Array): YarnNodeRegis
     else if (field.fieldNumber === 6) rmVersion = reader.readString(field);
     else if (field.fieldNumber === 7) areNodeLabelsAcceptedByRM = reader.readBool(field);
     else if (field.fieldNumber === 8) resource = decodeResource(reader.readBytes(field));
+    else if (field.fieldNumber === 9) areNodeAttributesAcceptedByRM = reader.readBool(field);
     else reader.skipField(field);
   }
   return {
@@ -289,6 +302,7 @@ export function decodeNodeRegistrationResponse(bytes: Uint8Array): YarnNodeRegis
     ...(containerTokenMasterKey === undefined ? {} : { containerTokenMasterKey }),
     ...(nmTokenMasterKey === undefined ? {} : { nmTokenMasterKey }),
     ...(areNodeLabelsAcceptedByRM === undefined ? {} : { areNodeLabelsAcceptedByRM }),
+    ...(areNodeAttributesAcceptedByRM === undefined ? {} : { areNodeAttributesAcceptedByRM }),
   };
 }
 
@@ -301,6 +315,7 @@ export function encodeNodeHeartbeat(status: YarnNodeStatus): Buffer {
     request.writeMessage(3, encodeMasterKey(status.lastKnownNmTokenMasterKey));
   }
   if (status.nodeLabels !== undefined) request.writeMessage(4, encodeNodeLabelsProto(status.nodeLabels));
+  if (status.nodeAttributes !== undefined) request.writeMessage(7, encodeYarnNodeAttributes(status.nodeAttributes));
   return request.toBuffer();
 }
 
@@ -310,11 +325,13 @@ export function decodeNodeHeartbeat(bytes: Uint8Array): YarnNodeStatus {
   let lastKnownContainerTokenMasterKey: YarnMasterKey | undefined;
   let lastKnownNmTokenMasterKey: YarnMasterKey | undefined;
   let nodeLabels: YarnNodeLabel[] | undefined;
+  let nodeAttributes: YarnNodeAttribute[] | undefined;
   for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
     if (field.fieldNumber === 1) nodeStatus = decodeNodeStatus(reader.readBytes(field));
     else if (field.fieldNumber === 2) lastKnownContainerTokenMasterKey = decodeMasterKey(reader.readBytes(field));
     else if (field.fieldNumber === 3) lastKnownNmTokenMasterKey = decodeMasterKey(reader.readBytes(field));
     else if (field.fieldNumber === 4) nodeLabels = decodeNodeLabelsProto(reader.readBytes(field));
+    else if (field.fieldNumber === 7) nodeAttributes = decodeYarnNodeAttributes(reader.readBytes(field));
     else reader.skipField(field);
   }
   if (nodeStatus === undefined) throw new IOException('NodeHeartbeatRequestProto is missing node_status');
@@ -323,6 +340,7 @@ export function decodeNodeHeartbeat(bytes: Uint8Array): YarnNodeStatus {
     ...(lastKnownContainerTokenMasterKey === undefined ? {} : { lastKnownContainerTokenMasterKey }),
     ...(lastKnownNmTokenMasterKey === undefined ? {} : { lastKnownNmTokenMasterKey }),
     ...(nodeLabels === undefined ? {} : { nodeLabels }),
+    ...(nodeAttributes === undefined ? {} : { nodeAttributes }),
   };
 }
 
@@ -346,6 +364,8 @@ export function encodeNodeHeartbeatResponse(response: YarnNodeHeartbeatResponse)
   if (response.areNodeLabelsAcceptedByRM !== undefined) {
     writer.writeBool(11, response.areNodeLabelsAcceptedByRM);
   }
+  if (response.areNodeAttributesAcceptedByRM !== undefined) writer.writeBool(18, response.areNodeAttributesAcceptedByRM);
+  if (response.resource !== undefined) writer.writeMessage(14, encodeResource(response.resource));
   return writer.toBuffer();
 }
 
@@ -359,6 +379,8 @@ export function decodeNodeHeartbeatResponse(bytes: Uint8Array): YarnNodeHeartbea
   let nextHeartbeatIntervalMs: bigint | undefined;
   let diagnosticsMessage: string | undefined;
   let areNodeLabelsAcceptedByRM: boolean | undefined;
+  let areNodeAttributesAcceptedByRM: boolean | undefined;
+  let resource: YarnResource | undefined;
   for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
     if (field.fieldNumber === 1) responseId = reader.readInt32(field);
     else if (field.fieldNumber === 2) containerTokenMasterKey = decodeMasterKey(reader.readBytes(field));
@@ -368,6 +390,8 @@ export function decodeNodeHeartbeatResponse(bytes: Uint8Array): YarnNodeHeartbea
     else if (field.fieldNumber === 7) nextHeartbeatIntervalMs = reader.readInt64(field);
     else if (field.fieldNumber === 8) diagnosticsMessage = reader.readString(field);
     else if (field.fieldNumber === 11) areNodeLabelsAcceptedByRM = reader.readBool(field);
+    else if (field.fieldNumber === 14) resource = decodeResource(reader.readBytes(field));
+    else if (field.fieldNumber === 18) areNodeAttributesAcceptedByRM = reader.readBool(field);
     else reader.skipField(field);
   }
   return {
@@ -379,6 +403,8 @@ export function decodeNodeHeartbeatResponse(bytes: Uint8Array): YarnNodeHeartbea
     ...(containerTokenMasterKey === undefined ? {} : { containerTokenMasterKey }),
     ...(nmTokenMasterKey === undefined ? {} : { nmTokenMasterKey }),
     ...(areNodeLabelsAcceptedByRM === undefined ? {} : { areNodeLabelsAcceptedByRM }),
+    ...(areNodeAttributesAcceptedByRM === undefined ? {} : { areNodeAttributesAcceptedByRM }),
+    ...(resource === undefined ? {} : { resource }),
   };
 }
 

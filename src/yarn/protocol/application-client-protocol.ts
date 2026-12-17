@@ -53,6 +53,16 @@ export enum YarnFinalApplicationStatus {
   ENDED = 4,
 }
 
+export enum YarnApplicationTimeoutType {
+  LIFETIME = 1,
+}
+
+export interface YarnApplicationTimeout {
+  readonly type: YarnApplicationTimeoutType;
+  readonly expiryTime: string;
+  readonly remainingTime: bigint;
+}
+
 export interface YarnApplicationSubmissionContext {
   readonly applicationId: YarnApplicationId;
   readonly reservationId?: YarnReservationId;
@@ -67,6 +77,7 @@ export interface YarnApplicationSubmissionContext {
   readonly attemptFailuresValidityInterval?: bigint;
   readonly priority?: number;
   readonly applicationTags?: readonly string[];
+  readonly applicationTimeouts?: ReadonlyMap<YarnApplicationTimeoutType, bigint>;
   readonly nodeLabelExpression?: string;
   readonly amContainerResourceRequest?: {
     readonly resource: YarnResource;
@@ -83,6 +94,7 @@ export interface YarnApplicationReport {
   readonly rpcPort: number;
   readonly state: YarnApplicationState;
   readonly trackingUrl: string;
+  readonly originalTrackingUrl?: string;
   readonly diagnostics: string;
   readonly startTime: bigint;
   readonly finishTime: bigint;
@@ -97,6 +109,33 @@ export interface YarnApplicationReport {
   readonly unmanagedApplication: boolean;
   readonly priority?: number;
   readonly rmClusterId?: string;
+  readonly resourceUsage?: YarnApplicationResourceUsage;
+  readonly logAggregationStatus?: YarnLogAggregationStatus;
+  readonly applicationNodeLabelExpression?: string;
+  readonly applicationMasterNodeLabelExpression?: string;
+  readonly applicationTimeouts?: ReadonlyMap<YarnApplicationTimeoutType, YarnApplicationTimeout>;
+}
+
+export enum YarnLogAggregationStatus {
+  DISABLED = 1,
+  NOT_START = 2,
+  RUNNING = 3,
+  SUCCEEDED = 4,
+  FAILED = 5,
+  TIME_OUT = 6,
+  RUNNING_WITH_FAILURE = 7,
+}
+
+export interface YarnApplicationResourceUsage {
+  readonly numUsedContainers: number;
+  readonly numReservedContainers: number;
+  readonly used?: YarnResource;
+  readonly reserved?: YarnResource;
+  readonly needed?: YarnResource;
+  readonly resourceSeconds: ReadonlyMap<string, bigint>;
+  readonly preemptedResourceSeconds: ReadonlyMap<string, bigint>;
+  readonly queueUsagePercentage: number;
+  readonly clusterUsagePercentage: number;
 }
 
 export interface YarnApplicationReportToken {
@@ -107,14 +146,101 @@ export interface YarnApplicationReportToken {
 }
 
 export interface YarnClusterMetrics {
-  readonly nodeManagers: number;
-  readonly decommissionedNodeManagers: number;
-  readonly activeNodeManagers: number;
-  readonly lostNodeManagers: number;
-  readonly unhealthyNodeManagers: number;
-  readonly rebootedNodeManagers: number;
-  readonly decommissioningNodeManagers: number;
-  readonly shutdownNodeManagers: number;
+  readonly numNodeManagers: number;
+  readonly numDecommissionedNodeManagers: number;
+  readonly numActiveNodeManagers: number;
+  readonly numLostNodeManagers: number;
+  readonly numUnhealthyNodeManagers: number;
+  readonly numRebootedNodeManagers: number;
+  readonly numDecommissioningNodeManagers: number;
+  readonly numShutdownNodeManagers: number;
+}
+
+function readApplicationTimeoutType(value: number): YarnApplicationTimeoutType {
+  if (value !== YarnApplicationTimeoutType.LIFETIME) throw new IOException('Invalid application timeout type: ' + value);
+  return value;
+}
+
+function decodeSubmissionTimeout(bytes: Uint8Array): readonly [YarnApplicationTimeoutType, bigint] {
+  const reader = new ProtobufReader(bytes);
+  let type = YarnApplicationTimeoutType.LIFETIME, seconds = 0n;
+  for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+    if (field.fieldNumber === 1) type = readApplicationTimeoutType(reader.readEnum(field));
+    else if (field.fieldNumber === 2) seconds = reader.readInt64(field);
+    else reader.skipField(field);
+  }
+  return [type, seconds];
+}
+
+function decodeApplicationTimeoutEntry(bytes: Uint8Array): readonly [YarnApplicationTimeoutType, YarnApplicationTimeout] {
+  const reader = new ProtobufReader(bytes);
+  let type = YarnApplicationTimeoutType.LIFETIME, value: Buffer | undefined;
+  for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+    if (field.fieldNumber === 1) type = readApplicationTimeoutType(reader.readEnum(field));
+    else if (field.fieldNumber === 2) value = reader.readBytes(field);
+    else reader.skipField(field);
+  }
+  if (value === undefined) throw new IOException('AppTimeoutsMapProto is missing application_timeout');
+  const timeout = new ProtobufReader(value);
+  let timeoutType = type, expiryTime = 'UNLIMITED', remainingTime = -1n;
+  for (let field = timeout.nextField(); field !== null; field = timeout.nextField()) {
+    if (field.fieldNumber === 1) timeoutType = readApplicationTimeoutType(timeout.readEnum(field));
+    else if (field.fieldNumber === 2) expiryTime = timeout.readString(field);
+    else if (field.fieldNumber === 3) remainingTime = timeout.readInt64(field);
+    else timeout.skipField(field);
+  }
+  if (timeoutType !== type) throw new IOException('Application timeout type does not match its map key');
+  return [type, { type, expiryTime, remainingTime }];
+}
+
+export function encodeYarnApplicationTimeoutUpdates(timeouts: ReadonlyMap<YarnApplicationTimeoutType, string>): Buffer {
+  const writer = new ProtobufWriter();
+  for (const [type, expiryTime] of timeouts) {
+    writer.writeMessage(1, new ProtobufWriter().writeEnum(1, type).writeString(2, expiryTime).toBuffer());
+  }
+  return writer.toBuffer();
+}
+
+export function decodeYarnApplicationTimeoutUpdates(bytes: Uint8Array): Map<YarnApplicationTimeoutType, string> {
+  const reader = new ProtobufReader(bytes), result = new Map<YarnApplicationTimeoutType, string>();
+  for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+    if (field.fieldNumber !== 1) { reader.skipField(field); continue; }
+    const entry = reader.readMessage(field);
+    let type = YarnApplicationTimeoutType.LIFETIME, expiryTime = '';
+    for (let item = entry.nextField(); item !== null; item = entry.nextField()) {
+      if (item.fieldNumber === 1) type = readApplicationTimeoutType(entry.readEnum(item));
+      else if (item.fieldNumber === 2) expiryTime = entry.readString(item);
+      else entry.skipField(item);
+    }
+    result.set(type, expiryTime);
+  }
+  return result;
+}
+
+export function encodeYarnApplicationTimeoutUpdateRequest(
+  applicationId: YarnApplicationId, timeouts: ReadonlyMap<YarnApplicationTimeoutType, string>,
+): Buffer {
+  const writer = new ProtobufWriter().writeMessage(1, encodeApplicationId(applicationId));
+  const entries = new ProtobufReader(encodeYarnApplicationTimeoutUpdates(timeouts));
+  for (let field = entries.nextField(); field !== null; field = entries.nextField()) {
+    writer.writeMessage(2, entries.readBytes(field));
+  }
+  return writer.toBuffer();
+}
+
+export function decodeYarnApplicationTimeoutUpdateRequest(bytes: Uint8Array): {
+  readonly applicationId: YarnApplicationId;
+  readonly timeouts: Map<YarnApplicationTimeoutType, string>;
+} {
+  const reader = new ProtobufReader(bytes), entries = new ProtobufWriter();
+  let applicationId: YarnApplicationId | undefined;
+  for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+    if (field.fieldNumber === 1) applicationId = decodeApplicationId(reader.readBytes(field));
+    else if (field.fieldNumber === 2) entries.writeMessage(1, reader.readBytes(field));
+    else reader.skipField(field);
+  }
+  if (applicationId === undefined) throw new IOException('UpdateApplicationTimeoutsRequestProto is missing applicationId');
+  return { applicationId, timeouts: decodeYarnApplicationTimeoutUpdates(entries.toBuffer()) };
 }
 
 export function encodeApplicationId(applicationId: YarnApplicationId): Buffer {
@@ -273,6 +399,9 @@ export function encodeApplicationSubmissionContext(context: YarnApplicationSubmi
     }
     writer.writeMessage(17, amRequest.toBuffer());
   }
+  for (const [type, seconds] of context.applicationTimeouts ?? []) {
+    writer.writeMessage(18, new ProtobufWriter().writeEnum(1, type).writeInt64(2, seconds).toBuffer());
+  }
   return writer.toBuffer();
 }
 
@@ -293,6 +422,7 @@ export function decodeApplicationSubmissionContext(bytes: Uint8Array): YarnAppli
   let reservationId: YarnReservationId | undefined;
   let amContainerResourceRequest: YarnApplicationSubmissionContext['amContainerResourceRequest'];
   const applicationTags: string[] = [];
+  const applicationTimeouts = new Map<YarnApplicationTimeoutType, bigint>();
   for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
     if (field.fieldNumber === 1) applicationId = decodeApplicationId(reader.readBytes(field));
     else if (field.fieldNumber === 2) applicationName = reader.readString(field);
@@ -312,6 +442,10 @@ export function decodeApplicationSubmissionContext(bytes: Uint8Array): YarnAppli
       const request = decodeApplicationMasterResourceRequest(reader.readBytes(field));
       if (request !== undefined) amContainerResourceRequest = request;
     }
+    else if (field.fieldNumber === 18) {
+      const [type, seconds] = decodeSubmissionTimeout(reader.readBytes(field));
+      applicationTimeouts.set(type, seconds);
+    }
     else reader.skipField(field);
   }
   if (applicationId === undefined) throw new IOException('ApplicationSubmissionContextProto is missing application_id');
@@ -328,6 +462,7 @@ export function decodeApplicationSubmissionContext(bytes: Uint8Array): YarnAppli
     ...(attemptFailuresValidityInterval === undefined ? {} : { attemptFailuresValidityInterval }),
     ...(priority === undefined ? {} : { priority }),
     ...(applicationTags.length === 0 ? {} : { applicationTags }),
+    ...(applicationTimeouts.size === 0 ? {} : { applicationTimeouts }),
     ...(reservationId === undefined ? {} : { reservationId }),
     ...(nodeLabelExpression === undefined ? {} : { nodeLabelExpression }),
     ...(amContainerResourceRequest === undefined ? {} : { amContainerResourceRequest }),
@@ -378,9 +513,19 @@ export function encodeApplicationReport(report: YarnApplicationReport): Buffer {
   if (report.currentApplicationAttemptId !== undefined) {
     writer.writeMessage(16, encodeApplicationAttemptId(report.currentApplicationAttemptId));
   }
+  if (report.resourceUsage !== undefined) writer.writeMessage(14, encodeApplicationResourceUsage(report.resourceUsage));
+  if (report.originalTrackingUrl !== undefined) writer.writeString(15, report.originalTrackingUrl);
+  if (report.logAggregationStatus !== undefined) writer.writeEnum(21, report.logAggregationStatus);
+  if (report.applicationNodeLabelExpression !== undefined) writer.writeString(24, report.applicationNodeLabelExpression);
+  if (report.applicationMasterNodeLabelExpression !== undefined) writer.writeString(25, report.applicationMasterNodeLabelExpression);
   if (report.amrmToken !== undefined) writer.writeMessage(19, encodeApplicationReportToken(report.amrmToken));
   if (report.priority !== undefined) writer.writeMessage(23, encodePriority(report.priority));
   for (const tag of report.applicationTags) writer.writeString(20, tag);
+  for (const [type, timeout] of report.applicationTimeouts ?? []) {
+    const value = new ProtobufWriter().writeEnum(1, timeout.type).writeString(2, timeout.expiryTime)
+      .writeInt64(3, timeout.remainingTime);
+    writer.writeMessage(26, new ProtobufWriter().writeEnum(1, type).writeMessage(2, value.toBuffer()).toBuffer());
+  }
   if (report.rmClusterId !== undefined) writer.writeString(29, report.rmClusterId);
   return writer.toBuffer();
 }
@@ -406,9 +551,13 @@ export function decodeApplicationReport(bytes: Uint8Array): YarnApplicationRepor
   let currentApplicationAttemptId: YarnApplicationAttemptId | undefined;
   let amrmToken: YarnApplicationReportToken | undefined;
   const applicationTags: string[] = [];
+  const applicationTimeouts = new Map<YarnApplicationTimeoutType, YarnApplicationTimeout>();
   let unmanagedApplication = false;
   let priority: number | undefined;
   let rmClusterId: string | undefined;
+  let resourceUsage: YarnApplicationResourceUsage | undefined, originalTrackingUrl: string | undefined;
+  let logAggregationStatus: YarnLogAggregationStatus | undefined;
+  let applicationNodeLabelExpression: string | undefined, applicationMasterNodeLabelExpression: string | undefined;
   for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
     if (field.fieldNumber === 1) applicationId = decodeApplicationId(reader.readBytes(field));
     else if (field.fieldNumber === 2) user = reader.readString(field);
@@ -422,13 +571,22 @@ export function decodeApplicationReport(bytes: Uint8Array): YarnApplicationRepor
     else if (field.fieldNumber === 11) startTime = reader.readInt64(field);
     else if (field.fieldNumber === 12) finishTime = reader.readInt64(field);
     else if (field.fieldNumber === 13) finalStatus = reader.readEnum(field) as YarnFinalApplicationStatus;
+    else if (field.fieldNumber === 14) resourceUsage = decodeApplicationResourceUsage(reader.readBytes(field));
+    else if (field.fieldNumber === 15) originalTrackingUrl = reader.readString(field);
     else if (field.fieldNumber === 16) currentApplicationAttemptId = decodeApplicationAttemptId(reader.readBytes(field));
     else if (field.fieldNumber === 19) amrmToken = decodeApplicationReportToken(reader.readBytes(field));
     else if (field.fieldNumber === 17) progress = reader.readFloat(field);
     else if (field.fieldNumber === 18) applicationType = reader.readString(field);
     else if (field.fieldNumber === 20) applicationTags.push(reader.readString(field));
+    else if (field.fieldNumber === 21) logAggregationStatus = reader.readEnum(field) as YarnLogAggregationStatus;
     else if (field.fieldNumber === 22) unmanagedApplication = reader.readBool(field);
     else if (field.fieldNumber === 23) priority = decodePriority(reader.readBytes(field));
+    else if (field.fieldNumber === 24) applicationNodeLabelExpression = reader.readString(field);
+    else if (field.fieldNumber === 25) applicationMasterNodeLabelExpression = reader.readString(field);
+    else if (field.fieldNumber === 26) {
+      const [type, timeout] = decodeApplicationTimeoutEntry(reader.readBytes(field));
+      applicationTimeouts.set(type, timeout);
+    }
     else if (field.fieldNumber === 27) launchTime = reader.readInt64(field);
     else if (field.fieldNumber === 28) submitTime = reader.readInt64(field);
     else if (field.fieldNumber === 29) rmClusterId = reader.readString(field);
@@ -455,10 +613,79 @@ export function decodeApplicationReport(bytes: Uint8Array): YarnApplicationRepor
     ...(currentApplicationAttemptId === undefined ? {} : { currentApplicationAttemptId }),
     ...(amrmToken === undefined ? {} : { amrmToken }),
     applicationTags,
+    ...(applicationTimeouts.size === 0 ? {} : { applicationTimeouts }),
     unmanagedApplication,
     ...(priority === undefined ? {} : { priority }),
     ...(rmClusterId === undefined ? {} : { rmClusterId }),
+    ...(resourceUsage === undefined ? {} : { resourceUsage }),
+    ...(originalTrackingUrl === undefined ? {} : { originalTrackingUrl }),
+    ...(logAggregationStatus === undefined ? {} : { logAggregationStatus }),
+    ...(applicationNodeLabelExpression === undefined ? {} : { applicationNodeLabelExpression }),
+    ...(applicationMasterNodeLabelExpression === undefined ? {} : { applicationMasterNodeLabelExpression }),
   };
+}
+
+export function encodeApplicationResourceUsage(usage: YarnApplicationResourceUsage): Buffer {
+  const writer = new ProtobufWriter().writeInt32(1, usage.numUsedContainers).writeInt32(2, usage.numReservedContainers)
+    .writeInt64(6, usage.resourceSeconds.get('memory-mb') ?? 0n)
+    .writeInt64(7, usage.resourceSeconds.get('vcores') ?? 0n)
+    .writeFloat(8, usage.queueUsagePercentage).writeFloat(9, usage.clusterUsagePercentage)
+    .writeInt64(10, usage.preemptedResourceSeconds.get('memory-mb') ?? 0n)
+    .writeInt64(11, usage.preemptedResourceSeconds.get('vcores') ?? 0n);
+  if (usage.used !== undefined) writer.writeMessage(3, encodeResource(usage.used));
+  if (usage.reserved !== undefined) writer.writeMessage(4, encodeResource(usage.reserved));
+  if (usage.needed !== undefined) writer.writeMessage(5, encodeResource(usage.needed));
+  for (const [key, value] of usage.resourceSeconds) writer.writeMessage(12, encodeResourceSecondsEntry(key, value));
+  for (const [key, value] of usage.preemptedResourceSeconds) writer.writeMessage(13, encodeResourceSecondsEntry(key, value));
+  return writer.toBuffer();
+}
+
+export function decodeApplicationResourceUsage(bytes: Uint8Array): YarnApplicationResourceUsage {
+  const reader = new ProtobufReader(bytes);
+  let numUsedContainers = 0, numReservedContainers = 0, queueUsagePercentage = 0, clusterUsagePercentage = 0;
+  let used: YarnResource | undefined, reserved: YarnResource | undefined, needed: YarnResource | undefined;
+  let memorySeconds = 0n, vcoreSeconds = 0n, preemptedMemorySeconds = 0n, preemptedVcoreSeconds = 0n;
+  const resourceSeconds = new Map<string, bigint>(), preemptedResourceSeconds = new Map<string, bigint>();
+  for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+    if (field.fieldNumber === 1) numUsedContainers = reader.readInt32(field);
+    else if (field.fieldNumber === 2) numReservedContainers = reader.readInt32(field);
+    else if (field.fieldNumber === 3) used = decodeResource(reader.readBytes(field));
+    else if (field.fieldNumber === 4) reserved = decodeResource(reader.readBytes(field));
+    else if (field.fieldNumber === 5) needed = decodeResource(reader.readBytes(field));
+    else if (field.fieldNumber === 6) memorySeconds = reader.readInt64(field);
+    else if (field.fieldNumber === 7) vcoreSeconds = reader.readInt64(field);
+    else if (field.fieldNumber === 8) queueUsagePercentage = reader.readFloat(field);
+    else if (field.fieldNumber === 9) clusterUsagePercentage = reader.readFloat(field);
+    else if (field.fieldNumber === 10) preemptedMemorySeconds = reader.readInt64(field);
+    else if (field.fieldNumber === 11) preemptedVcoreSeconds = reader.readInt64(field);
+    else if (field.fieldNumber === 12 || field.fieldNumber === 13) {
+      const [key, value] = decodeResourceSecondsEntry(reader.readBytes(field));
+      (field.fieldNumber === 12 ? resourceSeconds : preemptedResourceSeconds).set(key, value);
+    } else reader.skipField(field);
+  }
+  if (!resourceSeconds.has('memory-mb')) resourceSeconds.set('memory-mb', memorySeconds);
+  if (!resourceSeconds.has('vcores')) resourceSeconds.set('vcores', vcoreSeconds);
+  if (!preemptedResourceSeconds.has('memory-mb')) preemptedResourceSeconds.set('memory-mb', preemptedMemorySeconds);
+  if (!preemptedResourceSeconds.has('vcores')) preemptedResourceSeconds.set('vcores', preemptedVcoreSeconds);
+  return { numUsedContainers, numReservedContainers, resourceSeconds, preemptedResourceSeconds,
+    queueUsagePercentage, clusterUsagePercentage, ...(used === undefined ? {} : { used }),
+    ...(reserved === undefined ? {} : { reserved }), ...(needed === undefined ? {} : { needed }) };
+}
+
+function encodeResourceSecondsEntry(key: string, value: bigint): Buffer {
+  return new ProtobufWriter().writeString(1, key).writeInt64(2, value).toBuffer();
+}
+
+function decodeResourceSecondsEntry(bytes: Uint8Array): readonly [string, bigint] {
+  const reader = new ProtobufReader(bytes);
+  let key: string | undefined, value: bigint | undefined;
+  for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+    if (field.fieldNumber === 1) key = reader.readString(field);
+    else if (field.fieldNumber === 2) value = reader.readInt64(field);
+    else reader.skipField(field);
+  }
+  if (key === undefined || value === undefined) throw new IOException('StringLongMapProto is missing its key or value');
+  return [key, value];
 }
 
 function encodeApplicationReportToken(token: YarnApplicationReportToken): Buffer {
@@ -497,27 +724,27 @@ export function decodeClusterMetrics(bytes: Uint8Array): YarnClusterMetrics {
     else reader.skipField(field);
   }
   return {
-    nodeManagers: values[0]!,
-    decommissionedNodeManagers: values[1]!,
-    activeNodeManagers: values[2]!,
-    lostNodeManagers: values[3]!,
-    unhealthyNodeManagers: values[4]!,
-    rebootedNodeManagers: values[5]!,
-    decommissioningNodeManagers: values[6]!,
-    shutdownNodeManagers: values[7]!,
+    numNodeManagers: values[0]!,
+    numDecommissionedNodeManagers: values[1]!,
+    numActiveNodeManagers: values[2]!,
+    numLostNodeManagers: values[3]!,
+    numUnhealthyNodeManagers: values[4]!,
+    numRebootedNodeManagers: values[5]!,
+    numDecommissioningNodeManagers: values[6]!,
+    numShutdownNodeManagers: values[7]!,
   };
 }
 
 export function encodeClusterMetrics(metrics: YarnClusterMetrics): Buffer {
   return new ProtobufWriter()
-    .writeInt32(1, metrics.nodeManagers)
-    .writeInt32(2, metrics.decommissionedNodeManagers)
-    .writeInt32(3, metrics.activeNodeManagers)
-    .writeInt32(4, metrics.lostNodeManagers)
-    .writeInt32(5, metrics.unhealthyNodeManagers)
-    .writeInt32(6, metrics.rebootedNodeManagers)
-    .writeInt32(7, metrics.decommissioningNodeManagers)
-    .writeInt32(8, metrics.shutdownNodeManagers)
+    .writeInt32(1, metrics.numNodeManagers)
+    .writeInt32(2, metrics.numDecommissionedNodeManagers)
+    .writeInt32(3, metrics.numActiveNodeManagers)
+    .writeInt32(4, metrics.numLostNodeManagers)
+    .writeInt32(5, metrics.numUnhealthyNodeManagers)
+    .writeInt32(6, metrics.numRebootedNodeManagers)
+    .writeInt32(7, metrics.numDecommissioningNodeManagers)
+    .writeInt32(8, metrics.numShutdownNodeManagers)
     .toBuffer();
 }
 
@@ -553,12 +780,65 @@ export function encodePriority(priority: number): Buffer {
   return new ProtobufWriter().writeInt32(1, priority).toBuffer();
 }
 
+export function encodeMoveApplicationAcrossQueuesRequest(applicationId: YarnApplicationId, targetQueue: string): Buffer {
+  return new ProtobufWriter().writeMessage(1, encodeApplicationId(applicationId)).writeString(2, targetQueue).toBuffer();
+}
+
+export function decodeMoveApplicationAcrossQueuesRequest(bytes: Uint8Array): {
+  readonly applicationId: YarnApplicationId; readonly targetQueue: string;
+} {
+  const reader = new ProtobufReader(bytes);
+  let applicationId: YarnApplicationId | undefined;
+  let targetQueue: string | undefined;
+  for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+    if (field.fieldNumber === 1) applicationId = decodeApplicationId(reader.readBytes(field));
+    else if (field.fieldNumber === 2) targetQueue = reader.readString(field);
+    else reader.skipField(field);
+  }
+  if (applicationId === undefined || targetQueue === undefined) {
+    throw new IOException('MoveApplicationAcrossQueuesRequestProto is missing application_id or target_queue');
+  }
+  return { applicationId, targetQueue };
+}
+
+export function encodeUpdateApplicationPriorityRequest(applicationId: YarnApplicationId, priority: number): Buffer {
+  return new ProtobufWriter().writeMessage(1, encodeApplicationId(applicationId)).writeMessage(2, encodePriority(priority)).toBuffer();
+}
+
+export function decodeUpdateApplicationPriorityRequest(bytes: Uint8Array): {
+  readonly applicationId: YarnApplicationId; readonly priority: number;
+} {
+  const reader = new ProtobufReader(bytes);
+  let applicationId: YarnApplicationId | undefined;
+  let priority: number | undefined;
+  for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+    if (field.fieldNumber === 1) applicationId = decodeApplicationId(reader.readBytes(field));
+    else if (field.fieldNumber === 2) priority = decodePriority(reader.readBytes(field));
+    else reader.skipField(field);
+  }
+  if (applicationId === undefined || priority === undefined) {
+    throw new IOException('UpdateApplicationPriorityRequestProto is missing applicationId or applicationPriority');
+  }
+  return { applicationId, priority };
+}
+
 export function applicationIdKey(applicationId: YarnApplicationId): string {
   return `${applicationId.clusterTimestamp}:${applicationId.id}`;
 }
 
 export function formatApplicationId(applicationId: YarnApplicationId): string {
   return `application_${applicationId.clusterTimestamp}_${applicationId.id.toString().padStart(4, '0')}`;
+}
+
+export function parseApplicationId(value: string): YarnApplicationId {
+  const match = /^application_(\d+)_(\d{4,})$/.exec(value);
+  if (match === null) throw new IOException('Invalid YARN application ID: ' + value);
+  const id = Number(match[2]);
+  const clusterTimestamp = BigInt(match[1]!);
+  const result = { id, clusterTimestamp };
+  if (!Number.isSafeInteger(id) || id < 1 || id > 0x7fffffff || clusterTimestamp < 0n
+    || formatApplicationId(result) !== value) throw new IOException('Invalid YARN application ID: ' + value);
+  return result;
 }
 
 export function formatApplicationAttemptId(attemptId: YarnApplicationAttemptId): string {

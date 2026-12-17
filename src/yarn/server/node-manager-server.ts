@@ -4,13 +4,18 @@ import { join } from 'node:path';
 import { YarnConfiguration } from '../../common/config/index.js';
 import { IOException } from '../../common/io/index.js';
 import {
-  HadoopRpcServer,
+  HadoopRpcServer, isHadoopRpcSecurityEnabled, getHadoopRpcKerberosServerOptions,
+  createHadoopRpcSecurityPolicy, parseHadoopRpcQop,
+  type HadoopRpcKerberosServerOptions,
   type HadoopRpcServerOptions,
   type HadoopRpcTokenResolver,
 } from '../../common/ipc/index.js';
 import { parseYarnRpcAddress } from '../address.js';
 import { YarnResourceTrackerClient, type YarnResourceTrackerClientOptions } from '../client/resource-tracker-client.js';
 import { createYarnNodeLabelsProvider, type YarnNodeLabelsProvider } from './node-labels-provider.js';
+import {
+  createYarnNodeAttributesProvider, YarnNodeAttributesReporter, type YarnNodeAttributesProvider,
+} from './node-attributes-provider.js';
 import {
   YarnFileSystemContainerResourceLocalizer,
   type YarnContainerResourceLocalizer,
@@ -115,7 +120,9 @@ export interface YarnNodeManagerServerOptions {
   readonly containerExecutor: YarnContainerExecutor;
   readonly containerResourceLocalizer?: YarnContainerResourceLocalizer;
   readonly nodeLabelsProvider?: YarnNodeLabelsProvider;
+  readonly nodeAttributesProvider?: YarnNodeAttributesProvider;
   readonly tokenResolver?: HadoopRpcTokenResolver;
+  readonly kerberos?: HadoopRpcKerberosServerOptions;
   readonly resourceTrackerClientOptions?: Omit<YarnResourceTrackerClientOptions, 'host' | 'port' | 'configuration'>;
   readonly authorizeContainerOperation?: (
     user: string | undefined,
@@ -151,7 +158,7 @@ export class YarnNodeManagerServer {
   readonly #clock: () => number;
   readonly #nodeHost: string;
   readonly #httpPort: number;
-  readonly #resource: YarnResource;
+  #resource: YarnResource;
   readonly #physicalResource: YarnResource;
   readonly #resourceUtilizationProvider: YarnNodeResourceUtilizationProvider | undefined;
   readonly #stateStore: YarnNodeManagerStateStore | undefined;
@@ -161,6 +168,7 @@ export class YarnNodeManagerServer {
   readonly #nodeLabelsProvider: YarnNodeLabelsProvider | undefined;
   readonly #nodeLabelsFetchIntervalMs: bigint;
   readonly #nodeLabelsResyncIntervalMs: bigint;
+  readonly #nodeAttributesReporter: YarnNodeAttributesReporter;
   readonly #rpc: HadoopRpcServer;
   readonly #containers = new Map<string, ManagedContainer>();
   readonly #containerManagementOperations = new Set<Promise<unknown>>();
@@ -229,6 +237,11 @@ export class YarnNodeManagerServer {
     this.#resourceTrackerClientOptions = options.resourceTrackerClientOptions;
     this.#healthCheck = options.healthCheck ?? (() => ({ healthy: true }));
     this.#nodeLabelsProvider = options.nodeLabelsProvider ?? createYarnNodeLabelsProvider(this.#configuration);
+    this.#nodeAttributesReporter = new YarnNodeAttributesReporter(
+      this.#configuration,
+      options.nodeAttributesProvider ?? createYarnNodeAttributesProvider(this.#configuration),
+      this.#clock,
+    );
     this.#nodeLabelsFetchIntervalMs = this.#configuration.getLong(
       'yarn.nodemanager.node-labels.provider.fetch-interval-ms',
       600_000n,
@@ -248,13 +261,22 @@ export class YarnNodeManagerServer {
       'yarn.nodemanager.webapp.address',
       defaultNodeManagerWebAddress,
     ));
-    this.#nodeHost = options.nodeHost ?? hostname();
+    const configuredNodeHost = this.#configuration.getTrimmed('yarn.nodemanager.hostname', '');
+    this.#nodeHost = options.nodeHost ?? (configuredNodeHost && configuredNodeHost !== '0.0.0.0'
+      && configuredNodeHost !== '::' ? configuredNodeHost : hostname());
     this.#httpPort = options.httpPort ?? webAddress.port;
     this.#heartbeatIntervalMs = positiveLong(
       this.#configuration.getLong('yarn.resourcemanager.nodemanagers.heartbeat-interval-ms', defaultHeartbeatIntervalMs),
       defaultHeartbeatIntervalMs,
     );
+    const kerberos = options.kerberos ?? getHadoopRpcKerberosServerOptions(
+      this.#configuration, 'yarn.nodemanager.principal', 'yarn.nodemanager.keytab', this.#nodeHost,
+    );
     const rpcOptions: HadoopRpcServerOptions = {
+      requireSaslAuthentication: isHadoopRpcSecurityEnabled(this.#configuration),
+      protection: parseHadoopRpcQop(this.#configuration.getTrimmed('hadoop.rpc.protection', 'authentication')),
+      ...createHadoopRpcSecurityPolicy(this.#configuration, kerberos),
+      ...(kerberos === undefined ? {} : { kerberos }),
       host: options.host ?? nodeAddress.host,
       port: options.port ?? nodeAddress.port,
       ...(options.maximumRequestLength === undefined
@@ -271,15 +293,15 @@ export class YarnNodeManagerServer {
       methods: {
         startContainers: (request, context) => this.trackContainerManagementOperation(() => this.startContainers(
           request,
-          context.authenticatedUser ?? context.userInfo?.effectiveUser,
+          context.shortUserName ?? context.authenticatedUser ?? context.userInfo?.effectiveUser,
         )),
         stopContainers: (request, context) => this.trackContainerManagementOperation(() => this.stopContainers(
           request,
-          context.authenticatedUser ?? context.userInfo?.effectiveUser,
+          context.shortUserName ?? context.authenticatedUser ?? context.userInfo?.effectiveUser,
         )),
         getContainerStatuses: (request, context) => this.getContainerStatuses(
           request,
-          context.authenticatedUser ?? context.userInfo?.effectiveUser,
+          context.shortUserName ?? context.authenticatedUser ?? context.userInfo?.effectiveUser,
         ),
       },
     });
@@ -314,6 +336,7 @@ export class YarnNodeManagerServer {
       this.scheduleHeartbeat(this.#heartbeatIntervalMs);
     } catch (error) {
       this.#closed = true;
+      this.#nodeAttributesReporter.close();
       this.#resourceTracker?.close();
       this.#resourceTracker = undefined;
       await this.#rpc.close();
@@ -342,6 +365,7 @@ export class YarnNodeManagerServer {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#nodeAttributesReporter.close();
     if (this.#heartbeatTimer !== undefined) clearTimeout(this.#heartbeatTimer);
     this.#heartbeatTimer = undefined;
     await this.#rpc.close();
@@ -372,6 +396,7 @@ export class YarnNodeManagerServer {
       throw new IOException('NodeManager ResourceTracker client is not ready');
     }
     await this.refreshNodeLabels(true);
+    const nodeAttributes = await this.#nodeAttributesReporter.forRegistration();
     const health = this.#healthCheck();
     const utilization = await this.readResourceUtilization();
     const response = await resourceTracker.registerNodeManager({
@@ -391,6 +416,7 @@ export class YarnNodeManagerServer {
         ...utilization,
       },
       ...(this.#nodeLabelsProvider === undefined ? {} : { nodeLabels: this.#nodeLabels }),
+      ...(nodeAttributes === undefined ? {} : { nodeAttributes }),
     });
     if (response.action !== YarnNodeAction.NORMAL) {
       throw new IOException(response.diagnosticsMessage ?? `ResourceManager rejected NodeManager registration: ${response.action}`);
@@ -399,6 +425,7 @@ export class YarnNodeManagerServer {
       throw new IOException('RegisterNodeManagerResponseProto is missing rm_identifier or container_token_master_key');
     }
     this.#rmIdentifier = response.rmIdentifier;
+    if (response.resource !== undefined) this.#resource = validateResource(response.resource, 'ResourceManager node resource');
     this.#containerTokenMasterKey = response.containerTokenMasterKey;
     this.#nmTokenMasterKey = response.nmTokenMasterKey;
     this.#responseId = 0;
@@ -408,8 +435,11 @@ export class YarnNodeManagerServer {
       this.#hasSentNodeLabels = true;
       this.#nodeLabelsResyncPending = false;
     }
+    if (nodeAttributes !== undefined) {
+      this.#nodeAttributesReporter.markSent(nodeAttributes, this.#clock(), response.areNodeAttributesAcceptedByRM, response.diagnosticsMessage);
+    }
     await this.acknowledgeCompletedStateRecords();
-    this.#lastHeartbeatError = this.#resourceUtilizationProviderError;
+    this.#lastHeartbeatError = this.#nodeAttributesReporter.error ?? this.#resourceUtilizationProviderError;
   }
 
   private async sendHeartbeat(): Promise<YarnNodeHeartbeatResponse> {
@@ -420,6 +450,7 @@ export class YarnNodeManagerServer {
     }
     void this.refreshNodeLabels(false);
     const now = this.#clock();
+    const nodeAttributes = this.#nodeAttributesReporter.forHeartbeat(now);
     const sendNodeLabels = this.#nodeLabelsProvider !== undefined
       && (this.#nodeLabelsResyncPending
         || !this.#hasSentNodeLabels
@@ -441,6 +472,7 @@ export class YarnNodeManagerServer {
         ? {}
         : { lastKnownNmTokenMasterKey: this.#nmTokenMasterKey }),
       ...(sendNodeLabels ? { nodeLabels: this.#nodeLabels } : {}),
+      ...(nodeAttributes === undefined ? {} : { nodeAttributes }),
     });
     if (response.action === YarnNodeAction.RESYNC) {
       await this.reconnectAndRegister();
@@ -457,6 +489,11 @@ export class YarnNodeManagerServer {
       throw new IOException(response.diagnosticsMessage ?? 'ResourceManager requested NodeManager shutdown');
     }
     if (response.responseId === undefined) throw new IOException('NodeHeartbeatResponseProto is missing response_id');
+    if (nodeAttributes !== undefined) {
+      this.#nodeAttributesReporter.markSent(nodeAttributes, now, response.areNodeAttributesAcceptedByRM, response.diagnosticsMessage);
+    }
+    this.#nodeAttributesReporter.acknowledgeHeartbeat();
+    if (response.resource !== undefined) this.#resource = validateResource(response.resource, 'ResourceManager node resource');
     const cleanupError = await this.processContainerCleanupRequests(response.containersToCleanup ?? []);
     this.#responseId = response.responseId;
     if (response.containerTokenMasterKey !== undefined) {
@@ -469,7 +506,8 @@ export class YarnNodeManagerServer {
       this.#heartbeatIntervalMs = response.nextHeartbeatIntervalMs;
     }
     await this.acknowledgeCompletedStateRecords();
-    this.#lastHeartbeatError = cleanupError ?? this.#nodeLabelsProviderError ?? this.#resourceUtilizationProviderError;
+    this.#lastHeartbeatError = cleanupError ?? this.#nodeLabelsProviderError ?? this.#nodeAttributesReporter.error
+      ?? this.#resourceUtilizationProviderError;
     return response;
   }
 

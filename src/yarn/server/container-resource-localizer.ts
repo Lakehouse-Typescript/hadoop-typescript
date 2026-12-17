@@ -7,7 +7,7 @@ import { YarnConfiguration } from '../../common/config/index.js';
 import { IOException } from '../../common/io/index.js';
 import { FileSystem, Path } from '../../common/fs/index.js';
 import { formatApplicationId } from '../protocol/application-client-protocol.js';
-import type { YarnContainerId } from '../protocol/scheduling-protocol.js';
+import { formatContainerId, type YarnContainerId } from '../protocol/scheduling-protocol.js';
 import {
   YarnLocalResourceType,
   YarnLocalResourceVisibility,
@@ -401,16 +401,6 @@ function userCacheSegment(user: string): string {
     && !user.includes('/') && !user.includes('\\') && !user.includes('\0')
     && (process.platform !== 'win32' || !isUnsafeWindowsPathSegment(user));
   return safe ? user : `user-${createHash('sha256').update(user, 'utf8').digest('hex')}`;
-}
-
-function formatContainerId(containerId: YarnContainerId): string {
-  const applicationId = containerId.applicationAttemptId.applicationId;
-  const epoch = containerId.id >> 40n;
-  const sequence = containerId.id & 0xffffffffffn;
-  const epochPrefix = epoch > 0n ? `e${epoch.toString().padStart(2, '0')}_` : '';
-  return `container_${epochPrefix}${applicationId.clusterTimestamp}_${applicationId.id.toString().padStart(4, '0')}`
-    + `_${containerId.applicationAttemptId.attemptId.toString().padStart(2, '0')}`
-    + `_${sequence.toString().padStart(6, '0')}`;
 }
 
 function filePermission(visibility: YarnLocalResourceVisibility): number {

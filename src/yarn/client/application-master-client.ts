@@ -1,6 +1,6 @@
 import { YarnConfiguration } from '../../common/config/index.js';
-import { HadoopRpcClient, type HadoopRpcClientOptions, type RpcCallOptions } from '../../common/ipc/index.js';
-import { parseYarnRpcAddress } from '../address.js';
+import { type HadoopRpcClientOptions, type HadoopRpcToken, type RpcCallOptions } from '../../common/ipc/index.js';
+import { YarnResourceManagerRpcClient } from './resource-manager-rpc-client.js';
 import {
   APPLICATION_MASTER_PROTOCOL_NAME,
   APPLICATION_MASTER_PROTOCOL_VERSION,
@@ -29,22 +29,21 @@ export interface YarnApplicationMasterClientOptions
 
 /** Client for the YARN ResourceManager ApplicationMaster protocol. */
 export class YarnApplicationMasterClient {
-  readonly #rpc: HadoopRpcClient;
+  readonly #rpc: YarnResourceManagerRpcClient;
 
-  private constructor(rpc: HadoopRpcClient) {
+  private constructor(rpc: YarnResourceManagerRpcClient) {
     this.#rpc = rpc;
   }
 
   static async connect(options: YarnApplicationMasterClientOptions = {}): Promise<YarnApplicationMasterClient> {
     const { host, port, configuration = new YarnConfiguration(), ...rpcOptions } = options;
-    const address = parseYarnRpcAddress(configuration.getTrimmed(
-      'yarn.resourcemanager.scheduler.address',
-      defaultSchedulerAddress,
-    ));
-    const rpc = await HadoopRpcClient.connect({
+    const rpc = await YarnResourceManagerRpcClient.connect({
       ...rpcOptions,
-      host: host ?? address.host,
-      port: port ?? address.port,
+      configuration,
+      ...(host === undefined ? {} : { host }),
+      ...(port === undefined ? {} : { port }),
+      addressKey: 'yarn.resourcemanager.scheduler.address',
+      defaultAddress: defaultSchedulerAddress,
       protocolName: APPLICATION_MASTER_PROTOCOL_NAME,
     });
     return new YarnApplicationMasterClient(rpc);
@@ -52,6 +51,10 @@ export class YarnApplicationMasterClient {
 
   close(): void {
     this.#rpc.close();
+  }
+
+  updateToken(token: HadoopRpcToken): void {
+    this.#rpc.updateToken(token);
   }
 
   async registerApplicationMaster(
