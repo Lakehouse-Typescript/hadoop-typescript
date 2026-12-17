@@ -1,7 +1,11 @@
-import { chmod, lstat, mkdir, open, readdir, readlink, rename, rm, rmdir, stat, symlink as createSymlink, unlink, utimes } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { access as accessFile, chmod, chown, copyFile, link, lstat, mkdir, open, readdir, readlink, realpath, rename, rm, rmdir, stat, statfs, symlink as createSymlink, unlink, utimes } from 'node:fs/promises';
 import type { BigIntStats } from 'node:fs';
 import { dirname, join, parse, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { Configuration } from '../config/configuration.js';
 import {
   AccessControlException,
@@ -13,15 +17,18 @@ import {
   ParentNotDirectoryException,
 } from './errors.js';
 import { FileStatus } from './file-status.js';
+import { FsStatus } from './fs-status.js';
 import { FileSystem, type CreateOptions } from './file-system.js';
-import { FsPermission } from './fs-permission.js';
+import { FsAction, FsPermission, isFsAction } from './fs-permission.js';
 import { HadoopUri, Path } from './path.js';
 import { FSDataInputStream, FSDataOutputStream } from './streams.js';
 
 const defaultLocalBlockSize = 32n * 1024n * 1024n;
+const execFileAsync = promisify(execFile);
 
 export class RawLocalFileSystem extends FileSystem {
   static readonly NAME = new HadoopUri('file', '', '/');
+  readonly #names = new Map<string, Promise<string>>();
 
   constructor(configuration = new Configuration()) {
     super(RawLocalFileSystem.NAME, configuration);
@@ -36,11 +43,33 @@ export class RawLocalFileSystem extends FileSystem {
     return this.makeQualified(new Path(process.env.HOME ?? process.env.USERPROFILE ?? process.cwd()));
   }
 
+  override async getStatus(path?: Path): Promise<FsStatus> {
+    const file = this.pathToFile(path ?? new Path('/'));
+    try {
+      const stats = await statfs(file, { bigint: true });
+      const capacity = stats.blocks * stats.bsize;
+      const remaining = stats.bfree * stats.bsize;
+      return new FsStatus(capacity, capacity - remaining, remaining);
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') return new FsStatus(0n, 0n, 0n);
+      throw mapFileSystemError(error, file, 'filesystem status');
+    }
+  }
+
   pathToFile(path: Path): string {
     const qualified = this.makeQualified(path);
     const uri = qualified.toUri();
     if (uri.scheme !== 'file') throw new HadoopIOException(`Unsupported local filesystem path: ${path}`);
-    return fileURLToPath(new URL(qualified.toString()));
+    return fileURLToPath(new URL(uri.toString()));
+  }
+
+  override async resolvePath(path: Path): Promise<Path> {
+    const file = this.pathToFile(path);
+    try {
+      return new Path(pathToFileURL(await realpath(file)));
+    } catch (error) {
+      throw mapFileSystemError(error, file, 'resolve');
+    }
   }
 
   async open(path: Path): Promise<FSDataInputStream> {
@@ -129,23 +158,87 @@ export class RawLocalFileSystem extends FileSystem {
   }
 
   override async concat(target: Path, sources: readonly Path[]): Promise<void> {
-    const output = await this.create(target);
+    if (sources.length === 0) throw new IllegalArgumentException('Concat requires at least one source');
+    const targetFile = this.pathToFile(target);
+    const sourceFiles = sources.map((source) => this.pathToFile(source));
+    const stage = join(dirname(targetFile), '._CONCAT_.' + randomUUID());
+    let staged = false;
     try {
-      for (const source of sources) {
-        const input = await this.open(source);
-        try {
-          const buffer = Buffer.alloc(4096);
-          while (true) {
-            const count = await input.read(buffer);
-            if (count < 0) break;
-            await output.write(buffer, 0, count);
+      const directory = await realpath(dirname(targetFile));
+      const targetMetadata = await lstat(targetFile, { bigint: true });
+      if (!targetMetadata.isFile()) throw new HadoopIOException('Concat target must be a regular file: ' + target);
+      await accessFile(targetFile, constants.W_OK);
+      const seen = new Set([targetMetadata.dev + ':' + targetMetadata.ino]);
+      const metadata: BigIntStats[] = [];
+      for (const file of sourceFiles) {
+        if (await realpath(dirname(file)) !== directory) throw new HadoopIOException('Concat files must share a directory: ' + file);
+        const info = await lstat(file, { bigint: true });
+        const identity = info.dev + ':' + info.ino;
+        if (!info.isFile() || seen.has(identity)) throw new HadoopIOException('Invalid concat source: ' + file);
+        seen.add(identity);
+        metadata.push(info);
+      }
+
+      await copyFile(targetFile, stage, constants.COPYFILE_EXCL);
+      staged = true;
+      await chmod(stage, 0o600);
+      const handle = await open(stage, 'a');
+      const output = new FSDataOutputStream(handle, { append: true, position: targetMetadata.size });
+      try {
+        const buffer = Buffer.allocUnsafe(128 * 1024);
+        for (const [index, file] of sourceFiles.entries()) {
+          const expected = metadata[index]!;
+          const input = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+          try {
+            if (!sameLocalFile(await input.stat({ bigint: true }), expected)) {
+              throw new HadoopIOException('Concat source changed: ' + file);
+            }
+            let remaining = expected.size;
+            while (remaining > 0n) {
+              const length = Number(remaining > BigInt(buffer.length) ? BigInt(buffer.length) : remaining);
+              const { bytesRead } = await input.read(buffer, 0, length, null);
+              if (bytesRead === 0) throw new HadoopIOException('Concat source ended early: ' + file);
+              await output.write(buffer, 0, bytesRead);
+              remaining -= BigInt(bytesRead);
+            }
+          } finally {
+            await input.close();
           }
-        } finally {
-          await input.close();
+        }
+        await output.hsync();
+      } finally {
+        await output.close();
+      }
+      const stageInfo = await lstat(stage, { bigint: true });
+      if (stageInfo.uid !== targetMetadata.uid || stageInfo.gid !== targetMetadata.gid) {
+        await chown(stage, Number(targetMetadata.uid), Number(targetMetadata.gid));
+      }
+      await chmod(stage, Number(targetMetadata.mode & 0o7777n));
+      if (!sameLocalFile(await lstat(targetFile, { bigint: true }), targetMetadata)) {
+        throw new HadoopIOException('Concat target changed: ' + target);
+      }
+      for (const [index, file] of sourceFiles.entries()) {
+        if (!sameLocalFile(await lstat(file, { bigint: true }), metadata[index]!)) {
+          throw new HadoopIOException('Concat source changed: ' + file);
         }
       }
+      await rename(stage, targetFile);
+      staged = false;
+      for (const [index, file] of sourceFiles.entries()) {
+        try {
+          if (!sameLocalFile(await lstat(file, { bigint: true }), metadata[index]!)) {
+            throw new HadoopIOException('Source changed');
+          }
+          await unlink(file);
+        } catch (error) {
+          throw new HadoopIOException('Concat completed; could not remove source: ' + file, { cause: error });
+        }
+      }
+    } catch (error) {
+      if (error instanceof HadoopIOException) throw error;
+      throw mapFileSystemError(error, targetFile, 'concat');
     } finally {
-      await output.close();
+      if (staged) await unlink(stage).catch(() => undefined);
     }
   }
 
@@ -186,6 +279,25 @@ export class RawLocalFileSystem extends FileSystem {
       const code = errorCode(error);
       if (code === 'ENOENT' && parent !== undefined && !(await this.exists(parent))) return false;
       throw mapFileSystemError(error, `${sourceFile} -> ${destinationFile}`, 'rename');
+    }
+  }
+
+  override async renameFile(source: Path, destination: Path, overwrite = false): Promise<boolean> {
+    const from = this.pathToFile(source);
+    const to = this.pathToFile(destination);
+    try {
+      if (!(await lstat(from)).isFile()) throw new HadoopIOException('Expected a regular file: ' + source);
+      if (overwrite) {
+        await rename(from, to);
+      } else {
+        // A hard link publishes the complete file without replacing a concurrent writer.
+        await link(from, to);
+        await unlink(from).catch(() => undefined);
+      }
+      return true;
+    } catch (error) {
+      if (!overwrite && errorCode(error) === 'EEXIST') return false;
+      throw mapFileSystemError(error, from + ' -> ' + to, 'rename file');
     }
   }
 
@@ -279,7 +391,7 @@ export class RawLocalFileSystem extends FileSystem {
     const file = this.pathToFile(qualified);
     try {
       const metadata = await stat(file, { bigint: true });
-      return this.toFileStatus(metadata, qualified);
+      return await this.toFileStatus(metadata, qualified);
     } catch (error) {
       throw mapFileSystemError(error, file, 'stat');
     }
@@ -292,6 +404,34 @@ export class RawLocalFileSystem extends FileSystem {
       await chmod(file, permission.toShort());
     } catch (error) {
       throw mapFileSystemError(error, file, 'set permission');
+    }
+  }
+
+  override async setOwner(path: Path, owner?: string, group?: string): Promise<void> {
+    if (owner === undefined && group === undefined) {
+      throw new HadoopIOException('Owner and group must not both be unset');
+    }
+    const file = this.pathToFile(path);
+    try {
+      const metadata = await stat(file, { bigint: true });
+      const uid = owner === undefined ? Number(metadata.uid) : await resolveLocalId(owner, 'user');
+      const gid = group === undefined ? Number(metadata.gid) : await resolveLocalId(group, 'group');
+      await chown(file, uid, gid);
+    } catch (error) {
+      throw mapFileSystemError(error, file, 'set owner');
+    }
+  }
+
+  override async access(path: Path, action: FsAction): Promise<void> {
+    if (!isFsAction(action)) throw new IllegalArgumentException('Invalid filesystem action: ' + action);
+    const file = this.pathToFile(path);
+    const mode = ((action & FsAction.READ) !== 0 ? constants.R_OK : 0)
+      | ((action & FsAction.WRITE) !== 0 ? constants.W_OK : 0)
+      | ((action & FsAction.EXECUTE) !== 0 ? constants.X_OK : 0);
+    try {
+      await accessFile(file, mode);
+    } catch (error) {
+      throw mapFileSystemError(error, file, 'access');
     }
   }
 
@@ -322,7 +462,7 @@ export class RawLocalFileSystem extends FileSystem {
     try {
       const metadata = await lstat(file, { bigint: true });
       const symlink = metadata.isSymbolicLink() ? new Path(await readlink(file)) : undefined;
-      return this.toFileStatus(metadata, qualified, symlink);
+      return await this.toFileStatus(metadata, qualified, symlink);
     } catch (error) {
       throw mapFileSystemError(error, file, 'lstat');
     }
@@ -367,14 +507,18 @@ export class RawLocalFileSystem extends FileSystem {
     }
   }
 
-  private toFileStatus(
+  private async toFileStatus(
     metadata: BigIntStats,
     path: Path,
     symlink?: Path,
-  ): FileStatus {
+  ): Promise<FileStatus> {
     const directory = metadata.isDirectory();
     const length = directory || symlink !== undefined ? 0n : metadata.size;
     const mode = Number(metadata.mode & 0o7777n);
+    const [owner, group] = await Promise.all([
+      this.localName(metadata.uid, 'user'),
+      this.localName(metadata.gid, 'group'),
+    ]);
     return new FileStatus({
       length,
       directory,
@@ -383,11 +527,21 @@ export class RawLocalFileSystem extends FileSystem {
       modificationTime: metadata.mtimeMs,
       accessTime: metadata.atimeMs,
       permission: new FsPermission(mode),
-      owner: String(metadata.uid),
-      group: String(metadata.gid),
+      owner,
+      group,
       path,
       ...(symlink === undefined ? {} : { symlink }),
     });
+  }
+
+  private localName(id: bigint, kind: 'user' | 'group'): Promise<string> {
+    const key = kind + ':' + id;
+    let name = this.#names.get(key);
+    if (name === undefined) {
+      name = lookupLocalName(id, kind);
+      this.#names.set(key, name);
+    }
+    return name;
   }
 }
 
@@ -398,10 +552,66 @@ function isPathWithin(parent: Path, candidate: Path): boolean {
     || candidatePath.startsWith(parentPath === '/' ? '/' : `${parentPath}/`);
 }
 
+function sameLocalFile(left: BigIntStats, right: BigIntStats): boolean {
+  return left.dev === right.dev && left.ino === right.ino && left.size === right.size
+    && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
+}
+
 function errorCode(error: unknown): string | undefined {
   return typeof error === 'object' && error !== null && 'code' in error
     ? String((error as NodeJS.ErrnoException).code)
     : undefined;
+}
+
+async function resolveLocalId(name: string, kind: 'user' | 'group'): Promise<number> {
+  if (/^\d+$/.test(name)) return parseLocalId(name, kind);
+  if (!/^[A-Za-z_][A-Za-z0-9_.-]*\$?$/.test(name)) {
+    throw new IllegalArgumentException('Invalid local ' + kind + ' name: ' + name);
+  }
+  try {
+    if (kind === 'user') {
+      const { stdout } = await execFileAsync('id', ['-u', name], { encoding: 'utf8' });
+      return parseLocalId(stdout.trim(), kind);
+    }
+    if (process.platform === 'darwin') {
+      const { stdout } = await execFileAsync('dscl', ['.', '-read', '/Groups/' + name, 'PrimaryGroupID'], { encoding: 'utf8' });
+      return parseLocalId(stdout.trim().split(/\s+/).at(-1) ?? '', kind);
+    }
+    const { stdout } = await execFileAsync('getent', ['group', name], { encoding: 'utf8' });
+    return parseLocalId(stdout.trim().split(':')[2] ?? '', kind);
+  } catch (error) {
+    throw new HadoopIOException('Could not resolve local ' + kind + ': ' + name, { cause: error });
+  }
+}
+
+async function lookupLocalName(id: bigint, kind: 'user' | 'group'): Promise<string> {
+  const fallback = id.toString();
+  if (process.platform === 'win32') return fallback;
+  try {
+    if (process.platform === 'darwin' && kind === 'group') {
+      const { stdout } = await execFileAsync('dscacheutil', ['-q', 'group', '-a', 'gid', fallback], { encoding: 'utf8' });
+      return /^name:\s*(.+)$/m.exec(stdout)?.[1]?.trim() || fallback;
+    }
+    const { stdout } = await execFileAsync('getent', [kind === 'user' ? 'passwd' : 'group', fallback], { encoding: 'utf8' });
+    return stdout.split(':')[0]?.trim() || fallback;
+  } catch {
+    if (kind === 'user') {
+      try {
+        const { stdout } = await execFileAsync('id', ['-nu', fallback], { encoding: 'utf8' });
+        return stdout.trim() || fallback;
+      } catch { /* Keep the numeric ID when the system has no name. */ }
+    }
+    return fallback;
+  }
+}
+
+function parseLocalId(value: string, kind: string): number {
+  if (!/^\d+$/.test(value)) throw new IllegalArgumentException('Invalid local ' + kind + ' ID: ' + value);
+  const id = Number(value);
+  if (!Number.isSafeInteger(id) || id < 0 || id > 0xffff_ffff) {
+    throw new IllegalArgumentException('Local ' + kind + ' ID is out of range: ' + value);
+  }
+  return id;
 }
 
 function toOptionalDate(value: number | bigint, name: string): Date | undefined {

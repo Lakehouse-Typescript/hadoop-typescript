@@ -42,12 +42,25 @@ export type {
   UserInformation,
 } from './rpc-protocol.js';
 export type { HadoopRpcToken, HadoopRpcTokenCredentials, HadoopRpcTokenResolver } from './rpc-sasl.js';
-export { HadoopRpcClient, RemoteRpcException } from './rpc-client.js';
-export type { HadoopRpcClientOptions, RpcCallOptions, RpcResponse } from './rpc-client.js';
+export { HadoopRpcAuthenticationException, HadoopRpcClient, RemoteRpcException } from './rpc-client.js';
+export type {
+  HadoopRpcClientConfiguration,
+  HadoopRpcClientOptions,
+  RpcCallOptions,
+  RpcResponse,
+} from './rpc-client.js';
 export { HadoopRpcServer } from './rpc-server.js';
 export type {
   HadoopRpcCallContext,
   HadoopRpcMethodHandler,
   HadoopRpcProtocol,
+  HadoopRpcProxyUserAuthorizer,
+  HadoopRpcConnectionAuthorizer,
   HadoopRpcServerOptions,
 } from './rpc-server.js';
+export {
+  getHadoopRpcKerberosClientOptions, getHadoopRpcKerberosServerOptions, isHadoopRpcSecurityEnabled,
+  createHadoopRpcProxyUserAuthorizer, createHadoopRpcSecurityPolicy,
+} from './rpc-authentication.js';
+export { parseHadoopRpcQop, resolveHadoopKerberosPrincipal } from './kerberos-sasl.js';
+export type { HadoopRpcKerberosClientOptions, HadoopRpcKerberosServerOptions, HadoopRpcQop } from './kerberos-sasl.js';

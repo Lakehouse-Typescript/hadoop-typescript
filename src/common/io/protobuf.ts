@@ -201,6 +201,10 @@ export class ProtobufReader {
     return bytes;
   }
 
+  readRawVarint(): bigint {
+    return this.#readVarint();
+  }
+
   nextField(): ProtobufFieldTag | null {
     if (this.isAtEnd) return null;
     const tag = this.#readVarint();

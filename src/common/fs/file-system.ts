@@ -1,4 +1,6 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Configuration } from '../config/configuration.js';
+import { IOException } from '../io/errors.js';
 import {
   HadoopIOException,
   IllegalArgumentException,
@@ -6,9 +8,20 @@ import {
   UnsupportedOperationException,
 } from './errors.js';
 import { FileStatus } from './file-status.js';
+import type { FileChecksum } from './file-checksum.js';
+import { FsStatus } from './fs-status.js';
 import { ContentSummary } from './content-summary.js';
 import { QuotaUsage } from './quota-usage.js';
 import type { FileBlockLocation } from './file-block-location.js';
+import type {
+  HdfsAddErasureCodingPolicyResult, HdfsErasureCodingPolicy, HdfsErasureCodingPolicyDefinition,
+  HdfsErasureCodingTopologyResult,
+} from '../../hdfs/protocol/erasure-coding-policy.js';
+import type {
+  HdfsSnapshotDiffCursor, HdfsSnapshotDiffListing, HdfsSnapshotDiffReport,
+} from '../../hdfs/protocol/snapshot-diff.js';
+import type { HdfsDelegationToken } from '../../hdfs/protocol/delegation-token.js';
+import { iterateSnapshotDiffListings } from '../../hdfs/protocol/snapshot-diff-iterator.js';
 import { GlobPattern, unescapeGlobPattern } from './glob-pattern.js';
 import { FsAction, FsPermission } from './fs-permission.js';
 import type { AclEntry, AclStatus } from './acl.js';
@@ -21,6 +34,7 @@ import { FileSystemStatistics } from './file-system-statistics.js';
 
 export interface CreateOptions {
   overwrite?: boolean;
+  createParent?: boolean;
   permission?: FsPermission;
   replication?: number;
   blockSize?: bigint;
@@ -28,6 +42,8 @@ export interface CreateOptions {
 }
 
 export type FileSystemFactory = (configuration: Configuration, uri: HadoopUri) => FileSystem;
+
+const fileSystemScope = new AsyncLocalStorage<Set<FileSystem>>();
 
 export abstract class FileSystem {
   static readonly DEFAULT_FS = 'fs.defaultFS';
@@ -60,6 +76,18 @@ export abstract class FileSystem {
     return Path.fromUri(value).toUri();
   }
 
+  /** Closes filesystems opened by an operation when it finishes. */
+  static async withFileSystemScope<T>(operation: () => Promise<T>): Promise<T> {
+    const filesystems = new Set<FileSystem>();
+    return fileSystemScope.run(filesystems, async () => {
+      try {
+        return await operation();
+      } finally {
+        await Promise.allSettled([...filesystems].map((filesystem) => filesystem.close()));
+      }
+    });
+  }
+
   static get(configuration?: Configuration): FileSystem;
   static get(uri: string | URL | HadoopUri | Path, configuration?: Configuration): FileSystem;
   static get(
@@ -86,7 +114,9 @@ export abstract class FileSystem {
     if (scheme === undefined) throw new UnsupportedFileSystemException(`No filesystem scheme in URI ${uri.toString()}`);
     const factory = this.#factories.get(scheme);
     if (factory === undefined) throw new UnsupportedFileSystemException(`No filesystem implementation is registered for scheme: ${scheme}`);
-    return factory(conf, uri);
+    const filesystem = factory(conf, uri);
+    fileSystemScope.getStore()?.add(filesystem);
+    return filesystem;
   }
 
   getConf(): Configuration {
@@ -104,6 +134,19 @@ export abstract class FileSystem {
   getScheme(): string {
     if (this.#uri.scheme === undefined) throw new HadoopIOException('Filesystem URI has no scheme');
     return this.#uri.scheme;
+  }
+
+  /** Resolves the filesystem identity and working directory when needed. */
+  async initialize(): Promise<void> {}
+
+  protected async qualifyPath(path: Path): Promise<Path> {
+    if (!path.isAbsolute()) await this.initialize();
+    return this.makeQualified(path);
+  }
+
+  /** Obtains a delegation token when the filesystem supports them. */
+  async getDelegationToken(_renewer?: string): Promise<HdfsDelegationToken | undefined> {
+    return undefined;
   }
 
   getWorkingDirectory(): Path {
@@ -135,6 +178,55 @@ export abstract class FileSystem {
 
   getDefaultReplication(_path?: Path): number {
     return 1;
+  }
+
+  async getEnclosingRoot(path: Path): Promise<Path> {
+    this.makeQualified(path);
+    return this.makeQualified(new Path('/'));
+  }
+
+  async msync(): Promise<void> {
+    throw new UnsupportedOperationException(`${this.constructor.name} does not support msync`);
+  }
+
+  async getStatus(_path?: Path): Promise<FsStatus> {
+    const unlimited = 0x7fff_ffff_ffff_ffffn;
+    return new FsStatus(unlimited, 0n, unlimited);
+  }
+
+  async getFileChecksum(_path: Path, _length?: number | bigint): Promise<FileChecksum | undefined> {
+    return undefined;
+  }
+
+  async getTrashRoot(_path?: Path): Promise<Path> {
+    await this.initialize();
+    return this.makeQualified(new Path(this.getHomeDirectory(), '.Trash'));
+  }
+
+  async getTrashRoots(allUsers: boolean): Promise<readonly FileStatus[]> {
+    await this.initialize();
+    const roots: FileStatus[] = [];
+    const home = this.getHomeDirectory();
+    try {
+      if (!allUsers) {
+        const trash = new Path(home, '.Trash');
+        if (await this.exists(trash)) roots.push(await this.getFileStatus(trash));
+      } else {
+        const parent = home.getParent();
+        if (parent !== undefined && await this.exists(parent)) {
+          for (const candidate of await this.listStatus(parent)) {
+            const trash = new Path(candidate.getPath(), '.Trash');
+            if (await this.exists(trash)) {
+              candidate.setPath(trash);
+              roots.push(candidate);
+            }
+          }
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof IOException)) throw error;
+    }
+    return roots;
   }
 
   async exists(path: Path): Promise<boolean> {
@@ -195,7 +287,7 @@ export abstract class FileSystem {
       const current = pending.pop()!;
       if (current.isDirectory()) {
         const directoryPath = current.getPath();
-        const key = directoryPath.toString();
+        const key = (await this.resolvePath(directoryPath)).toString();
         if (visitedDirectories.has(key)) continue;
         visitedDirectories.add(key);
         directoryCount += 1n;
@@ -237,6 +329,10 @@ export abstract class FileSystem {
     throw new UnsupportedOperationException(`${this.constructor.name} does not support unsetting block storage policies`);
   }
 
+  async satisfyStoragePolicy(_path: Path): Promise<void> {
+    throw new UnsupportedOperationException(`${this.constructor.name} does not support satisfying block storage policies`);
+  }
+
   async getStoragePolicy(_path: Path): Promise<BlockStoragePolicy> {
     throw new UnsupportedOperationException(`${this.constructor.name} does not support reading block storage policies`);
   }
@@ -249,11 +345,88 @@ export abstract class FileSystem {
     return this.getAllStoragePolicies();
   }
 
+  async setErasureCodingPolicy(_path: Path, _policyName?: string): Promise<void> {
+    throw new UnsupportedOperationException(`${this.constructor.name} does not support setting erasure coding policies`);
+  }
+
+  async unsetErasureCodingPolicy(_path: Path): Promise<void> {
+    throw new UnsupportedOperationException(`${this.constructor.name} does not support unsetting erasure coding policies`);
+  }
+
+  async getErasureCodingPolicy(_path: Path): Promise<HdfsErasureCodingPolicy | undefined> {
+    throw new UnsupportedOperationException(`${this.constructor.name} does not support reading erasure coding policies`);
+  }
+
+  async getAllErasureCodingPolicies(): Promise<readonly HdfsErasureCodingPolicy[]> {
+    throw new UnsupportedOperationException(`${this.constructor.name} does not support listing erasure coding policies`);
+  }
+
+  async getAllErasureCodingCodecs(): Promise<Readonly<Record<string, string>>> {
+    throw new UnsupportedOperationException(`${this.constructor.name} does not support listing erasure coding codecs`);
+  }
+
+  async addErasureCodingPolicies(_definitions: readonly HdfsErasureCodingPolicyDefinition[]): Promise<readonly HdfsAddErasureCodingPolicyResult[]> {
+    throw new UnsupportedOperationException(`${this.constructor.name} does not support adding erasure coding policies`);
+  }
+
+  async enableErasureCodingPolicy(_name: string): Promise<void> {
+    throw new UnsupportedOperationException(`${this.constructor.name} does not support enabling erasure coding policies`);
+  }
+
+  async disableErasureCodingPolicy(_name: string): Promise<void> {
+    throw new UnsupportedOperationException(`${this.constructor.name} does not support disabling erasure coding policies`);
+  }
+
+  async removeErasureCodingPolicy(_name: string): Promise<void> {
+    throw new UnsupportedOperationException(`${this.constructor.name} does not support removing erasure coding policies`);
+  }
+
+  async getECTopologyResultForPolicies(_names: readonly string[] = []): Promise<HdfsErasureCodingTopologyResult> {
+    throw new UnsupportedOperationException(`${this.constructor.name} does not support verifying erasure coding topology`);
+  }
+
+  async allowSnapshot(_path: Path): Promise<void> {
+    throw new UnsupportedOperationException(this.constructor.name + ' does not support snapshots');
+  }
+
+  async disallowSnapshot(_path: Path): Promise<void> {
+    throw new UnsupportedOperationException(this.constructor.name + ' does not support snapshots');
+  }
+
+  async createSnapshot(_path: Path, _snapshotName?: string): Promise<Path> {
+    throw new UnsupportedOperationException(this.constructor.name + ' does not support snapshots');
+  }
+
+  async renameSnapshot(_path: Path, _oldName: string, _newName: string): Promise<void> {
+    throw new UnsupportedOperationException(this.constructor.name + ' does not support snapshots');
+  }
+
+  async deleteSnapshot(_path: Path, _snapshotName: string): Promise<void> {
+    throw new UnsupportedOperationException(this.constructor.name + ' does not support snapshots');
+  }
+
+  async getSnapshotDiffReport(_path: Path, _from: string, _to: string): Promise<HdfsSnapshotDiffReport> {
+    throw new UnsupportedOperationException(this.constructor.name + ' does not support snapshot differences');
+  }
+
+  async getSnapshotDiffReportListing(
+    _path: Path, _from: string, _to: string, _cursor?: HdfsSnapshotDiffCursor,
+  ): Promise<HdfsSnapshotDiffListing> {
+    throw new UnsupportedOperationException(this.constructor.name + ' does not support snapshot differences');
+  }
+
+  snapshotDiffReportListingRemoteIterator(path: Path, from: string, to: string): AsyncGenerator<HdfsSnapshotDiffListing> {
+    if (from.length === 0 || to.length === 0) {
+      throw new UnsupportedOperationException('Snapshot diff iteration requires two named snapshots');
+    }
+    return iterateSnapshotDiffListings((cursor) => this.getSnapshotDiffReportListing(path, from, to, cursor));
+  }
+
   async globStatus(
     pathPattern: Path,
     filter: (path: Path) => boolean = () => true,
   ): Promise<FileStatus[] | null> {
-    const qualified = this.makeQualified(pathPattern);
+    const qualified = await this.qualifyPath(pathPattern);
     const uri = qualified.toUri();
     const segments = uri.path.split('/').filter((segment) => segment.length > 0);
     const patterns = segments.map((segment) => new GlobPattern(segment));
@@ -393,6 +566,12 @@ export abstract class FileSystem {
   abstract create(path: Path, options?: CreateOptions): Promise<FSDataOutputStream>;
   abstract append(path: Path): Promise<FSDataOutputStream>;
   abstract rename(source: Path, destination: Path): Promise<boolean>;
+
+  /** Atomically publish a file, returning false if the destination exists and overwrite is false. */
+  async renameFile(_source: Path, _destination: Path, _overwrite = false): Promise<boolean> {
+    throw new UnsupportedOperationException(this.constructor.name + ' does not support atomic file publication');
+  }
+
   abstract delete(path: Path, recursive?: boolean): Promise<boolean>;
   abstract listStatus(path: Path): Promise<FileStatus[]>;
   abstract mkdirs(path: Path, permission?: FsPermission): Promise<boolean>;

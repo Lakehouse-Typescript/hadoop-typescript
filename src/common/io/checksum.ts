@@ -24,6 +24,60 @@ export class CRC32 {
   }
 }
 
+/** Incremental CRC32C used by Hadoop data checksums. */
+export class CRC32C {
+  #state = 0xffff_ffff;
+
+  update(data: Uint8Array, offset = 0, length = data.byteLength - offset): this {
+    validateRange(data.byteLength, offset, length);
+    this.#state = updateCrc(crc32cTable, this.#state, data, offset, offset + length);
+    return this;
+  }
+
+  digest(): number { return (this.#state ^ 0xffff_ffff) >>> 0; }
+}
+
+/** Combine two finalized CRCs as if their input bytes had been concatenated. */
+export function combineCrc32(first: number, second: number, secondLength: bigint, type: ChecksumType): number {
+  if (secondLength < 0n) throw new RangeError('CRC length must not be negative');
+  if (type !== ChecksumType.CRC32 && type !== ChecksumType.CRC32C) throw new RangeError('A CRC type is required');
+  if (secondLength === 0n) return first >>> 0;
+  const odd = new Uint32Array(32);
+  const even = new Uint32Array(32);
+  odd[0] = type === ChecksumType.CRC32 ? 0xedb88320 : 0x82f63b78;
+  let row = 1;
+  for (let index = 1; index < 32; index += 1) {
+    odd[index] = row;
+    row = (row << 1) >>> 0;
+  }
+  const times = (matrix: Uint32Array, value: number): number => {
+    let result = 0;
+    let index = 0;
+    for (let bits = value >>> 0; bits !== 0; bits >>>= 1) {
+      if ((bits & 1) !== 0) result ^= matrix[index]!;
+      index += 1;
+    }
+    return result >>> 0;
+  };
+  const square = (out: Uint32Array, matrix: Uint32Array): void => {
+    for (let index = 0; index < 32; index += 1) out[index] = times(matrix, matrix[index]!);
+  };
+  square(even, odd);
+  square(odd, even);
+  let crc = first >>> 0;
+  let length = secondLength;
+  do {
+    square(even, odd);
+    if ((length & 1n) !== 0n) crc = times(even, crc);
+    length >>= 1n;
+    if (length === 0n) break;
+    square(odd, even);
+    if ((length & 1n) !== 0n) crc = times(odd, crc);
+    length >>= 1n;
+  } while (length !== 0n);
+  return (crc ^ second) >>> 0;
+}
+
 /** Hadoop's chunked block checksum format. */
 export class DataChecksum {
   readonly #type: ChecksumType;

@@ -152,6 +152,18 @@ export class FileStatus {
   }
 }
 
+export function copyFileStatusWithPath(status: FileStatus, path: Path): FileStatus {
+  return new FileStatus({
+    path, length: status.getLen(), fileId: status.getFileId(), directory: status.isDirectory(),
+    replication: status.getReplication(), blockSize: status.getBlockSize(),
+    modificationTime: status.getModificationTime(), accessTime: status.getAccessTime(),
+    permission: status.getPermission(), owner: status.getOwner(), group: status.getGroup(),
+    hasAcl: status.hasAcl(), encrypted: status.isEncrypted(), erasureCoded: status.isErasureCoded(),
+    snapshotEnabled: status.isSnapshotEnabled(),
+    ...(status.isSymlink() ? { symlink: status.getSymlink() } : {}),
+  });
+}
+
 function toLong(value: number | bigint, name: string): bigint {
   if (typeof value === 'bigint') return value;
   if (!Number.isSafeInteger(value)) {

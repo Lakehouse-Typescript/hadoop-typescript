@@ -2,6 +2,8 @@ import type { FileHandle } from 'node:fs/promises';
 import { EOFException } from '../io/errors.js';
 import { HadoopIOException } from './errors.js';
 import type { FileSystemStatistics } from './file-system-statistics.js';
+import { HdfsSyncFlag, hdfsSyncFlags } from '../../hdfs/protocol/sync-flag.js';
+import { UnsupportedOperationException } from './errors.js';
 
 export interface FSDataInputBackend {
   readAt(buffer: Uint8Array, position: bigint, offset: number, length: number): Promise<number>;
@@ -14,8 +16,10 @@ export interface FSDataOutputBackend {
   write(data: Uint8Array | string, offset?: number, length?: number): Promise<void>;
   flush(): Promise<void>;
   hflush(): Promise<void>;
-  hsync(): Promise<void>;
+  hsync(flags?: Iterable<HdfsSyncFlag>): Promise<void>;
+  hasCapability?(capability: string): boolean;
   close(): Promise<void>;
+  abort?(): Promise<void>;
 }
 
 export class FSDataInputStream {
@@ -210,16 +214,36 @@ export class FSDataOutputStream {
     else await this.flush();
   }
 
-  async hsync(): Promise<void> {
+  async hsync(flags: Iterable<HdfsSyncFlag> = []): Promise<void> {
     this.ensureOpen();
-    if (this.#backend !== undefined) await this.#backend.hsync();
-    else await this.#handle!.sync();
+    const syncFlags = hdfsSyncFlags(flags);
+    if (this.#backend !== undefined) await this.#backend.hsync(syncFlags);
+    else {
+      if (syncFlags.has(HdfsSyncFlag.END_BLOCK)) {
+        throw new UnsupportedOperationException('Local output streams do not support ending an HDFS block');
+      }
+      await this.#handle!.sync();
+    }
+  }
+
+  hasCapability(capability: string): boolean {
+    if (this.#backend !== undefined) return this.#backend.hasCapability?.(capability) ?? false;
+    return capability.toLowerCase() === 'hflush' || capability.toLowerCase() === 'hsync';
   }
 
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
     if (this.#backend !== undefined) await this.#backend.close();
+    else await this.#handle!.close();
+  }
+
+  /** Stops a write after its source has failed. */
+  async abort(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    if (this.#backend?.abort !== undefined) await this.#backend.abort();
+    else if (this.#backend !== undefined) await this.#backend.close();
     else await this.#handle!.close();
   }
 

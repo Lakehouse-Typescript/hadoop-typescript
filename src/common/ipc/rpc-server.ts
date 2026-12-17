@@ -1,5 +1,18 @@
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import { encodeDelimitedMessage, IOException, ProtobufReader } from '../io/index.js';
+import { AccessControlException } from '../fs/errors.js';
+import { loadHadoopGssApi } from '../security/gssapi.js';
+import {
+  HadoopKerberosSaslServer, HadoopRpcUnwrappedFrames, parseHadoopRpcQop, splitHadoopKerberosPrincipal,
+  type HadoopRpcKerberosServerOptions, type HadoopRpcQop,
+} from './kerberos-sasl.js';
+import { HadoopDigestRpcSecurityLayer, type HadoopRpcSecurityLayer } from './rpc-security-layer.js';
+import type { HadoopRpcProxyUserAuthorizer } from './rpc-proxy-user.js';
+import type { HadoopRpcConnectionAuthorizer } from './rpc-service-authorization.js';
+import type { HadoopUserNameMapper } from '../security/kerberos-name.js';
+export type { HadoopRpcProxyUserAuthorizer } from './rpc-proxy-user.js';
+export type { HadoopRpcConnectionAuthorizer } from './rpc-service-authorization.js';
+import { getHadoopRpcExceptionClassName } from './rpc-exception.js';
 import {
   createDigestMd5ServerChallenge,
   createDigestMd5ServerProofChallenge,
@@ -42,6 +55,9 @@ export interface HadoopRpcCallContext {
   readonly retryCount: number;
   readonly remoteAddress: string | undefined;
   readonly authenticatedUser?: string;
+  readonly authenticatedTokenIdentifier?: Buffer;
+  readonly shortUserName?: string;
+  readonly shortRealUserName?: string;
 }
 
 export type HadoopRpcMethodHandler = (
@@ -60,6 +76,12 @@ export interface HadoopRpcServerOptions {
   readonly port: number;
   readonly maximumRequestLength?: number;
   readonly tokenResolver?: HadoopRpcTokenResolver;
+  readonly requireSaslAuthentication?: boolean;
+  readonly kerberos?: HadoopRpcKerberosServerOptions;
+  readonly protection?: readonly HadoopRpcQop[];
+  readonly authorizeProxyUser?: HadoopRpcProxyUserAuthorizer;
+  readonly authorizeConnection?: HadoopRpcConnectionAuthorizer;
+  readonly mapUserName?: HadoopUserNameMapper;
 }
 
 interface RegisteredProtocol {
@@ -79,6 +101,14 @@ interface RpcConnection {
   clientId: Buffer | undefined;
   connectionContext: IpcConnectionContext | undefined;
   authenticatedUser: string | undefined;
+  authenticatedRealUser: string | undefined;
+  shortUserName: string | undefined;
+  shortRealUserName: string | undefined;
+  authenticatedTokenIdentifier: Buffer | undefined;
+  kerberosSasl: HadoopKerberosSaslServer | undefined;
+  securityLayer: HadoopRpcSecurityLayer | undefined;
+  unwrappedFrames: HadoopRpcUnwrappedFrames | undefined;
+  sendQueue: Promise<void>;
 }
 
 /** Hadoop IPC server for simple and token-authenticated protocol-buffer services. */
@@ -87,6 +117,8 @@ export class HadoopRpcServer {
   readonly #server: Server;
   readonly #protocols = new Map<string, RegisteredProtocol>();
   readonly #connections = new Set<RpcConnection>();
+  #starting: Promise<void> | undefined;
+  #closing: Promise<void> | undefined;
   #listening = false;
   #closed = false;
 
@@ -98,12 +130,20 @@ export class HadoopRpcServer {
     if (!Number.isSafeInteger(maximumRequestLength) || maximumRequestLength < 1 || maximumRequestLength > 0x7fffffff) {
       throw new RangeError(`Invalid maximum Hadoop RPC request length: ${maximumRequestLength}`);
     }
-    this.#options = { ...options, maximumRequestLength };
+    const protection = parseHadoopRpcQop((options.protection ?? options.kerberos?.qop ?? ['authentication']).join(','));
+    let kerberos = options.kerberos;
+    if (kerberos !== undefined) {
+      splitHadoopKerberosPrincipal(kerberos.principal);
+      kerberos = { ...kerberos, qop: kerberos.qop ?? protection, gssApi: kerberos.gssApi ?? loadHadoopGssApi() };
+    }
+    this.#options = { ...options, maximumRequestLength, protection, ...(kerberos === undefined ? {} : { kerberos }) };
     this.#server = createServer((socket) => this.accept(socket));
   }
 
   registerProtocol(protocol: HadoopRpcProtocol): void {
-    if (this.#listening) throw new IOException('Hadoop RPC protocols must be registered before the server starts');
+    if (this.#listening || this.#starting !== undefined || this.#closed) {
+      throw new IOException('Hadoop RPC protocols must be registered before the server starts');
+    }
     if (protocol.protocolName.length === 0) throw new RangeError('Hadoop RPC protocol name must not be empty');
     const protocolVersion = typeof protocol.protocolVersion === 'bigint'
       ? protocol.protocolVersion
@@ -123,7 +163,8 @@ export class HadoopRpcServer {
   async listen(): Promise<void> {
     if (this.#closed) throw new IOException('Hadoop RPC server is closed');
     if (this.#listening) return;
-    await new Promise<void>((resolve, reject) => {
+    if (this.#starting !== undefined) return this.#starting;
+    const starting = new Promise<void>((resolve, reject) => {
       const onError = (error: Error): void => {
         this.#server.off('listening', onListening);
         reject(new IOException('Could not start Hadoop RPC server', { cause: error }));
@@ -131,12 +172,22 @@ export class HadoopRpcServer {
       const onListening = (): void => {
         this.#server.off('error', onError);
         this.#listening = true;
-        resolve();
+        if (this.#closed) reject(new IOException('Hadoop RPC server is closed'));
+        else resolve();
       };
       this.#server.once('error', onError);
       this.#server.once('listening', onListening);
-      this.#server.listen(this.#options.port, this.#options.host ?? '127.0.0.1');
+      try {
+        this.#server.listen(this.#options.port, this.#options.host ?? '127.0.0.1');
+      } catch (error) {
+        this.#server.off('error', onError);
+        this.#server.off('listening', onListening);
+        reject(new IOException('Could not start Hadoop RPC server', { cause: error }));
+      }
     });
+    this.#starting = starting;
+    try { await starting; }
+    finally { if (this.#starting === starting) this.#starting = undefined; }
   }
 
   getAddress(): AddressInfo {
@@ -145,14 +196,20 @@ export class HadoopRpcServer {
     return address;
   }
 
-  async close(): Promise<void> {
-    if (this.#closed) return;
+  close(): Promise<void> {
+    if (this.#closing !== undefined) return this.#closing;
     this.#closed = true;
+    this.#closing = this.#closeServer();
+    return this.#closing;
+  }
+
+  async #closeServer(): Promise<void> {
     for (const connection of this.#connections) connection.socket.destroy();
+    await this.#starting?.catch(() => undefined);
     if (!this.#listening) return;
     await new Promise<void>((resolve, reject) => {
       this.#server.close((error) => {
-        if (error !== undefined) reject(new IOException('Could not close Hadoop RPC server', { cause: error }));
+        if (error) reject(new IOException('Could not close Hadoop RPC server', { cause: error }));
         else resolve();
       });
     });
@@ -177,14 +234,29 @@ export class HadoopRpcServer {
       clientId: undefined,
       connectionContext: undefined,
       authenticatedUser: undefined,
+      authenticatedRealUser: undefined,
+      shortUserName: undefined,
+      shortRealUserName: undefined,
+      authenticatedTokenIdentifier: undefined,
+      kerberosSasl: undefined,
+      securityLayer: undefined,
+      unwrappedFrames: undefined,
+      sendQueue: Promise.resolve(),
     };
     this.#connections.add(connection);
-    socket.on('data', (chunk: Buffer) => this.receive(connection, chunk));
-    socket.on('close', () => this.#connections.delete(connection));
+    socket.on('data', (chunk: Buffer) => {
+      socket.pause();
+      void this.receive(connection, chunk).finally(() => { if (!socket.destroyed) socket.resume(); });
+    });
+    socket.on('close', () => {
+      connection.kerberosSasl?.close();
+      connection.securityLayer?.close();
+      this.#connections.delete(connection);
+    });
     socket.on('error', () => socket.destroy());
   }
 
-  private receive(connection: RpcConnection, chunk: Buffer): void {
+  private async receive(connection: RpcConnection, chunk: Buffer): Promise<void> {
     try {
       connection.incoming = connection.incoming.byteLength === 0
         ? Buffer.from(chunk)
@@ -203,6 +275,9 @@ export class HadoopRpcServer {
         connection.authProtocol = preamble[6] === (RpcAuthProtocol.SASL & 0xff)
           ? RpcAuthProtocol.SASL
           : RpcAuthProtocol.NONE;
+        if (connection.authProtocol === RpcAuthProtocol.NONE && this.#options.requireSaslAuthentication) {
+          throw new IOException('Hadoop RPC requires authenticated SASL connections');
+        }
         connection.saslCompleted = connection.authProtocol === RpcAuthProtocol.NONE;
         connection.incoming = Buffer.from(connection.incoming.subarray(connectionPreambleLength));
         connection.preambleRead = true;
@@ -219,7 +294,7 @@ export class HadoopRpcServer {
         if (connection.incoming.byteLength < totalLength) break;
         const frame = Buffer.from(connection.incoming.subarray(4, totalLength));
         connection.incoming = Buffer.from(connection.incoming.subarray(totalLength));
-        this.processFrame(connection, frame);
+        await this.processFrame(connection, frame);
         if (connection.socket.destroyed) return;
       }
       if (connection.incoming.byteLength > maximumRequestLength + 3) {
@@ -230,10 +305,23 @@ export class HadoopRpcServer {
     }
   }
 
-  private processFrame(connection: RpcConnection, frame: Buffer): void {
+  private async processFrame(connection: RpcConnection, frame: Buffer, unwrapped = false): Promise<void> {
     const reader = new ProtobufReader(frame);
     const headerBytes = reader.readDelimitedMessage().readRemainingBytes();
     const header = decodeRpcRequestHeaderProto(headerBytes);
+    if (connection.securityLayer !== undefined && !unwrapped) {
+      if (header.callId !== SASL_CALL_ID || header.rpcKind !== RpcKindProto.RPC_PROTOCOL_BUFFER) {
+        throw new IOException('Hadoop RPC requires a protected SASL frame');
+      }
+      const message = decodeRpcSaslProto(reader.readDelimitedMessage().readRemainingBytes());
+      if (!reader.isAtEnd || message.state !== RpcSaslStateProto.WRAP || message.token === undefined) {
+        throw new IOException('Invalid Hadoop RPC protected SASL frame');
+      }
+      const data = await connection.securityLayer.unwrap(message.token);
+      for (const inner of connection.unwrappedFrames!.push(data)) await this.processFrame(connection, inner, true);
+      return;
+    }
+    if (unwrapped && header.callId === SASL_CALL_ID) throw new IOException('Nested Hadoop RPC SASL frame');
     if (header.rpcOp !== RpcOperationProto.RPC_FINAL_PACKET) {
       if (header.rpcOp === RpcOperationProto.RPC_CLOSE_CONNECTION) connection.socket.end();
       else connection.socket.destroy();
@@ -244,7 +332,7 @@ export class HadoopRpcServer {
       if (header.rpcKind !== RpcKindProto.RPC_PROTOCOL_BUFFER) throw new IOException('Hadoop RPC SASL requires protocol-buffer messages');
       const saslMessage = decodeRpcSaslProto(reader.readDelimitedMessage().readRemainingBytes());
       if (!reader.isAtEnd) throw new IOException('Hadoop RPC SASL frame has trailing bytes');
-      this.processSaslMessage(connection, header, saslMessage);
+      await this.processSaslMessage(connection, header, saslMessage);
       return;
     }
     if (header.callId === CONNECTION_CONTEXT_CALL_ID) {
@@ -255,20 +343,44 @@ export class HadoopRpcServer {
       if (context.protocol === undefined || context.protocol.length === 0) {
         throw new IOException('Hadoop RPC connection context is missing a protocol name');
       }
-      if (connection.authenticatedUser !== undefined) {
-        const claimedUser = context.userInfo?.effectiveUser;
-        if (claimedUser !== undefined && claimedUser !== connection.authenticatedUser) {
-          throw new IOException(`Authenticated token user ${connection.authenticatedUser} does not match connection user ${claimedUser}`);
-        }
-        if (claimedUser === undefined) {
+      try {
+        const authenticated = connection.authenticatedUser;
+        const claimed = context.userInfo?.effectiveUser;
+        const real = context.userInfo?.realUser;
+        if (authenticated !== undefined) {
+          if (claimed !== undefined && claimed.length === 0) throw new AccessControlException('Empty Hadoop RPC user');
+          if (claimed !== undefined && claimed !== authenticated) {
+            if (connection.authenticatedTokenIdentifier !== undefined) {
+              throw new AccessControlException('Token authentication cannot impersonate another user');
+            }
+            await this.authorizeProxyUser(authenticated, claimed, connection.socket.remoteAddress);
+            connection.authenticatedRealUser = authenticated;
+            connection.authenticatedUser = claimed;
+          }
           context = {
             ...context,
             userInfo: {
-              ...(context.userInfo?.realUser === undefined ? {} : { realUser: context.userInfo.realUser }),
-              effectiveUser: connection.authenticatedUser,
+              effectiveUser: connection.authenticatedUser!,
+              ...(connection.authenticatedRealUser === undefined ? {} : { realUser: connection.authenticatedRealUser }),
             },
           };
+        } else if (real !== undefined && claimed !== undefined) {
+          await this.authorizeProxyUser(real, claimed, connection.socket.remoteAddress);
         }
+        const effectiveUser = context.userInfo?.effectiveUser;
+        const realUser = context.userInfo?.realUser;
+        const mapUser = this.#options.mapUserName;
+        connection.shortUserName = effectiveUser === undefined ? undefined : mapUser?.(effectiveUser) ?? effectiveUser;
+        connection.shortRealUserName = realUser === undefined ? undefined : mapUser?.(realUser) ?? realUser;
+        if (this.#options.authorizeConnection !== undefined
+          && !await this.#options.authorizeConnection(context.protocol!, effectiveUser, realUser, connection.socket.remoteAddress)) {
+          throw new AccessControlException(`User ${effectiveUser ?? 'unknown'} is not authorized for ${context.protocol}`);
+        }
+      } catch (error) {
+        this.sendFailure(connection, header, RpcErrorCodeProto.FATAL_UNAUTHORIZED,
+          'org.apache.hadoop.security.authorize.AuthorizationException',
+          error instanceof Error ? error.message : 'Hadoop RPC proxy authorization failed', true);
+        return;
       }
       connection.clientId = Buffer.from(header.clientId);
       connection.connectionContext = context;
@@ -293,6 +405,13 @@ export class HadoopRpcServer {
     const request = reader.readDelimitedMessage().readRemainingBytes();
     if (!reader.isAtEnd) throw new IOException('Hadoop RPC request frame has trailing bytes');
     void this.dispatch(connection, header, requestHeader, request);
+  }
+
+  private async authorizeProxyUser(realUser: string, effectiveUser: string, remoteAddress: string | undefined): Promise<void> {
+    if (this.#options.authorizeProxyUser === undefined
+      || !await this.#options.authorizeProxyUser(realUser, effectiveUser, remoteAddress)) {
+      throw new AccessControlException(`User ${realUser} is not allowed to impersonate ${effectiveUser}`);
+    }
   }
 
   private async dispatch(
@@ -330,10 +449,15 @@ export class HadoopRpcServer {
         retryCount: rpcHeader.retryCount ?? INVALID_RETRY_COUNT,
         remoteAddress: connection.socket.remoteAddress,
         ...(connection.authenticatedUser === undefined ? {} : { authenticatedUser: connection.authenticatedUser }),
+        ...(connection.shortUserName === undefined ? {} : { shortUserName: connection.shortUserName }),
+        ...(connection.shortRealUserName === undefined ? {} : { shortRealUserName: connection.shortRealUserName }),
+        ...(connection.authenticatedTokenIdentifier === undefined ? {} : {
+          authenticatedTokenIdentifier: Buffer.from(connection.authenticatedTokenIdentifier),
+        }),
       });
       if (connection.socket.destroyed) return;
       const payload = encodeDelimitedMessage(response);
-      connection.socket.write(encodeRpcResponseFrame({
+      this.sendFrame(connection, encodeRpcResponseFrame({
         callId: rpcHeader.callId,
         status: RpcStatusProto.SUCCESS,
         serverIpcVersionNum: RPC_PROTOCOL_VERSION,
@@ -342,7 +466,7 @@ export class HadoopRpcServer {
       }, payload));
     } catch (error) {
       this.sendFailure(connection, rpcHeader, RpcErrorCodeProto.ERROR_APPLICATION,
-        error instanceof Error ? error.name : 'Error',
+        getHadoopRpcExceptionClassName(error),
         error instanceof Error ? error.message : String(error));
     }
   }
@@ -356,7 +480,7 @@ export class HadoopRpcServer {
     fatal = false,
   ): void {
     if (connection.socket.destroyed) return;
-    connection.socket.write(encodeRpcResponseFrame({
+    this.sendFrame(connection, encodeRpcResponseFrame({
       callId: requestHeader.callId,
       status: fatal ? RpcStatusProto.FATAL : RpcStatusProto.ERROR,
       serverIpcVersionNum: RPC_PROTOCOL_VERSION,
@@ -365,35 +489,57 @@ export class HadoopRpcServer {
       errorDetail,
       ...(connection.clientId === undefined ? {} : { clientId: connection.clientId }),
       retryCount: requestHeader.retryCount ?? INVALID_RETRY_COUNT,
-    }));
-    if (fatal) connection.socket.end();
+    }), fatal);
   }
 
-  private processSaslMessage(connection: RpcConnection, requestHeader: RpcRequestHeader, message: RpcSaslProto): void {
+  private sendFrame(connection: RpcConnection, frame: Buffer, end = false): void {
+    if (connection.socket.destroyed) return;
+    if (connection.securityLayer === undefined) {
+      if (end) connection.socket.end(frame);
+      else connection.socket.write(frame);
+      return;
+    }
+    const layer = connection.securityLayer;
+    connection.sendQueue = connection.sendQueue.then(async () => {
+      if (connection.socket.destroyed) return;
+      await layer.wrap(frame, (token) => {
+        if (connection.socket.destroyed) throw new IOException('Hadoop RPC connection closed');
+        const message = encodeRpcSaslProto({ state: RpcSaslStateProto.WRAP, token });
+        connection.socket.write(encodeRpcResponseFrame({ callId: SASL_CALL_ID, status: RpcStatusProto.SUCCESS },
+          encodeDelimitedMessage(message)));
+      });
+      if (end) connection.socket.end();
+    }).catch(() => { connection.socket.destroy(); });
+  }
+
+  private async processSaslMessage(connection: RpcConnection, requestHeader: RpcRequestHeader, message: RpcSaslProto): Promise<void> {
     try {
       switch (message.state) {
         case RpcSaslStateProto.NEGOTIATE: {
           if (connection.saslNegotiationStarted) throw new IOException('Hadoop RPC SASL negotiation already started');
           connection.saslNegotiationStarted = true;
-          if (this.#options.tokenResolver === undefined) {
+          if (this.#options.tokenResolver === undefined && this.#options.kerberos === undefined) {
+            if (this.#options.requireSaslAuthentication) throw new IOException('Hadoop RPC has no authenticated SASL mechanism configured');
             connection.authProtocol = RpcAuthProtocol.NONE;
             connection.saslCompleted = true;
             this.sendSaslResponse(connection, requestHeader, { state: RpcSaslStateProto.SUCCESS });
             return;
           }
-          const challenge = createDigestMd5ServerChallenge();
-          connection.tokenSaslNonce = challenge.nonce;
-          const tokenAuth: RpcSaslAuth = {
-            method: 'TOKEN',
-            mechanism: 'DIGEST-MD5',
-            protocol: '',
-            serverId: 'default',
-          };
-          const simpleAuth: RpcSaslAuth = { method: 'SIMPLE', mechanism: '' };
-          connection.saslAuths = [tokenAuth, simpleAuth];
+          const auths: RpcSaslAuth[] = [];
+          if (this.#options.tokenResolver !== undefined) {
+            const challenge = createDigestMd5ServerChallenge(this.#options.protection);
+            connection.tokenSaslNonce = challenge.nonce;
+            auths.push({ method: 'TOKEN', mechanism: 'DIGEST-MD5', protocol: '', serverId: 'default', challenge: challenge.token });
+          }
+          if (this.#options.kerberos !== undefined) {
+            const { service, host } = splitHadoopKerberosPrincipal(this.#options.kerberos.principal);
+            auths.push({ method: 'KERBEROS', mechanism: 'GSSAPI', protocol: service, serverId: host });
+          }
+          if (!this.#options.requireSaslAuthentication) auths.push({ method: 'SIMPLE', mechanism: '' });
+          connection.saslAuths = auths.map(({ challenge: _challenge, ...auth }) => auth);
           this.sendSaslResponse(connection, requestHeader, {
             state: RpcSaslStateProto.NEGOTIATE,
-            auths: [{ ...tokenAuth, challenge: challenge.token }, simpleAuth],
+            auths,
           });
           return;
         }
@@ -409,6 +555,12 @@ export class HadoopRpcServer {
             connection.saslCompleted = true;
             return;
           }
+          if (advertisedAuth.method === 'KERBEROS' && advertisedAuth.mechanism === 'GSSAPI') {
+            if (this.#options.kerberos === undefined) throw new IOException('Kerberos is unavailable');
+            connection.kerberosSasl = new HadoopKerberosSaslServer(this.#options.kerberos);
+            await this.processKerberosSasl(connection, requestHeader, message.token ?? Buffer.alloc(0));
+            return;
+          }
           if (advertisedAuth.method !== 'TOKEN' || !isDigestMd5Mechanism(advertisedAuth.mechanism)) {
             throw new IOException(`Unsupported Hadoop RPC SASL authentication method: ${advertisedAuth.method}`);
           }
@@ -419,8 +571,18 @@ export class HadoopRpcServer {
             message.token,
             connection.tokenSaslNonce,
             this.#options.tokenResolver,
+            this.#options.protection,
           );
+          if (authenticated.effectiveUser === undefined || authenticated.effectiveUser.length === 0) {
+            throw new IOException('Hadoop token SASL did not identify the caller');
+          }
           connection.authenticatedUser = authenticated.effectiveUser;
+          connection.authenticatedRealUser = authenticated.realUser;
+          connection.authenticatedTokenIdentifier = authenticated.identifier;
+          if (authenticated.parameters.qop !== 'auth') {
+            connection.securityLayer = new HadoopDigestRpcSecurityLayer(authenticated.parameters, false);
+            connection.unwrappedFrames = new HadoopRpcUnwrappedFrames(this.#options.maximumRequestLength!);
+          }
           connection.saslCompleted = true;
           this.sendSaslResponse(connection, requestHeader, {
             state: RpcSaslStateProto.SUCCESS,
@@ -428,6 +590,12 @@ export class HadoopRpcServer {
           });
           return;
         }
+        case RpcSaslStateProto.RESPONSE:
+          if (connection.kerberosSasl === undefined || message.token === undefined) {
+            throw new IOException('Unexpected Hadoop RPC SASL response');
+          }
+          await this.processKerberosSasl(connection, requestHeader, message.token);
+          return;
         default:
           throw new IOException(`Unsupported Hadoop RPC SASL state: ${message.state}`);
       }
@@ -438,13 +606,28 @@ export class HadoopRpcServer {
         callId: requestHeader.callId,
         status: RpcStatusProto.FATAL,
         serverIpcVersionNum: RPC_PROTOCOL_VERSION,
-        exceptionClassName: failure.name,
+        exceptionClassName: getHadoopRpcExceptionClassName(failure),
         errorMsg: failure.message,
         errorDetail: RpcErrorCodeProto.FATAL_UNAUTHORIZED,
         clientId: requestHeader.clientId,
         retryCount: requestHeader.retryCount ?? INVALID_RETRY_COUNT,
       }), () => connection.socket.end());
     }
+  }
+
+  private async processKerberosSasl(connection: RpcConnection, header: RpcRequestHeader, token: Uint8Array): Promise<void> {
+    const sasl = connection.kerberosSasl!;
+    const response = await sasl.evaluate(token);
+    if (!sasl.complete) {
+      this.sendSaslResponse(connection, header, { state: RpcSaslStateProto.CHALLENGE, token: response ?? Buffer.alloc(0) });
+      return;
+    }
+    if (sasl.identity === undefined) throw new IOException('Kerberos did not identify the caller');
+    connection.authenticatedUser = sasl.identity;
+    connection.securityLayer = sasl.layer;
+    if (sasl.layer !== undefined) connection.unwrappedFrames = new HadoopRpcUnwrappedFrames(this.#options.maximumRequestLength!);
+    connection.saslCompleted = true;
+    this.sendSaslResponse(connection, header, { state: RpcSaslStateProto.SUCCESS, ...(response === undefined ? {} : { token: response }) });
   }
 
   private sendSaslResponse(connection: RpcConnection, requestHeader: RpcRequestHeader, message: RpcSaslProto): void {

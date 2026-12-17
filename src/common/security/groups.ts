@@ -3,7 +3,9 @@ import { promisify } from 'node:util';
 import { Configuration } from '../config/configuration.js';
 import { IOException } from '../io/errors.js';
 
-export type UserGroupResolver = (user: string) => readonly string[] | Promise<readonly string[]>;
+export type UserGroupResolver = ((user: string) => readonly string[] | Promise<readonly string[]>) & {
+  readonly refresh?: () => void | Promise<void>;
+};
 
 interface CachedGroups {
   readonly groups: readonly string[];
@@ -21,6 +23,8 @@ export class HadoopGroups {
   readonly #shellCommandTimeoutMs: number;
   readonly #cache = new Map<string, CachedGroups>();
   readonly #inFlight = new Map<string, Promise<readonly string[]>>();
+  #generation = 0;
+  #refreshInFlight: Promise<void> | undefined;
 
   constructor(configuration: Configuration, resolveUserGroups?: UserGroupResolver) {
     this.#resolveUserGroups = resolveUserGroups;
@@ -40,6 +44,7 @@ export class HadoopGroups {
 
   getGroups(user: string): Promise<readonly string[]> {
     if (user.length === 0) return Promise.reject(new IOException('Hadoop group lookup requires a user name'));
+    if (this.#refreshInFlight !== undefined) return this.#refreshInFlight.then(() => this.getGroups(user));
     const staticGroups = this.#staticMappings.get(user);
     if (staticGroups !== undefined) return Promise.resolve(staticGroups);
 
@@ -52,19 +57,29 @@ export class HadoopGroups {
     const inFlight = this.#inFlight.get(user);
     if (inFlight !== undefined) return inFlight;
 
-    const lookup = this.loadGroups(user).then((groups) => {
+    const generation = this.#generation;
+    const lookup: Promise<readonly string[]> = this.loadGroups(user).then((groups) => {
       const ttl = groups.length === 0 ? this.#negativeCacheTtlMs : this.#positiveCacheTtlMs;
-      if (ttl > 0) this.#cache.set(user, { groups, expiresAt: Date.now() + ttl });
+      if (ttl > 0 && generation === this.#generation) this.#cache.set(user, { groups, expiresAt: Date.now() + ttl });
       return groups;
     }).finally(() => {
-      this.#inFlight.delete(user);
+      if (this.#inFlight.get(user) === lookup) this.#inFlight.delete(user);
     });
     this.#inFlight.set(user, lookup);
     return lookup;
   }
 
-  refresh(): void {
+  refresh(): Promise<void> {
+    if (this.#refreshInFlight !== undefined) return this.#refreshInFlight;
+    this.#generation++;
     this.#cache.clear();
+    this.#inFlight.clear();
+    const refresh: Promise<void> = Promise.resolve().then(() => this.#resolveUserGroups?.refresh?.())
+      .then(() => undefined).finally(() => {
+        if (this.#refreshInFlight === refresh) this.#refreshInFlight = undefined;
+      });
+    this.#refreshInFlight = refresh;
+    return refresh;
   }
 
   private async loadGroups(user: string): Promise<readonly string[]> {

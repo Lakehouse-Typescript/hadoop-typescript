@@ -18,6 +18,7 @@ interface LoadedResource {
   readonly name: string;
   readonly properties: readonly ParsedConfigurationProperty[];
   readonly layer: ConfigurationLayer | undefined;
+  readonly source?: ConfigurationResource;
 }
 
 const maximumSubstitutions = 20;
@@ -28,6 +29,7 @@ export class Configuration implements Iterable<ConfigurationEntry> {
   private readonly systemProperties: Readonly<Record<string, string | undefined>>;
   private readonly configurationDirectory: string | undefined;
   private readonly loadedResources: LoadedResource[] = [];
+  private readonly defaultLayers = new Set<ConfigurationLayer>();
   private readonly overrides = new Map<string, ConfigurationEntry>();
   private readonly finalProperties = new Set<string>();
   private values = new Map<string, ConfigurationEntry>();
@@ -58,6 +60,7 @@ export class Configuration implements Iterable<ConfigurationEntry> {
       ...(this.configurationDirectory === undefined ? {} : { confDir: this.configurationDirectory }),
     });
     const copyResource = (resource: LoadedResource): LoadedResource => ({
+      ...resource,
       name: resource.name,
       layer: resource.layer,
       properties: resource.properties.map((property) => ({
@@ -65,6 +68,7 @@ export class Configuration implements Iterable<ConfigurationEntry> {
         sources: [...property.sources],
       })),
     });
+    for (const layer of this.defaultLayers) clone.defaultLayers.add(layer);
     clone.loadedResources.push(...this.loadedResources
       .filter((resource) => resource.layer !== undefined)
       .map(copyResource));
@@ -87,6 +91,29 @@ export class Configuration implements Iterable<ConfigurationEntry> {
     return clone;
   }
 
+  /** Reads file-backed resources again while retaining programmatic overrides. */
+  reloaded(): Configuration {
+    const configuration = new Configuration({
+      loadDefaults: false,
+      layers: this.layers,
+      environment: this.environment,
+      systemProperties: this.systemProperties,
+      ...(this.configurationDirectory === undefined ? {} : { confDir: this.configurationDirectory }),
+    });
+    configuration.loadDefaults(this.configurationDirectory, [...this.defaultLayers]);
+    for (const resource of this.loadedResources) {
+      if (resource.layer !== undefined || resource.source === undefined) continue;
+      const source = resource.source;
+      if (source.kind === 'file' && !existsSync(source.path)) continue;
+      configuration.loadResource(source);
+    }
+    for (const [name, entry] of this.overrides) {
+      configuration.overrides.set(name, { ...entry, sources: [...entry.sources] });
+    }
+    configuration.rebuild();
+    return configuration;
+  }
+
   addResource(resource: string | ConfigurationResource): this {
     if (typeof resource === 'string') {
       const path = resolve(resource);
@@ -98,11 +125,26 @@ export class Configuration implements Iterable<ConfigurationEntry> {
     return this;
   }
 
+  /** Loads a resource from the configuration directory when it exists. */
+  addOptionalResource(name: string): this {
+    const path = this.resolveResourcePath(name);
+    if (existsSync(path) && statSync(path).isFile()) {
+      this.loadResource({ kind: 'file', path, name: basename(path) });
+    }
+    return this;
+  }
+
+  /** Resolves a configuration resource against the configured directory. */
+  resolveResourcePath(name: string): string {
+    return isAbsolute(name) ? name : resolve(this.configurationDirectory ?? process.cwd(), name);
+  }
+
   addResourceXml(xml: string, name = '<memory>'): this {
     const path = name.startsWith('<') ? resolve(process.cwd(), 'memory.xml') : resolve(name);
     this.loadedResources.push({
       name,
       layer: undefined,
+      source: { kind: 'xml', xml, name },
       properties: this.parseResource(xml, name, path),
     });
     this.rebuild();
@@ -284,6 +326,7 @@ export class Configuration implements Iterable<ConfigurationEntry> {
   ): void {
     const directory = confDir === undefined ? undefined : resolve(confDir);
     for (const layer of layers) {
+      this.defaultLayers.add(layer);
       for (const resourceName of DEFAULT_RESOURCES[layer]) {
         if (resourceName.endsWith('-default.xml')) {
           const url = new URL(`./resources/${resourceName}`, import.meta.url);
@@ -313,7 +356,10 @@ export class Configuration implements Iterable<ConfigurationEntry> {
       : name.startsWith('<')
         ? resolve(process.cwd(), 'memory.xml')
         : resolve(name);
-    this.loadedResources.push({ name, layer, properties: this.parseResource(xml, name, path) });
+    const source: ConfigurationResource = resource.kind === 'file'
+      ? { kind: 'file', path, name }
+      : resource;
+    this.loadedResources.push({ name, layer, source, properties: this.parseResource(xml, name, path) });
     this.rebuild();
   }
 
@@ -473,10 +519,10 @@ function parseLongBytes(value: string, propertyName: string): bigint {
 }
 
 function parseFloatingPoint(value: string, propertyName: string, singlePrecision: boolean): number {
-  if (!/^(?:NaN|[+-]?Infinity|[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)$/.test(value)) {
+  if (!/^(?:NaN|[+-]?Infinity|[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[fFdD]?)$/.test(value)) {
     throw new ConfigurationError(`Configuration value ${propertyName} is not a valid floating-point number`);
   }
-  const parsed = Number(value);
+  const parsed = Number(value.replace(/[fFdD]$/, ''));
   return singlePrecision ? Math.fround(parsed) : parsed;
 }
 

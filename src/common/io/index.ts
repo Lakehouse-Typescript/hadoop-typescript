@@ -3,7 +3,7 @@ export { DataOutputBuffer } from './data-output-buffer.js';
 export type { DataInput, DataOutput } from './data.js';
 export { EOFException, IOException, UTFDataFormatException } from './errors.js';
 export { ChecksumException } from './errors.js';
-export { ChecksumType, DataChecksum } from './checksum.js';
+export { ChecksumType, DataChecksum, CRC32, CRC32C, combineCrc32 } from './checksum.js';
 export { MD5Hash } from './md5-hash.js';
 export {
   ProtobufReader,

@@ -210,6 +210,14 @@ export function aclPermissionsToMode(entries: readonly AclEntry[], existingMode:
 
 function completeAcl(entries: readonly AclEntry[], changedEntries: readonly AclEntry[], removedKeys = new Set<string>()): AclEntry[] {
   let result = entries.map((entry) => ({ ...entry }));
+  const defaults = result.filter((entry) => entry.scope === AclEntryScope.DEFAULT);
+  if (defaults.length > 0) {
+    for (const type of [AclEntryType.USER, AclEntryType.GROUP, AclEntryType.OTHER]) {
+      if (defaults.some((entry) => entry.type === type && entry.name === undefined)) continue;
+      const access = result.find((entry) => entry.scope === AclEntryScope.ACCESS && entry.type === type && entry.name === undefined);
+      if (access?.permission !== undefined) result.push({ scope: AclEntryScope.DEFAULT, type, permission: access.permission });
+    }
+  }
   const changedScopes = new Set(changedEntries.map((entry) => entry.scope));
   const suppliedMasks = new Set(changedEntries
     .filter((entry) => entry.type === AclEntryType.MASK)
@@ -233,14 +241,6 @@ function completeAcl(entries: readonly AclEntry[], changedEntries: readonly AclE
       const replacement: AclEntry = { scope, type: AclEntryType.MASK, permission: union };
       if (maskIndex >= 0) result[maskIndex] = replacement;
       else result.push(replacement);
-    }
-  }
-  const defaults = result.filter((entry) => entry.scope === AclEntryScope.DEFAULT);
-  if (defaults.length > 0) {
-    for (const type of [AclEntryType.USER, AclEntryType.GROUP, AclEntryType.OTHER]) {
-      if (defaults.some((entry) => entry.type === type && entry.name === undefined)) continue;
-      const access = result.find((entry) => entry.scope === AclEntryScope.ACCESS && entry.type === type && entry.name === undefined);
-      if (access?.permission !== undefined) result.push({ scope: AclEntryScope.DEFAULT, type, permission: access.permission });
     }
   }
   return validateAclEntries(result);
