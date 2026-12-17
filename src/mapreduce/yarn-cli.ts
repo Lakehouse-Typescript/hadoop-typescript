@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { resolve } from 'node:path';
@@ -24,7 +25,7 @@ import { readJobManifest } from './yarn-job-artifacts.js';
 import { YarnMapReduceRunner, type YarnMapReduceJobFactory } from './yarn-job-runner.js';
 import { runYarnMapReduceTask } from './yarn-task-runtime.js';
 
-async function main(args: readonly string[]): Promise<void> {
+export async function runYarnMapReduceCli(args: readonly string[]): Promise<void> {
   const [mode, directoryValue, kind, indexValue, attemptValue, applicationAttemptValue] = args;
   if (mode === 'submit' && directoryValue !== undefined && (args.length === 2 || (args.length === 3 && kind === '--wait'))) {
     const module: { createYarnJob?: YarnMapReduceJobFactory } = await import(pathToFileURL(resolve(directoryValue)).href);
@@ -130,7 +131,19 @@ function integer(value: string | undefined): number {
   return result;
 }
 
-withHadoopCredentials(undefined, () => FileSystem.withFileSystemScope(() => main(process.argv.slice(2)))).catch((error: unknown) => {
-  process.stderr.write((error instanceof Error ? error.message : String(error)) + '\n');
-  process.exitCode = 1;
-});
+function isCliEntrypoint(): boolean {
+  if (process.argv[1] === undefined) return false;
+  try {
+    return pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url;
+  } catch {
+    return false;
+  }
+}
+
+if (isCliEntrypoint()) {
+  withHadoopCredentials(undefined, () => FileSystem.withFileSystemScope(() => runYarnMapReduceCli(process.argv.slice(2))))
+    .catch((error: unknown) => {
+      process.stderr.write((error instanceof Error ? error.message : String(error)) + '\n');
+      process.exitCode = 1;
+    });
+}
