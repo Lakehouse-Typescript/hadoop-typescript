@@ -20,10 +20,31 @@ its compatibility reference.
   SnappyCodec, and ZStandardCodec data with standard BZip2 streams, Hadoop block
   framing for LZ4 and Snappy, and registered custom providers.
 - User-to-group mapping, static overrides, and cached group lookup.
-- Hadoop RPC framing, protocol negotiation, retries, simple authentication, and
-  DIGEST-MD5 token authentication with authenticated user context.
+- Hadoop RPC framing, protocol negotiation, configured connection and timeout
+  retries, RPC timeouts, idle ping calls, response-length limits, simple
+  authentication, DIGEST-MD5 token authentication, and Kerberos GSSAPI with
+  authenticated user context, negotiated protection, proxy-user rules, and
+  service authorization.
 
 ## HDFS
+
+- Manage centralized cache pools and directives through ClientProtocol and
+  `hadoop-cacheadmin`, including permissions, limits, expiration, statistics,
+  FSImage checkpoints, and edit-log replay. Assign cached replicas through
+  DataNode heartbeats and reports, with locked-memory and persistent-volume
+  storage, checksum verification, and persistent cache recovery.
+- Report cluster capacity, used space, and remaining space through the shared
+  filesystem status API over RPC and WebHDFS. Advertise the bundled NameNode's
+  RS, RS-Legacy, and XOR coders through ClientProtocol.
+- Route client operations through Hadoop ViewFS mount tables with nested links,
+  fallback paths, root links, regex mounts, rename strategies, and mount-aware
+  trash roots.
+- Run filesystem shell commands through the TypeScript API and the
+  `hadoop-fs` CLI, including globbing, staged copies, trash, metadata,
+  quotas, checksums, ACLs, extended attributes, snapshots and storage policies.
+- Compare HDFS snapshots through full reports and paginated listings, including
+  renames and reverse comparisons. Expose the same comparisons through WebHDFS
+  and the `-snapshotDiff` shell command.
 
 - NameNode DataNodeProtocol v28 namespace handshake, persistent namespace and
   DataNode/storage identities, storage heartbeats, full block reports,
@@ -37,6 +58,16 @@ its compatibility reference.
   safe-mode, seconds-based `timeWindow`, and transaction-based `txGap` behavior.
 - Query regular-file close state through ClientProtocol `isFileClosed`, with
   NameNode traversal checks and filesystem symlink handling.
+- Return located file status and paginated block locations through ClientProtocol.
+  Batch directory listings across paths with Hadoop-compatible cursors and
+  per-path exceptions in the NameNode and federation router.
+- Return Hadoop DataNode and storage reports with heartbeat metrics and
+  superuser checks. Combine reports across federation namespaces. Expose
+  preferred block size, enclosing roots, NameNode state, transaction IDs, and
+  namespace synchronization through ClientProtocol.
+- Persist Hadoop checksum metadata with local DataNode blocks, including
+  appends and recovery. Report checksum failures and retain corrupt replicas
+  until healthy replacements are available.
 - Renew active writer leases through ClientProtocol `renewLease` and the
   NameNode namespace; recover closed files and finalized last blocks through
   ClientProtocol `recoverLease`, retrying pending recoveries as block reports
@@ -70,6 +101,10 @@ its compatibility reference.
 - Assign typed storage volumes to DataNodes, place block writes using each
   file's effective storage policy, and report replica storage UUIDs and types
   through block locations and policy-aware replication.
+- Satisfy storage policies through an external service and `hadoop-sps`.
+  Plan local and cross-node moves for replicated files and supported striped
+  policies, verify copied checksums, and recover interrupted local moves from
+  durable records. Honor deletion hints when trimming excess replicas.
 - Manage Hadoop XAttrs through ClientProtocol across user, trusted, security,
   system, and raw namespaces; enforce namespace permission rules and configured
   inode limits, and preserve values through edit logs, FSImage checkpoints,
@@ -89,10 +124,36 @@ its compatibility reference.
   configured timeout. Classify striped groups with Hadoop's data/parity
   recovery priorities, and apply the configured per-iteration work multiplier
   across replicated and erasure-coded repairs.
+  Dispatch erasure-coded reconstruction through DataNode heartbeat commands
+  and reconcile completed internal blocks from storage reports.
   Continue extending DataNode recovery handling and transfer accounting across
   placement and storage policy changes.
-- HDFS client reads and writes, block checksums, leases, and data transfer.
-- High availability, federation, WebHDFS, and filesystem shell operations.
+- HDFS client reads and writes, block checksums, leases, and data transfer with
+  configured HA nameservice resolution and Hadoop-compatible NameNode RPC
+  failover and retry safety.
+- Issue, renew, cancel, and recover HDFS delegation tokens. Select matching RPC
+  and WebHDFS tokens from Hadoop credentials, and authenticate WebHDFS and KMS
+  HTTP requests with Kerberos.
+- Calculate Hadoop legacy and composite file checksums for replicated and
+  striped HDFS files, including prefix checksums and striped data recovery.
+  Expose filesystem status, encryption zone discovery, and trash roots through
+  the filesystem clients.
+- WebHDFS metadata operations, ACL and XAttr management, quota usage,
+  storage-policy, snapshot, and erasure-coding policy calls, redirected reads
+  and writes, encrypted AES-CTR and SM4-CTR reads through Hadoop KMS, and HTTP
+  NameNode failover for configured HA nameservices.
+- Serve WebHDFS over configurable HTTP and HTTPS listeners on the bundled
+  NameNode. Share namespace permissions and operations with ClientProtocol,
+  authenticate Kerberos and delegation tokens, and stream file transfers with
+  upload cleanup and encrypted-file metadata for supporting clients.
+- Expose federation mounts through the HDFS ClientProtocol RPC interface,
+  with namespace routing, mount listings, HA endpoints, lease renewal, block pool
+  routing, and explicit authentication. Share mount revisions and NameNode
+  observations through a pluggable state store, with a filesystem backend,
+  atomic updates, and periodic membership monitoring. Provide mount updates
+  through the router API and Hadoop administration RPC, with authorization,
+  router safe mode, and shared nameservice enablement. Retain a consistent
+  snapshot for each request.
 
 ## YARN
 
@@ -189,6 +250,50 @@ its compatibility reference.
   registration, ordinary application scheduling, cluster reservation capacity,
   and reservation admission.
 - ResourceManager application lifecycle and pluggable scheduling.
+- Serve ResourceManager cluster information, metrics, scheduler, application and
+  node views, and node-label mappings as Hadoop-shaped JSON and XML. Report live
+  queue and partition usage, user limits, and recent scheduler operations. Support
+  application submission, termination, queue moves, priority changes, and
+  node-label updates through REST,
+  with Hadoop HTTP authentication, ACLs, configurable CSRF protection, and
+  HTTP and HTTPS listeners. Expose queue moves and priority changes through
+  the YARN client protocol, with queue access checks, label validation, and
+  priority ceilings and ACLs.
+- Return application-attempt and live-container reports through the YARN client
+  protocol and ResourceManager REST endpoints, with application view permissions
+  and attempt lifecycle timestamps.
+- List applications through the YARN client protocol with state, type, user,
+  queue, tag, name, time-range, limit, and visibility filters. Return resource
+  usage and resource-seconds in application reports, and expose node reports
+  with state filters, labels, attributes, resources, and utilization.
+- Report queue hierarchies, partition capacities, resource statistics, visible
+  applications, and caller permissions through the YARN client protocol.
+- Enforce application lifetimes from submissions and queue settings. Update and
+  report expiry times through the YARN client protocol and ResourceManager REST API.
+- Load configured resource profiles, derive minimum and maximum profiles, and
+  return resource metadata through client and ApplicationMaster protocols.
+- Convert custom resource values to configured units at ResourceManager
+  submission, node registration, and capacity update boundaries.
+- Update node capacities through the administration protocol and
+  `dynamic-resources.xml`, with preemption windows and resource accounting.
+- Look up user groups and refresh cached mappings through the YARN
+  administration protocol, including custom resolver refresh hooks.
+- Reload the cluster application-priority ceiling through the YARN
+  administration protocol.
+- Reload YARN administrator ACLs, proxy-user rules, and enabled RPC service
+  authorization policies through the administration protocol.
+- Reload CapacityScheduler queue configuration and placement rules while
+  retaining live applications, dynamic queues, and reservation allocations.
+- Apply include and exclude host files through normal, graceful, and forceful
+  node refreshes, and report nodes undergoing decommissioning.
+- Persist centralized node attributes in Hadoop's mirror and edit-log format,
+  combine them with provider values, and expose mapping and query RPCs.
+- Report distributed NodeManager attributes during registration and heartbeats
+  through configuration, script, and injectable providers with refresh and
+  resynchronization intervals. Apply reported values to node queries and placement.
+- Fail over YARN client, scheduler, administration, and ResourceTracker RPCs
+  across configured ResourceManager HA addresses, preserving retry IDs and
+  bounding connection retries.
 - Register NodeManagers, exchange container-token and NM-token keys, authenticate
   `ContainerManagementProtocol` operations with NM tokens, run start/stop/status
   methods through a configured container executor, and report health and
@@ -203,8 +308,9 @@ its compatibility reference.
 - Recover NodeManager container state through an atomic filesystem snapshot,
   reattach supervised Linux process groups, and reconcile container reports
   with the ResourceManager after restart.
-- Continue ApplicationMaster recovery with durable task-attempt state and
-  reconciliation of containers returned from previous application attempts.
+- Reconcile and reattach saved task attempts to retained containers in the
+  general ApplicationMaster task runner. Retry missing attempts and release
+  orphan containers.
 - YARN client, service protocols, web endpoints, and cluster diagnostics.
 
 ## MapReduce
@@ -232,6 +338,8 @@ its compatibility reference.
 - Read Hadoop 3.5 `job.split` and `job.splitmetainfo` artifacts, restore
   Writable split payloads through a custom class factory, and retain task
   locality metadata.
+- Run custom Writable input splits on YARN through the registered class
+  factories, including input formats that do not use file paths.
 - Generate `TextInputFormat` input splits with Hadoop-compatible block
   boundaries, split sizing, directory discovery, hidden-path filtering, and
   codec splittability.
@@ -245,11 +353,20 @@ its compatibility reference.
 - Implement the Hadoop 3.5 `OutputCommitter` task and job lifecycle, including
   `FileOutputCommitter` algorithm versions 1 and 2, application-attempt paths,
   success markers, cleanup settings, repeatable commits, and task-output recovery.
-- Extend task retries to YARN-backed jobs and add speculative execution; add
-  YARN counters, history, and task diagnostics.
-- Submit MapReduce jobs through YARN, coordinate map and reduce tasks from the
-  ApplicationMaster, and run tasks in containers.
-- Add MapReduce command-line tools.
+- Submit TypeScript MapReduce jobs through YARN, coordinate map and reduce
+  stages in the ApplicationMaster, and run tasks in containers. Exchange IFile
+  segments through a shared filesystem, select successful attempts, aggregate
+  counters, and commit staged output.
+- Recover completed MapReduce tasks and their counters from durable checkpoints
+  after an ApplicationMaster restart. Rerun active tasks and resume staged file
+  commits and publication across application attempts.
+- Select speculative attempts using task progress and completion estimates.
+  Isolate worker output and commit the first successful attempt.
+- Record task attempt diagnostics and publish Hadoop JSON or binary history
+  with job configuration and counters. Read history through the API and
+  container runtime command.
+- Submit jobs from a module factory and inspect or stop YARN applications
+  through the command line.
 
 ## Compatibility
 

@@ -19,3 +19,4 @@ export * from './common/ipc/index.js';
 export * from './hdfs/index.js';
 export * from './yarn/index.js';
 export * from './mapreduce/index.js';
+export * from './shell/index.js';

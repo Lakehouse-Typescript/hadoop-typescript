@@ -2,7 +2,8 @@
 
 ## Apache Hadoop configuration resources
 
-The Hadoop 3.5.0 configuration resources in `src/common/config/resources/`
+The Hadoop 3.5.0 configuration resources in `src/common/config/resources/` and
+the history schema in `src/mapreduce/history/Events.avpr`
 are from the Apache Hadoop project and are provided under the Apache License,
 Version 2.0. Their source files retain the Apache license notices. The Apache
 Hadoop project `LICENSE.txt` and `NOTICE.txt` are included as `LICENSE` and
@@ -13,6 +14,11 @@ Hadoop project `LICENSE.txt` and `NOTICE.txt` are included as `LICENSE` and
 
 The XML parser dependency `saxes` 6.0.0 is distributed under the ISC license.
 Its package contains the license text.
+
+## avsc
+
+The Avro library avsc 5.7.9 is distributed under the MIT license. Its package
+contains the license text.
 
 ## compress-utils
 
