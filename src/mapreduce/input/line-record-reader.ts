@@ -86,12 +86,14 @@ export class LineRecordReader {
     try {
       if (codec !== undefined) {
         this.initializeCompressedInput(codec, split, fileLength);
+      } else if (this.#splitStart !== 0n && delimiter !== undefined) {
+        await this.initializeDelimitedInput(delimiter, fileLength);
       } else {
         this.#stream.seek(this.#splitStart);
         this.#source = new ByteSource(readInputChunks(this.#stream)[Symbol.asyncIterator](), this.#splitStart);
       }
 
-      if (!this.#compressed && this.#splitStart !== 0n) {
+      if (!this.#compressed && this.#splitStart !== 0n && delimiter === undefined) {
         // The preceding split owns a record that reaches this split boundary.
         await this.readLine(0);
       }
@@ -192,9 +194,25 @@ export class LineRecordReader {
     this.#source = new ByteSource(this.#decodedReadable[Symbol.asyncIterator](), 0n);
   }
 
+  private async initializeDelimitedInput(delimiter: Buffer, fileLength: bigint): Promise<void> {
+    const stream = this.#stream!;
+    const lookBehind = BigInt(delimiter.length) * 2n;
+    const start = this.#delimiterPrefix![delimiter.length - 1]! > 0
+      ? await findDelimiterAlignmentStart(stream, this.#splitStart, fileLength, delimiter)
+      : this.#splitStart > lookBehind ? this.#splitStart - lookBehind : 0n;
+    stream.seek(start);
+    this.#source = new ByteSource(readInputChunks(stream)[Symbol.asyncIterator](), start);
+    const source = this.#source;
+    do {
+      const line = await this.readDelimitedLine(0, delimiter, this.#delimiterPrefix!);
+      if (line.bytesConsumed === 0n) break;
+    } while (source.getPosition() < this.#splitStart);
+  }
+
   private canReadRecord(): boolean {
     if (this.#compressed) return true;
     const position = this.#source!.getPosition();
+    if (this.#recordDelimiter !== undefined) return position < this.#splitEnd;
     return position <= this.#splitEnd || this.#needsAdditionalRecord;
   }
 
@@ -242,13 +260,11 @@ export class LineRecordReader {
     let bytesConsumed = 0n;
 
     while (true) {
-      const atSplitBoundary = !this.#compressed && source.getPosition() === this.#splitEnd;
       const byte = await source.readByte();
       if (byte < 0) {
         for (let index = 0; index < matchedBytes; index += 1) value.append(delimiter[index]!);
         return { bytes: value.toBuffer(), bytesConsumed };
       }
-      if (atSplitBoundary && matchedBytes > 0) this.#needsAdditionalRecord = true;
       bytesConsumed += 1n;
 
       while (matchedBytes > 0 && byte !== delimiter[matchedBytes]) {
@@ -376,6 +392,28 @@ async function* readInputChunks(input: FSDataInputStream): AsyncGenerator<Buffer
     if (bytesRead < 0) return;
     yield Buffer.from(buffer.subarray(0, bytesRead));
   }
+}
+
+async function findDelimiterAlignmentStart(
+  input: FSDataInputStream, splitStart: bigint, fileLength: bigint, delimiter: Buffer,
+): Promise<bigint> {
+  // A byte outside the delimiter provides a safe starting point even when the delimiter overlaps itself.
+  const delimiterBytes = new Set(delimiter);
+  let end = splitStart < fileLength ? splitStart : fileLength;
+  let chunkSize = 64;
+  while (end > 0n) {
+    const length = Number(end < BigInt(chunkSize) ? end : BigInt(chunkSize));
+    const start = end - BigInt(length);
+    const bytes = Buffer.allocUnsafe(length);
+    input.seek(start);
+    await input.readFully(bytes);
+    for (let index = length - 1; index >= 0; index -= 1) {
+      if (!delimiterBytes.has(bytes[index]!)) return start + BigInt(index + 1);
+    }
+    end = start;
+    chunkSize = Math.min(inputBufferSize, chunkSize * 2);
+  }
+  return 0n;
 }
 
 function buildPrefixTable(delimiter: Buffer): number[] {

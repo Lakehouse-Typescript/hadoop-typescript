@@ -122,6 +122,7 @@ import {
   HDFS_BLOCK_STORAGE_POLICIES,
   HDFS_DEFAULT_STORAGE_POLICY_ID,
   HDFS_STORAGE_POLICY_XATTR_NAME,
+  chooseHdfsStorageTypes,
   getHdfsBlockStoragePolicy,
   getHdfsBlockStoragePolicyByName,
   type HdfsBlockStoragePolicy,
@@ -1925,6 +1926,13 @@ export class HdfsNamespace {
       if (resolvedSnapshot.kind === 'snapshotDirectory') {
         const snapshots = [...(this.#snapshots.get(resolvedSnapshot.root!.fileId)?.values() ?? [])];
         const entries = snapshots.flatMap((snapshot) => snapshot.entries);
+        const policyEntriesByEntry = new Map<MutableNamespaceEntry, ReadonlyMap<string, MutableNamespaceEntry>>();
+        if (this.#quotaByStorageTypeEnabled) {
+          for (const snapshot of snapshots) {
+            const policyEntries = new Map(snapshot.entries.map((entry) => [entry.path, entry] as const));
+            for (const entry of snapshot.entries) policyEntriesByEntry.set(entry, policyEntries);
+          }
+        }
         if (user !== undefined) {
           const subAccess = this.#configuration.getBoolean('dfs.permissions.ContentSummary.subAccess', false);
           checkReadExecute(resolvedSnapshot.root!, user);
@@ -1934,7 +1942,8 @@ export class HdfsNamespace {
           }
         }
         return calculateContentSummary(entries, [], [], undefined, this.#quotaByStorageTypeEnabled,
-          this.getSummaryErasurePolicy(resolvedSnapshot.root, this.#entries));
+          this.getSummaryErasurePolicy(resolvedSnapshot.root, this.#entries),
+          this.#entries, this.#defaultStoragePolicyId, policyEntriesByEntry);
       }
       if (resolvedSnapshot.entry === undefined || resolvedSnapshot.internalPath === undefined
         || resolvedSnapshot.snapshot === undefined) {
@@ -1961,6 +1970,8 @@ export class HdfsNamespace {
           ...this.#entries,
           ...resolvedSnapshot.snapshot.entries.map((entry) => [entry.path, entry] as const),
         ])),
+        new Map([...this.#entries, ...resolvedSnapshot.snapshot.entries.map((entry) => [entry.path, entry] as const)]),
+        this.#defaultStoragePolicyId,
       );
     }
 
@@ -1971,7 +1982,11 @@ export class HdfsNamespace {
     const subAccess = this.#configuration.getBoolean('dfs.permissions.ContentSummary.subAccess', false);
     if (user !== undefined) checkContentSummaryDirectoryAccess(currentEntries, root, user, subAccess);
 
-    const snapshotViews: Array<{ id: number; entries: readonly MutableNamespaceEntry[] }> = [];
+    const snapshotViews: Array<{
+      id: number;
+      entries: readonly MutableNamespaceEntry[];
+      policyEntries: readonly MutableNamespaceEntry[];
+    }> = [];
     for (const fileId of this.#snapshottableDirectories) {
       const snapshotRoot = [...this.#entries.values()].find((entry) => entry.fileId === fileId);
       if (snapshotRoot === undefined || !snapshotRoot.directory
@@ -2000,7 +2015,7 @@ export class HdfsNamespace {
         if (historicalRoot === undefined) continue;
         const entries = snapshot.entries.filter((entry) => isPathWithin(historicalRoot!.path, entry.path));
         if (user !== undefined) checkContentSummaryDirectoryAccess(entries, historicalRoot, user, subAccess);
-        snapshotViews.push({ id: snapshot.id, entries });
+        snapshotViews.push({ id: snapshot.id, entries, policyEntries: snapshot.entries });
       }
     }
 
@@ -2022,6 +2037,8 @@ export class HdfsNamespace {
       root,
       this.#quotaByStorageTypeEnabled,
       this.getSummaryErasurePolicy(root, this.#entries),
+      this.#entries,
+      this.#defaultStoragePolicyId,
     );
   }
 
@@ -2442,7 +2459,7 @@ export class HdfsNamespace {
       if (snapshotPath.kind === 'snapshotDirectory') {
         return { entry: this.getSnapshotPathEntry(snapshotPath)! };
       }
-      if (snapshotPath.kind !== 'snapshotEntry' || snapshotPath.snapshot === undefined) return {};
+      if (snapshotPath.snapshot === undefined) return {};
       const snapshotEntries = new Map(snapshotPath.snapshot.entries.map((entry) => [entry.path, entry] as const));
       let current = snapshotPath.snapshot.rootPath;
       const relativeComponents = snapshotPath.relativeComponents ?? [];
@@ -6303,13 +6320,15 @@ function getEffectiveStoragePolicyIdFromEntries(
   entries: ReadonlyMap<string, MutableNamespaceEntry>,
   path: string,
   defaultPolicyId: number,
+  fallbackEntries?: ReadonlyMap<string, MutableNamespaceEntry>,
 ): number {
-  let entry = entries.get(path);
+  let entry = entries.get(path) ?? fallbackEntries?.get(path);
   while (entry !== undefined) {
     const policyId = entry.storagePolicyId ?? 0;
     if (policyId !== 0) return policyId;
     if (entry.path === '/') break;
-    entry = entries.get(parentOf(entry.path));
+    const parent = parentOf(entry.path);
+    entry = entries.get(parent) ?? fallbackEntries?.get(parent);
   }
   return defaultPolicyId;
 }
@@ -6389,11 +6408,18 @@ function checkContentSummaryDirectoryAccess(
 
 function calculateContentSummary(
   currentEntries: readonly MutableNamespaceEntry[],
-  snapshotViews: readonly { readonly id: number; readonly entries: readonly MutableNamespaceEntry[] }[],
+  snapshotViews: readonly {
+    readonly id: number;
+    readonly entries: readonly MutableNamespaceEntry[];
+    readonly policyEntries?: readonly MutableNamespaceEntry[];
+  }[],
   snapshotOnlyEntries: readonly MutableNamespaceEntry[],
   quotaEntry: MutableNamespaceEntry | undefined,
   includeStorageTypes: boolean,
   erasureCodingPolicy: string,
+  currentPolicyEntries: ReadonlyMap<string, MutableNamespaceEntry>,
+  defaultStoragePolicyId: number,
+  currentPolicyEntriesByEntry?: ReadonlyMap<MutableNamespaceEntry, ReadonlyMap<string, MutableNamespaceEntry>>,
 ): ContentSummary {
   let length = 0n;
   let fileCount = 0n;
@@ -6407,6 +6433,7 @@ function calculateContentSummary(
   const blockUsage = new Map<bigint, {
     readonly bytes: bigint;
     readonly replication: number;
+    readonly storageTypes: readonly HdfsStorageType[];
     readonly snapshotId: number;
     readonly current: boolean;
   }>();
@@ -6425,7 +6452,21 @@ function calculateContentSummary(
     }
   };
 
-  const addBlocks = (entry: MutableNamespaceEntry, current: boolean, snapshotId: number): void => {
+  const addBlocks = (
+    entry: MutableNamespaceEntry,
+    current: boolean,
+    snapshotId: number,
+    policyEntries: ReadonlyMap<string, MutableNamespaceEntry>,
+  ): void => {
+    let storageTypes: readonly HdfsStorageType[] = [];
+    if (includeStorageTypes && entry.blocks.length > 0) {
+      const policyId = getEffectiveStoragePolicyIdFromEntries(
+        policyEntries, entry.path, defaultStoragePolicyId, currentPolicyEntries,
+      );
+      const policy = getHdfsBlockStoragePolicy(policyId);
+      if (policy === undefined) throw new IOException(`Unknown HDFS storage policy ID ${policyId} on ${entry.path}`);
+      storageTypes = chooseHdfsStorageTypes(policy, entry.replication, [], new Set(), true);
+    }
     entry.blocks.forEach((block, index) => {
       const isReservedLastBlock = current && entry.underConstruction
         && index === entry.blocks.length - 1 && !block.complete;
@@ -6434,7 +6475,7 @@ function calculateContentSummary(
       const existing = blockUsage.get(block.blockId);
       if (existing === undefined || (current && !existing.current)
         || (!current && !existing.current && snapshotId > existing.snapshotId)) {
-        blockUsage.set(block.blockId, { bytes, replication: entry.replication, snapshotId, current });
+        blockUsage.set(block.blockId, { bytes, replication: entry.replication, storageTypes, snapshotId, current });
       } else if (existing.current === current && existing.replication === entry.replication && bytes > existing.bytes) {
         blockUsage.set(block.blockId, { ...existing, bytes });
       }
@@ -6443,11 +6484,13 @@ function calculateContentSummary(
 
   for (const entry of currentEntries) {
     addSummaryEntry(entry, false);
-    addBlocks(entry, true, Number.MAX_SAFE_INTEGER);
+    addBlocks(entry, true, Number.MAX_SAFE_INTEGER, currentPolicyEntriesByEntry?.get(entry) ?? currentPolicyEntries);
   }
   for (const snapshot of snapshotViews) {
+    const policyEntries = includeStorageTypes && snapshot.policyEntries !== undefined
+      ? new Map(snapshot.policyEntries.map((entry) => [entry.path, entry] as const)) : currentPolicyEntries;
     for (const entry of snapshot.entries) {
-      addBlocks(entry, false, snapshot.id);
+      addBlocks(entry, false, snapshot.id, policyEntries);
       if (snapshotOnlyIds.has(entry.fileId)) {
         for (const block of entry.blocks) snapshotOnlyBlockIds.add(block.blockId);
       }
@@ -6459,9 +6502,13 @@ function calculateContentSummary(
 
   let spaceConsumed = 0n;
   let snapshotSpaceConsumed = 0n;
+  const consumedByType = new Map<HdfsStorageType, bigint>();
   for (const [blockId, usage] of blockUsage) {
     const consumed = usage.bytes * BigInt(usage.replication);
     spaceConsumed += consumed;
+    for (const type of usage.storageTypes) {
+      consumedByType.set(type, (consumedByType.get(type) ?? 0n) + usage.bytes);
+    }
     if (snapshotOnlyBlockIds.has(blockId) && !currentBlockIds.has(blockId)) {
       snapshotSpaceConsumed += consumed;
     }
@@ -6478,7 +6525,7 @@ function calculateContentSummary(
     ? supportedTypes.map((type) => ({
         type,
         quota: quotaEntry?.storageTypeQuotas?.get(type) ?? -1n,
-        consumed: type === HdfsStorageType.DISK ? spaceConsumed : 0n,
+        consumed: consumedByType.get(type) ?? 0n,
       }))
     : [];
 

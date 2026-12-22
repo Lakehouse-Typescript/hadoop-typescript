@@ -22,7 +22,7 @@ it('persists and validates NodeManager recovery records', async () => {
   const root = await mkdtemp(join(tmpdir(), 'nm-state-'));
   const directory = join(root, 'state');
   const first = new YarnFileSystemNodeManagerStateStore({ directory });
-  const record = { key: 'container-1', containerId: 'container-1', user: 'alice', resource: 'resource',
+  const record = { key: 'container-1', containerId: 'container-1', user: 'user03', resource: 'resource',
     launchContext: 'context', state: YarnContainerState.RUNNING, diagnostics: '', exitStatus: 0,
     workingDirectory: join(root, 'work'), cleanupPath: join(root, 'cleanup'),
     localizedResources: [['input', join(root, 'resource')]], executorRecoveryState: 'state' };
@@ -110,6 +110,59 @@ it('caches verified blocks in memory and restores persistent cache files', async
     expect(() => new HdfsDataNodeCache(2_000_000n, 1, provider, open, async () => true, changed)).toThrow();
   } finally {
     await memory.close(); await disk.close(); await recovered?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+it('removes stale and incomplete persistent cache files during recovery', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dn-cache-recovery-'));
+  const blocks = new HdfsDataNodeBlockStore(join(root, 'blocks'), 1_000_000n);
+  const checksum = new DataChecksum(ChecksumType.CRC32C, 512);
+  const ids = [10n, 11n, 12n, 13n, 14n], data = Buffer.from('verified block contents');
+  const options = { directories: [root], blockPoolId: 'BP-recovery', recovery: true };
+  const open = id => blocks.openBlock(options.blockPoolId, id, 7n);
+  const initial = new HdfsDataNodeCache(0n, 1, undefined, open, async () => true, () => {}, options);
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  let recovered, remove;
+  try {
+    for (const blockId of ids) {
+      const writer = await blocks.beginWrite({ blockPoolId: options.blockPoolId, blockId, generationStamp: 7n }, checksum);
+      await writer.write(data, 0n, true); await writer.finish();
+    }
+    await initial.initialize();
+    for (const id of ids) initial.cache(id);
+    await waitFor(() => initial.blockIds().length === ids.length);
+    const paths = ids.map(id => initial.get(id, 7n, BigInt(data.length)));
+    await initial.close();
+    await writeFile(paths[2], Buffer.alloc(data.length, 1));
+
+    const store = new HdfsPersistentCacheStore([join(root, 'missing'), root, root], options.blockPoolId);
+    await store.initialize(true); await store.finishRecovery();
+    expect(store.capacity).toBeGreaterThan(0n);
+    expect(store.reserve(99n, store.capacity + 1n)).toBeUndefined();
+    const empty = store.reserve(50n, 1n), staged = await store.stage(empty);
+    await writeFile(staged, ''); await store.publish(staged, empty); store.release(empty);
+    const incomplete = store.reserve(51n, 1n), temporary = await store.stage(incomplete);
+    await writeFile(temporary, 'x'); store.release(incomplete);
+
+    recovered = new HdfsDataNodeCache(0n, 1, undefined, async id => {
+      if (id === 10n) return undefined;
+      const block = await open(id);
+      return id === 11n ? { ...block, numBytes: block.numBytes + 1n } : block;
+    }, async block => block.blockId !== 13n, () => {}, options);
+    await recovered.initialize();
+    expect(recovered.blockIds()).toEqual([14n]);
+    expect(recovered.get(14n, 7n, BigInt(data.length))).toBe(paths[4]);
+    for (const path of [...paths.slice(0, 4), empty.path, temporary]) {
+      await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+    remove = vi.spyOn(HdfsPersistentCacheStore.prototype, 'remove').mockRejectedValueOnce(new Error('disk unavailable'));
+    recovered.uncache(14n);
+    await recovered.close();
+    expect(recovered.used).toBe(0n);
+    expect(warn).toHaveBeenCalled();
+  } finally {
+    await initial.close(); await recovered?.close(); remove?.mockRestore(); warn.mockRestore();
     await rm(root, { recursive: true, force: true });
   }
 }, 30_000);

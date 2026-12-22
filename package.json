@@ -36,6 +36,10 @@
     "THIRD_PARTY_NOTICES.md"
   ],
   "exports": {
+    "./errors": {
+      "types": "./dist/error-catalog.d.ts",
+      "default": "./dist/error-catalog.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
@@ -78,6 +82,8 @@
     }
   },
   "scripts": {
+    "lint": "npm run lint:errors",
+    "lint:errors": "node scripts/check-error-contracts.mjs",
     "build": "tsc -p tsconfig.json && node scripts/copy-resources.mjs",
     "build:gssapi": "node scripts/build-gssapi.mjs",
     "build:cache-lock": "node scripts/build-cache-lock.mjs",
@@ -95,6 +101,7 @@
     "yauzl": "3.4.0"
   },
   "devDependencies": {
+    "@babel/parser": ">=7.29.21",
     "@types/node": "^24.0.0",
     "@types/yauzl": "3.4.0",
     "@vitest/coverage-v8": "4.1.12",

@@ -8,7 +8,7 @@ import {
 } from '../src/hdfs/index.js';
 import { validateFederationMounts, validateFederationDisabledNameservices } from '../src/hdfs/server/federation-state-store.js';
 
-const mounts = [{ source: '/warehouse', nameserviceId: 'east', destination: '/data', owner: 'alice', mode: 0o755 }];
+const mounts = [{ source: '/warehouse', nameserviceId: 'east', destination: '/data', owner: 'user03', mode: 0o755 }];
 const member = { routerId: 'router-1', nameserviceId: 'east', endpoint: { host: 'localhost', port: 8020 },
   state: 'active', observedAt: 123, blockPoolId: 'BP-east', capacity: 100n, remaining: 60n, used: 40n };
 

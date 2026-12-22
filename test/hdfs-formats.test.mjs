@@ -1,3 +1,4 @@
+import { addProtobufForwardFields } from './helpers/protobuf-forward-fields.mjs';
 import { describe, expect, it } from 'vitest';
 import { DefaultCodec, GzipCodec, ProtobufWriter } from '../src/common/io/index.js';
 import { parseHdfsErasureCodingPoliciesXml } from '../src/hdfs/protocol/erasure-coding-policy-xml.js';
@@ -90,7 +91,7 @@ describe('HDFS erasure coding and storage formats', () => {
   });
 
   it.each(HDFS_BLOCK_STORAGE_POLICIES)('round trips and selects $name storage', policy => {
-    expect(decodeBlockStoragePolicyProto(encodeBlockStoragePolicyProto(policy))).toEqual(policy);
+    expect(decodeBlockStoragePolicyProto(addProtobufForwardFields(encodeBlockStoragePolicyProto(policy)))).toEqual(policy);
     const selected = chooseHdfsStorageTypes(policy, 3, [], new Set(), true);
     expect(selected.length).toBeGreaterThan(0);
     expect(chooseHdfsExcessStorageTypes(policy, 3, selected)).toEqual([]);
@@ -102,9 +103,9 @@ describe('HDFS erasure coding and storage formats', () => {
 describe('HDFS cache and snapshot messages', () => {
   it('preserves cache options and listing statistics', () => {
     const info = { id: 4n, path: '/data', pool: 'fast', replication: 2, expiration: { millis: 5000n, relative: true } };
-    const pool = { poolName: 'fast', ownerName: 'alice', groupName: 'staff', mode: 0o750, limit: 100n,
+    const pool = { poolName: 'fast', ownerName: 'user03', groupName: 'staff', mode: 0o750, limit: 100n,
       maxRelativeExpiryMs: 8000n, defaultReplication: 2 };
-    expect(decodeHdfsCacheDirectiveInfo(encodeHdfsCacheDirectiveInfo(info))).toEqual(info);
+    expect(decodeHdfsCacheDirectiveInfo(addProtobufForwardFields(encodeHdfsCacheDirectiveInfo(info)))).toEqual(info);
     expect(decodeHdfsCachePoolInfo(encodeHdfsCachePoolInfo(pool))).toEqual(pool);
     const directives = { entries: [{ info, stats: { bytesNeeded: 10n, bytesCached: 5n, filesNeeded: 1n, filesCached: 0n, hasExpired: false } }], hasMore: true };
     const pools = { entries: [{ info: pool, stats: { bytesNeeded: 10n, bytesCached: 5n, bytesOverlimit: 0n, filesNeeded: 1n, filesCached: 0n } }], hasMore: false };
@@ -116,7 +117,7 @@ describe('HDFS cache and snapshot messages', () => {
 
   it('round trips snapshot cursors, reports and paginated listings', () => {
     const cursor = { startPath: Buffer.from('child'), index: 3 };
-    expect(decodeSnapshotDiffCursor(encodeSnapshotDiffCursor(cursor))).toEqual(cursor);
+    expect(decodeSnapshotDiffCursor(addProtobufForwardFields(encodeSnapshotDiffCursor(cursor)))).toEqual(cursor);
     const report = { snapshotRoot: '/data', fromSnapshot: 'a', toSnapshot: 'b', entries: [
       { type: 'CREATE', sourcePath: Buffer.from('new') },
       { type: 'MODIFY', sourcePath: Buffer.from('file') },
@@ -132,7 +133,7 @@ describe('HDFS cache and snapshot messages', () => {
 });
 
 const entry = (path, fileId, extra = {}) => ({
-  path, fileId, directory: false, permission: 0o644, owner: 'alice', group: 'staff',
+  path, fileId, directory: false, permission: 0o644, owner: 'user03', group: 'staff',
   modificationTime: 1234n, accessTime: 1000n, replication: 1, blockSize: 1048576n,
   length: 0n, underConstruction: false, blocks: [], ...extra,
 });
@@ -144,7 +145,7 @@ describe('NameNode persistence formats', () => {
     const entries = [
       entry('/', 16385n, { directory: true, permission: 0o755, replication: 0, blockSize: 0n, namespaceQuota: 100n, spaceQuota: 10000n }),
       entry('/dir', 16386n, { directory: true, permission: 0o750, replication: 0, blockSize: 0n,
-        aclEntries: parseAclSpec('user::rwx,user:bob:r--,group::r-x,mask::r-x,other::---'),
+        aclEntries: parseAclSpec('user::rwx,user:user06:r--,group::r-x,mask::r-x,other::---'),
         xAttrs: [{ namespace: XAttrNamespace.USER, name: 'label', value: Buffer.from('hello') }], snapshotEnabled: true }),
       entry('/dir/file', 16387n, { length: 5n, blocks: [{ blockId: 100n, generationStamp: 101n, fileOffset: 0n, numBytes: 5n, complete: true }] }),
       entry('/dir/link', 16388n, { symlink: '/dir/file', permission: 0o777, replication: 0, blockSize: 0n }),
@@ -168,10 +169,10 @@ describe('NameNode persistence formats', () => {
 
   it('reads edit records and detects incomplete or corrupted logs', () => {
     const operations = [
-      { kind: 'mkdir', inodeId: 20n, path: '/dir', timestamp: 1n, permission: 0o755, owner: 'alice', group: 'staff' },
-      { kind: 'symlink', inodeId: 21n, path: '/dir/link', target: '/target', modificationTime: 2n, accessTime: 2n, permission: 0o777, owner: 'alice', group: 'staff' },
+      { kind: 'mkdir', inodeId: 20n, path: '/dir', timestamp: 1n, permission: 0o755, owner: 'user03', group: 'staff' },
+      { kind: 'symlink', inodeId: 21n, path: '/dir/link', target: '/target', modificationTime: 2n, accessTime: 2n, permission: 0o777, owner: 'user03', group: 'staff' },
       { kind: 'setPermission', path: '/dir', permission: 0o700 },
-      { kind: 'setOwner', path: '/dir', owner: 'bob', group: 'staff' },
+      { kind: 'setOwner', path: '/dir', owner: 'user06', group: 'staff' },
       { kind: 'setReplication', path: '/file', replication: 2 },
       { kind: 'setTimes', path: '/file', modificationTime: 3n, accessTime: 4n },
       { kind: 'setQuota', path: '/dir', namespaceQuota: 10n, spaceQuota: 100n },
@@ -189,7 +190,7 @@ describe('NameNode persistence formats', () => {
       { kind: 'delete', path: '/a', timestamp: 10n },
       { kind: 'allocateBlockId', blockId: 100n },
       { kind: 'setGenerationStampV2', generationStamp: 101n },
-      { kind: 'addCachePool', info: { poolName: 'fast', ownerName: 'alice', groupName: 'staff', mode: 0o755, limit: 100n, maxRelativeExpiryMs: 500n, defaultReplication: 1 } },
+      { kind: 'addCachePool', info: { poolName: 'fast', ownerName: 'user03', groupName: 'staff', mode: 0o755, limit: 100n, maxRelativeExpiryMs: 500n, defaultReplication: 1 } },
     ];
     const bytes = Buffer.concat([createHdfsEditLogHeader(), encodeHdfsEditLogSegmentStart(1n),
       ...operations.map((op, i) => encodeHdfsEditLogOperation(BigInt(i + 2), op))]);
@@ -210,7 +211,7 @@ describe('NameNode persistence formats', () => {
       { kind: 'addBlock', path: '/file', penultimateBlock: undefined, lastBlock: block },
       { kind: 'updateBlocks', path: '/file', blocks: [block] },
       { kind: 'close', path: '/file', replication: 1, modificationTime: 1n, accessTime: 1n,
-        blockSize: 4096n, blocks: [block], owner: 'alice', group: 'staff', permission: 0o644 },
+        blockSize: 4096n, blocks: [block], owner: 'user03', group: 'staff', permission: 0o644 },
     ];
     const bytes = Buffer.concat([createHdfsEditLogHeader(),
       ...operations.map((op, i) => encodeHdfsEditLogOperation(BigInt(i + 1), op))]);

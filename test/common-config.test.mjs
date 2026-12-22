@@ -64,7 +64,7 @@ describe('Hadoop configuration', () => {
   it('expands variables and environment defaults while preserving unresolved references', () => {
     const conf = new Configuration({
       loadDefaults: false, environment: { HOME: '/home/test', EMPTY: '' },
-      systemProperties: { 'user.name': 'alice', root: '/system' },
+      systemProperties: { 'user.name': 'user03', root: '/system' },
     });
     conf.set('base', '${env.HOME}/${user.name}')
       .set('path', '${base}/data/${root}')
@@ -72,11 +72,11 @@ describe('Hadoop configuration', () => {
       .set('unresolved', '${missing}')
       .set('cycle', '${cycle}');
     expect(conf.getRaw('path')).toBe('${base}/data/${root}');
-    expect(conf.get('path')).toBe('/home/test/alice/data//system');
+    expect(conf.get('path')).toBe('/home/test/user03/data//system');
     expect(conf.get('fallback')).toBe('fallback//empty');
     expect(conf.get('unresolved')).toBe('${missing}');
     expect(conf.get('cycle')).toBe('${cycle}');
-    expect(conf.get('absent', '${user.name}')).toBe('alice');
+    expect(conf.get('absent', '${user.name}')).toBe('user03');
     expect(conf.getTrimmed('absent', '  default  ')).toBe('default');
     conf.set('a', '${b}').set('b', '${a}');
     expect(() => conf.get('a')).toThrow(ConfigurationError);
@@ -119,6 +119,13 @@ describe('Hadoop configuration', () => {
     expect(() => conf.setLong('bad', 1n << 63n)).toThrow(ConfigurationError);
     expect(() => conf.set('bad', null)).toThrow(ConfigurationError);
     expect(() => conf.get(null)).toThrow(ConfigurationError);
+    conf.set('limits', '-2147483648, 2147483647, 0x10').set('too-large-list', '1,2147483648')
+      .set('too-large-bytes', '8E').set('negative-bytes', '-8E');
+    expect(conf.getInts('limits')).toEqual([-2147483648, 2147483647, 16]);
+    expect(conf.getInts('missing')).toEqual([]);
+    expect(() => conf.getInts('too-large-list')).toThrow(/32-bit/);
+    expect(() => conf.getLongBytes('too-large-bytes', 0n)).toThrow(/64-bit/);
+    expect(conf.getLongBytes('negative-bytes', 0n)).toBe(-(1n << 63n));
   });
 
   it('resolves local XIncludes and fallbacks and reports malformed XML', () => {
@@ -145,5 +152,11 @@ describe('Hadoop configuration', () => {
       expect(() => conf.addResourceXml(invalid)).toThrow();
     }
     expect(() => parseConfigurationXml(xml('<include/>'), 'test')).toThrow();
+  });
+
+  it('bounds recursive XInclude resources', () => {
+    const contents = xml('<include href="again.xml"/>');
+    const resolve = () => ({ name: 'again.xml', path: 'again.xml', xml: contents });
+    expect(() => parseConfigurationXml(contents, 'root.xml', resolve)).toThrow(/XInclude nesting exceeds/);
   });
 });

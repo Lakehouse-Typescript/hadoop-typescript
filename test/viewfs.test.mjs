@@ -149,4 +149,34 @@ describe('ViewFS mount tables', () => {
     expect(() => new ViewFsRegexMount('a', 'file:///', 'bad')).toThrow(IllegalArgumentException);
     expect(() => new ViewFsRegexMount('a', 'file:///${unknown}').resolve('a', true)).toThrow(IllegalArgumentException);
   });
+
+  it('routes through nested view tables and detects a cycle across tables', async () => {
+    const dir = await directory();
+    const config = conf().set('fs.viewfs.mounttable.outer.link./inner', 'viewfs://middle/')
+      .set('fs.viewfs.mounttable.middle.link./deep', 'viewfs://leaf/')
+      .set('fs.viewfs.mounttable.leaf.link./data', uri(dir));
+    const fs = FileSystem.get('viewfs://outer/', config);
+    try {
+      await write(fs, '/inner/deep/data/file', 'nested');
+      expect(await readFile(join(dir, 'file'), 'utf8')).toBe('nested');
+      expect(await read(fs, '/inner/deep/data/file')).toBe('nested');
+    } finally { await fs.close(); }
+    const cyclic = conf().set('fs.viewfs.mounttable.outer.link./inner', 'viewfs://middle/')
+      .set('fs.viewfs.mounttable.middle.link./deep', 'viewfs://leaf/')
+      .set('fs.viewfs.mounttable.leaf.link./back', 'viewfs://outer/');
+    expect(() => FileSystem.get('viewfs://outer/', cyclic)).toThrow(/Circular ViewFS/);
+  });
+
+  it('resolves absolute regex targets using the default filesystem', async () => {
+    const dir = await directory();
+    await mkdir(join(dir, 'alice'));
+    const config = conf().set('fs.defaultFS', 'file:///')
+      .set('fs.viewfs.mounttable.default.linkRegex.^/users/([a-z]+)', join(dir, '$1'));
+    const fs = FileSystem.get('viewfs:///', config);
+    try {
+      await write(fs, '/users/alice/file', 'dynamic');
+      expect(await readFile(join(dir, 'alice', 'file'), 'utf8')).toBe('dynamic');
+      await expect(fs.getAllErasureCodingPolicies()).rejects.toThrow(/fixed target/);
+    } finally { await fs.close(); }
+  });
 });

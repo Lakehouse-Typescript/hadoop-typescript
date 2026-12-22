@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'vitest';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { HdfsConfiguration } from '../src/common/config/index.js';
+import { FsPermission } from '../src/common/fs/index.js';
 import {
   HdfsDataNodeServer,
   HdfsNameNodeClient,
@@ -82,6 +83,29 @@ test('External storage policy moves a token-protected replica', async () => {
     }
     assert.ok(converged, 'Replica placement should converge');
     assert.deepEqual(await client.readRange('/file'), data);
+
+    await client.mkdirs('/directory/nested', FsPermission.getDirDefault());
+    for (const path of ['/directory/first', '/directory/nested/second', '/directory/empty']) {
+      const output = await client.createOutputStream(path, { replication: 1, blockSize: 1024 * 1024 });
+      try { if (!path.endsWith('empty')) await output.write(data.subarray(0, 1024)); }
+      finally { await output.close(); }
+    }
+    await client.setStoragePolicy('/directory', 'ALL_SSD');
+    await client.satisfyStoragePolicy('/directory');
+    satisfier.start();
+    let directoryConverged = false;
+    for (let n = 0; n < 200; n++) {
+      const files = await Promise.all(['/directory/first', '/directory/nested/second']
+        .map(path => client.getLocatedFileInfo(path)));
+      if (files.every(file => file.locations.blocks[0].storageTypes[0] === HdfsStorageType.SSD)) {
+        directoryConverged = true;
+        break;
+      }
+      await satisfier.runOnce();
+      await sleep(100);
+    }
+    assert.ok(directoryConverged, 'Directory policy should apply to nested files');
+    assert.deepEqual(await client.readRange('/directory/nested/second'), data.subarray(0, 1024));
   } finally {
     await satisfier?.close();
     client?.close();

@@ -31,6 +31,8 @@ import {
   sumYarnResources,
   type YarnResourceCalculator,
 } from '../resource-calculator.js';
+import { CapacityReservationPlanningError } from '../../error-definitions.js';
+
 
 const defaultPlanFollowerStepMs = 1000n;
 const defaultReservationWindowMs = 24n * 60n * 60n * 1000n;
@@ -83,9 +85,7 @@ export interface CapacityReservationAccessContext {
   readonly user: string;
 }
 
-export class CapacityReservationPlanningError extends Error {
-  override readonly name = 'org.apache.hadoop.yarn.server.resourcemanager.reservation.exceptions.PlanningException';
-}
+export { CapacityReservationPlanningError } from '../../error-definitions.js';
 
 export class CapacityReservationSystem {
   readonly #configuration: YarnConfiguration;

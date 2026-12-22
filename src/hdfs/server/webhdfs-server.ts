@@ -17,7 +17,10 @@ import type { FSDataInputStream } from '../../common/fs/streams.js';
 import { XAttrNamespace, XAttrSetFlag, validateXAttrName, type XAttrName } from '../../common/fs/xattr.js';
 import type { HadoopRpcTokenResolver } from '../../common/ipc/index.js';
 import type { HdfsFileSystem } from '../client/hdfs-file-system.js';
-import { decodeHdfsDelegationTokenUrl, encodeHdfsDelegationTokenUrl } from '../protocol/delegation-token.js';
+import {
+  decodeHdfsDelegationTokenUrl, encodeHdfsDelegationTokenUrl, HDFS_DELEGATION_TOKEN_KIND,
+  type HdfsDelegationToken,
+} from '../protocol/delegation-token.js';
 import { encodeHdfsFileEncryptionInfo } from '../protocol/file-encryption-info.js';
 import { HdfsStorageType } from '../protocol/block-locations.js';
 import { HDFS_QUOTA_DONT_SET } from '../protocol/quota-constants.js';
@@ -90,6 +93,12 @@ function sendJson(response: ServerResponse, value: unknown, status = 200): void 
   const body = webHdfsJson(value);
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
   response.end(body);
+}
+
+function decodeWebHdfsServiceToken(value: string): HdfsDelegationToken {
+  const token = decodeHdfsDelegationTokenUrl(value);
+  return token.kind === 'WEBHDFS delegation' || token.kind === 'SWEBHDFS delegation'
+    ? { ...token, kind: HDFS_DELEGATION_TOKEN_KIND } : token;
 }
 
 function sendError(response: ServerResponse, error: unknown): void {
@@ -660,9 +669,9 @@ export class HdfsWebHdfsServer {
         json({ Token: { urlString: encodeHdfsDelegationTokenUrl({ ...token, kind, service }) } }); return;
       }
       case 'RENEWDELEGATIONTOKEN':
-        json({ long: await fileSystem.renewDelegationToken(decodeHdfsDelegationTokenUrl(required('token'))) }); return;
+        json({ long: await fileSystem.renewDelegationToken(decodeWebHdfsServiceToken(required('token'))) }); return;
       case 'CANCELDELEGATIONTOKEN':
-        await fileSystem.cancelDelegationToken(decodeHdfsDelegationTokenUrl(required('token'))); empty(); return;
+        await fileSystem.cancelDelegationToken(decodeWebHdfsServiceToken(required('token'))); empty(); return;
       default: throw new UnsupportedOperationException(`WebHDFS operation ${operation} is not supported`);
     }
   }

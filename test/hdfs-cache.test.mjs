@@ -73,3 +73,41 @@ it('caches and uncaches real block replicas through DataNode heartbeats', async 
     await nn.close(); await rm(root, { recursive: true, force: true });
   }
 }, 40_000);
+
+it('caches direct children on locally managed DataNodes', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'hdfs-local-cache-'));
+  const config = new HdfsConfiguration();
+  for (const [key, value] of Object.entries({
+    'user.name': userInfo().username, 'dfs.replication': '2', 'dfs.datanode.max.locked.memory': '8192',
+    'dfs.namenode.safemode.threshold-pct': '0', 'dfs.namenode.safemode.extension': '0',
+  })) config.set(key, value);
+  const nodes = [0, 1].map(i => new HdfsDataNodeServer({
+    dataDirectory: join(root, 'dn' + i), blockPoolId: 'BP-local-cache', configuration: config,
+    lockedMemoryProvider: { pageSize: 1, allocate: length => ({ buffer: Buffer.alloc(length) }), release() {} },
+  }));
+  const nn = new HdfsNameNodeServer({ namespaceDirectory: join(root, 'nn'), blockPoolId: 'BP-local-cache',
+    host: '127.0.0.1', port: 0, configuration: config, dataNodes: nodes });
+  let client;
+  const waitFor = async predicate => {
+    for (let i = 0; i < 150; i++) { if (await predicate()) return; await sleep(100); }
+    throw new Error('Local cache state did not converge');
+  };
+  try {
+    await nn.listen();
+    client = await HdfsNameNodeClient.connect({ host: '127.0.0.1', port: nn.getAddress().port, configuration: config });
+    for (const [path, bytes] of [['/dir/file', 'first'], ['/dir/other', 'second']]) {
+      const output = await client.createOutputStream(path, { replication: 2, blockSize: 4096 });
+      try { await output.write(bytes); } finally { await output.close(); }
+    }
+    await client.addCachePool({ poolName: 'pool', limit: 10000n });
+    const id = await client.addCacheDirective({ path: '/dir', pool: 'pool', replication: 2 });
+    await waitFor(async () => (await client.listCacheDirectives({ id })).entries[0]?.stats.bytesCached === 22n);
+    expect(nodes.map(node => node.getCacheState().blockIds.length)).toEqual([2, 2]);
+    expect((await client.readRange('/dir/file')).toString()).toBe('first');
+    await client.removeCacheDirective(id);
+    await waitFor(() => nodes.every(node => node.getCacheState().blockIds.length === 0));
+    await client.removeCachePool('pool');
+  } finally {
+    client?.close(); await nn.close(); await rm(root, { recursive: true, force: true });
+  }
+}, 40_000);

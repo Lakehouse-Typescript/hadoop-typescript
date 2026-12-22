@@ -645,7 +645,7 @@ export class LocalReducerContext implements ReducerContext<unknown, unknown, unk
 
   #createValuesIterator(): Iterator<unknown> {
     const context = this;
-    return (function* values(): Generator<unknown, void, unknown> {
+    const values = (function* (): Generator<unknown, void, unknown> {
       let record = context.#firstValueRecord;
       context.#firstValueRecord = undefined;
       while (record !== undefined) {
@@ -675,6 +675,8 @@ export class LocalReducerContext implements ReducerContext<unknown, unknown, unk
       }
       context.#groupComplete = true;
     })();
+    // Keep the group available for nextKey() to drain after a for-of break.
+    return { next: () => values.next() };
   }
 }
 

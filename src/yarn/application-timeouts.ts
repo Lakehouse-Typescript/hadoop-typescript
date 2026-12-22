@@ -1,10 +1,10 @@
 import { YarnApplicationTimeoutType, type YarnApplicationTimeout } from './protocol/application-client-protocol.js';
+import { YarnApplicationTimeoutError } from '../error-definitions.js';
+
 
 const maximumFormattedTime = 253_402_300_799_999n;
 
-export class YarnApplicationTimeoutError extends Error {
-  override readonly name = 'org.apache.hadoop.yarn.exceptions.YarnException';
-}
+export { YarnApplicationTimeoutError } from '../error-definitions.js';
 
 export function yarnApplicationLifetimeExpiry(submitTime: bigint, seconds: bigint): bigint {
   const expiry = submitTime + seconds * 1000n;

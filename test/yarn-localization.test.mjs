@@ -7,6 +7,7 @@ import { expect, it } from 'vitest';
 import { YarnConfiguration } from '../src/common/config/index.js';
 import { CRC32 } from '../src/common/io/index.js';
 import { YarnFileSystemContainerResourceLocalizer } from '../src/yarn/server/container-resource-localizer.js';
+import { YarnDefaultContainerResourceArchiveExtractor } from '../src/yarn/server/container-resource-archive-extractor.js';
 import { YarnLocalResourceType as Type, YarnLocalResourceVisibility as Visibility } from '../src/yarn/protocol/container-management-protocol.js';
 
 function zipFiles(files) {
@@ -45,7 +46,7 @@ it('localizes files, directories, TARs, ZIPs and matching JAR entries', async ()
     await writeFile(join(source, 'dir', 'a.txt'), 'alpha');
     await writeFile(join(source, 'b.txt'), 'bravo');
     await writeFile(join(source, 'bundle.jar'), zipFiles([['a.txt', 'alpha'], ['b.txt', 'bravo']]));
-    await writeFile(join(source, 'bundle.zip'), zipFiles([['nested/a.txt', 'alpha'], ['b.txt', 'bravo']]));
+    await writeFile(join(source, 'bundle.zip'), zipFiles([['nested/', ''], ['nested/a.txt', 'alpha'], ['b.txt', 'bravo']]));
     await createTar({ file: join(source, 'bundle.tar.gz'), cwd: source, gzip: true }, ['dir']);
     const resource = async (name, type, visibility, pattern) => {
       const file = join(source, name), info = await stat(file);
@@ -59,7 +60,7 @@ it('localizes files, directories, TARs, ZIPs and matching JAR entries', async ()
       ['zip', await resource('bundle.zip', Type.ARCHIVE, Visibility.PRIVATE)],
       ['jar', await resource('bundle.jar', Type.PATTERN, Visibility.PRIVATE, 'a\\.txt')],
     ]);
-    localized = await localizer.localize({ containerId, user: 'alice', launchContext: { localResources: resources } });
+    localized = await localizer.localize({ containerId, user: 'user03', launchContext: { localResources: resources } });
     const work = localized.workDirectory;
     expect(await readFile(join(work, 'plain'), 'utf8')).toBe('bravo');
     expect(await readFile(join(work, 'tree', 'a.txt'), 'utf8')).toBe('alpha');
@@ -70,14 +71,63 @@ it('localizes files, directories, TARs, ZIPs and matching JAR entries', async ()
     await expect(stat(join(work, 'jar', 'b.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
     expect((await stat(join(work, 'plain'))).mode & 0o777).toBe(0o555);
     await localizer.cleanup(localized); localized = undefined;
-    await expect(localizer.localize({ containerId, user: 'alice', launchContext: {
+    await expect(localizer.localize({ containerId, user: 'user03', launchContext: {
       localResources: new Map([['bad', { ...resources.get('plain'), timestamp: 0n }]]),
     } })).rejects.toThrow(/changed/);
-    await expect(localizer.localize({ containerId, user: 'alice', launchContext: {
+    await expect(localizer.localize({ containerId, user: 'user03', launchContext: {
       localResources: new Map([['part', resources.get('plain')], ['part/sub', resources.get('plain')]]),
     } })).rejects.toThrow(/overlap/);
+
+    const extractor = new YarnDefaultContainerResourceArchiveExtractor();
+    await extractor.extract(join(source, 'b.txt'), join(root, 'copy.txt'), resources.get('plain'));
+    expect(await readFile(join(root, 'copy.txt'), 'utf8')).toBe('bravo');
+    await expect(extractor.extract(join(source, 'bundle.jar'), join(root, 'bad-pattern'),
+      { ...resources.get('jar'), pattern: '[' })).rejects.toThrow(/invalid JAR pattern/);
+    const damaged = zipFiles([['a.txt', 'alpha']]);
+    const central = damaged.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    damaged.writeUInt32LE((damaged.readUInt32LE(central + 16) ^ 1) >>> 0, central + 16);
+    await writeFile(join(source, 'damaged.zip'), damaged);
+    await expect(extractor.extract(join(source, 'damaged.zip'), join(root, 'damaged'),
+      await resource('damaged.zip', Type.ARCHIVE, Visibility.PRIVATE))).rejects.toThrow(/CRC32/);
   } finally {
     if (localized) await localizer.cleanup(localized);
     await rm(root, { recursive: true, force: true });
   }
+}, 60_000);
+
+it('falls back to a writable directory and removes incomplete localizations', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'yarn-localize-fallback-'));
+  const blocked = join(root, 'blocked'), local = join(root, 'local');
+  const source = join(root, 'source.txt'), archive = join(root, 'source.zip');
+  const config = new YarnConfiguration();
+  config.set('yarn.nodemanager.local-dirs', `${blocked},${local}`);
+  const extractor = { extract: async () => { throw new Error('extraction failed'); } };
+  const localizer = new YarnFileSystemContainerResourceLocalizer({ configuration: config, archiveExtractor: extractor });
+  const containerId = { applicationAttemptId: { applicationId: { clusterTimestamp: 123n, id: 1 }, attemptId: 1 }, id: 2n };
+  const resource = async (file, type) => {
+    const info = await stat(file);
+    return { resource: { scheme: 'file', file }, size: BigInt(info.size), timestamp: BigInt(Math.floor(info.mtimeMs)),
+      type, visibility: Visibility.PRIVATE };
+  };
+  const localize = entry => localizer.localize({ containerId, user: 'user03', launchContext: {
+    localResources: new Map([['resource', entry]]),
+  } });
+  try {
+    await writeFile(blocked, 'not a directory');
+    await writeFile(source, Buffer.alloc(128 * 1024, 7));
+    await writeFile(archive, 'archive');
+    const plain = await resource(source, Type.ARCHIVE);
+    const result = await localize(plain);
+    expect((await readFile(join(result.workDirectory, 'resource'))).length).toBe(128 * 1024);
+    await localizer.cleanup(result);
+    await expect(localize({ ...plain, size: plain.size + 1n })).rejects.toThrow(/size/);
+    await expect(stat(result.workDirectory)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(localize(await resource(archive, Type.ARCHIVE))).rejects.toThrow(/extraction failed/);
+    await expect(stat(result.workDirectory)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(localize({ ...plain, size: -1n })).rejects.toThrow(/negative size/);
+    await expect(localize({ ...plain, type: 999 })).rejects.toThrow(/unknown type/);
+    await expect(localize({ ...plain, visibility: 999 })).rejects.toThrow(/unknown visibility/);
+    config.set('yarn.nodemanager.local-dirs', blocked);
+    await expect(localize(plain)).rejects.toThrow(/No writable/);
+  } finally { await rm(root, { recursive: true, force: true }); }
 }, 60_000);

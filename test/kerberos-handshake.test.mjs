@@ -6,33 +6,10 @@ import { HadoopKerberosHttpAuthenticator, getHadoopKerberosHttpAuthenticator } f
 import { HadoopKerberosHttpServerAuthenticator } from '../src/common/security/kerberos-http-server.js';
 import { createHadoopUserNameMapper } from '../src/common/security/kerberos-name.js';
 import { HadoopKerberosSaslClient, HadoopKerberosSaslServer, HadoopRpcUnwrappedFrames } from '../src/common/ipc/kerberos-sasl.js';
-
-function gssProvider() {
-  const closed = [];
-  const context = role => {
-    let step = 0;
-    return {
-      async step(token) {
-        if (role === 'client' && step++ === 0) return { data: Buffer.from('client'), complete: false };
-        if (role === 'client' && Buffer.from(token).toString() === 'server') {
-          return { data: Buffer.alloc(0), complete: true, identity: 'alice@REALM' };
-        }
-        if (role === 'server' && Buffer.from(token).toString() === 'client') {
-          return { data: Buffer.from('server'), complete: true, identity: 'alice@REALM' };
-        }
-        throw new Error('Unexpected handshake step');
-      },
-      async wrap(data, confidential) { return Buffer.concat([Buffer.from([confidential ? 1 : 0]), Buffer.from(data)]); },
-      async unwrap(token) { return { encrypted: token[0] === 1, data: Buffer.from(token.subarray(1)) }; },
-      async wrapSizeLimit(maximum) { return maximum - 1; },
-      close() { closed.push(role); },
-    };
-  };
-  return { closed, getDefaultRealm: () => 'REALM', createInitiator: () => context('client'), createAcceptor: () => context('server') };
-}
+import { gssTestProvider } from './helpers/gss-test-provider.mjs';
 
 it.each(['authentication', 'integrity', 'privacy'])('negotiates %s RPC protection with a GSS context', async qop => {
-  const gssApi = gssProvider();
+  const gssApi = gssTestProvider();
   const client = new HadoopKerberosSaslClient({ serverPrincipal: 'nn/localhost@REALM', qop: [qop], gssApi });
   const server = new HadoopKerberosSaslServer({ principal: 'nn/localhost@REALM', qop: [qop], gssApi });
   try {
@@ -43,7 +20,7 @@ it.each(['authentication', 'integrity', 'privacy'])('negotiates %s RPC protectio
     const response = await client.evaluate(offer);
     expect(await server.evaluate(response)).toBeUndefined();
     expect(client.complete).toBe(true); expect(server.complete).toBe(true);
-    expect(client.identity).toBe('alice@REALM'); expect(server.identity).toBe('alice@REALM');
+    expect(client.identity).toBe('user03@REALM'); expect(server.identity).toBe('user03@REALM');
     if (qop === 'authentication') { expect(client.layer).toBeUndefined(); expect(server.layer).toBeUndefined(); }
     else {
       const tokens = []; const data = Buffer.from('a'.repeat(80_000));
@@ -65,7 +42,7 @@ it('assembles fragmented RPC frames', () => {
 });
 
 it('negotiates HTTP authentication and reuses its origin-scoped cookie', async () => {
-  const conf = new Configuration(), gssApi = gssProvider();
+  const conf = new Configuration(), gssApi = gssTestProvider();
   const auth = new HadoopKerberosHttpAuthenticator(conf, { gssApi });
   const serverAuth = new HadoopKerberosHttpServerAuthenticator(conf, { principal: 'HTTP/127.0.0.1@REALM', gssApi,
     cookieSecret: Buffer.from('local test secret'), mapUserName: createHadoopUserNameMapper(conf, true, 'REALM') });
@@ -77,15 +54,15 @@ it('negotiates HTTP authentication and reuses its origin-scoped cookie', async (
     response.end(JSON.stringify({ identity, url: request.url }));
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
-  const url = new URL(`http://127.0.0.1:${server.address().port}/webhdfs/v1/file?user.name=alice`);
+  const url = new URL(`http://127.0.0.1:${server.address().port}/webhdfs/v1/file?user.name=user03`);
   try {
-    const first = await auth.fetch(url, { method: 'GET' }, 'bob', 'doas');
+    const first = await auth.fetch(url, { method: 'GET' }, 'user06', 'doas');
     const result = await first.json();
-    expect(result.identity).toBe('alice@REALM');
-    expect(new URL(result.url, url).searchParams.get('doas')).toBe('bob');
+    expect(result.identity).toBe('user03@REALM');
+    expect(new URL(result.url, url).searchParams.get('doas')).toBe('user06');
     expect(new URL(result.url, url).searchParams.has('user.name')).toBe(false);
-    expect(auth.getUser(url)).toBe('alice');
-    expect((await auth.fetch(url, { method: 'GET' }, 'alice')).status).toBe(200);
+    expect(auth.getUser(url)).toBe('user03');
+    expect((await auth.fetch(url, { method: 'GET' }, 'user03')).status).toBe(200);
     expect(negotiations).toBe(2);
     expect(getHadoopKerberosHttpAuthenticator(conf)).toBe(getHadoopKerberosHttpAuthenticator(conf));
     await expect(auth.fetch(url, { redirect: 'follow' })).rejects.toThrow();

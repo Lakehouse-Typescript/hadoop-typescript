@@ -87,6 +87,20 @@ describe('Writable collections', () => {
     expect(copy.hashCode()).toBe(map.hashCode());
   });
 
+  it('keeps identity hashes stable for writables without a hash implementation', () => {
+    const value = new ArrayWritable(Text, [new Text('one')]);
+    const first = new MapWritable(), second = new MapWritable();
+    first.put(new Text('key'), value);
+    second.put(new Text('key'), value);
+    const hash = first.hashCode();
+    expect(first.hashCode()).toBe(hash);
+    expect(second.hashCode()).toBe(hash);
+    expect(first.equals(second)).toBe(true);
+    second.put(new Text('key'), new ArrayWritable(Text, [new Text('one')]));
+    expect(second.equals(first)).toBe(false);
+    expect(second.hashCode()).not.toBe(hash);
+  });
+
   it('serializes registered GenericWritable types and rejects unknown ones', () => {
     class Variant extends GenericWritable {
       getTypes() { return [Text, IntWritable]; }

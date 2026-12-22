@@ -3,6 +3,8 @@ import type { YarnConfiguration } from '../../common/config/index.js';
 import type { YarnResource, YarnResourceInformation } from '../protocol/application-client-protocol.js';
 import { getYarnResourceValue } from '../resource-calculator.js';
 import { YarnResourceType, type YarnResourceTypeInfo } from '../protocol/resource-profile-protocol.js';
+import { YarnResourceProfileNotFoundError } from '../../error-definitions.js';
+
 
 const enabledKey = 'yarn.resourcemanager.resource-profiles.enabled';
 const sourceKey = 'yarn.resourcemanager.resource-profiles.source-file';
@@ -16,9 +18,7 @@ export class YarnResourceProfilesDisabledError extends Error {
   }
 }
 
-export class YarnResourceProfileNotFoundError extends Error {
-  override readonly name = 'org.apache.hadoop.yarn.exceptions.YarnException';
-}
+export { YarnResourceProfileNotFoundError } from '../../error-definitions.js';
 
 /** Loads the ResourceManager's configured resource profiles and generated allocation profiles. */
 export class YarnResourceProfiles {

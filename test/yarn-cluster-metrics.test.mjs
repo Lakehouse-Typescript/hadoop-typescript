@@ -1,3 +1,4 @@
+import { addProtobufForwardFields } from './helpers/protobuf-forward-fields.mjs';
 import { expect, it } from 'vitest';
 import { decodeClusterMetrics, encodeClusterMetrics } from '../src/yarn/protocol/application-client-protocol.ts';
 
@@ -12,5 +13,5 @@ it('round-trips Hadoop ClusterMetrics field names and values', () => {
     numDecommissioningNodeManagers: 6,
     numShutdownNodeManagers: 7,
   };
-  expect(decodeClusterMetrics(encodeClusterMetrics(metrics))).toEqual(metrics);
+  expect(decodeClusterMetrics(addProtobufForwardFields(encodeClusterMetrics(metrics)))).toEqual(metrics);
 });

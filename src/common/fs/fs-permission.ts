@@ -51,11 +51,15 @@ export class FsPermission {
     let mode = 0;
     const positions = ['r', 'w', 'x', 'r', 'w', 'x', 'r', 'w', 'x'];
     for (let index = 0; index < positions.length; index += 1) {
-      if (value[index + offset] === positions[index]) {
+      const character = value[index + offset];
+      if (character === positions[index]
+        || ((index === 2 || index === 5) && character === 's')
+        || (index === 8 && character === 't')) {
         mode |= 1 << (8 - index);
       }
     }
-    if (value.length === 10 && (value[9] === 't' || value[9] === 'T')) mode |= 0o1000;
+    const otherExecute = value[offset + 8];
+    if (otherExecute === 't' || otherExecute === 'T') mode |= 0o1000;
     return new FsPermission(mode);
   }
 

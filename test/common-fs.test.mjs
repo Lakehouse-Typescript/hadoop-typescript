@@ -81,17 +81,17 @@ describe('Hadoop paths and metadata', () => {
     expect(isFsAction(8)).toBe(false);
     const base = createMinimalAcl(0o754);
     expect(isMinimalAcl(base)).toBe(true);
-    const extended = modifyAclEntries(base, parseAclSpec('user:alice:rwx,default:user:bob:r--'));
+    const extended = modifyAclEntries(base, parseAclSpec('user:user03:rwx,default:user:user06:r--'));
     expect(isMinimalAcl(extended)).toBe(false);
     expect(extended.map(formatAclEntry)).toContain('mask::rwx');
     expect(aclPermissionsToMode(extended, 0o1754)).toBe(0o1774);
     expect(removeDefaultAclEntries(extended).every(e => e.scope === AclEntryScope.ACCESS)).toBe(true);
     expect(removeExtendedAcl(extended).map(formatAclEntry)).toEqual(base.map(formatAclEntry));
-    const removed = removeAclEntries(extended, parseAclSpec('user:alice', false));
-    expect(removed.some(e => e.name === 'alice')).toBe(false);
+    const removed = removeAclEntries(extended, parseAclSpec('user:user03', false));
+    expect(removed.some(e => e.name === 'user03')).toBe(false);
     expect(replaceAclEntries(base, parseAclSpec('user::rwx,group::r--,other::---')).map(formatAclEntry))
       .toEqual(['user::rwx', 'group::r--', 'other::---']);
-    expect(() => parseAclEntry('mask:alice:rwx')).toThrow(IllegalArgumentException);
+    expect(() => parseAclEntry('mask:user03:rwx')).toThrow(IllegalArgumentException);
     expect(() => parseAclEntry('user::rzz')).toThrow(IllegalArgumentException);
     expect(() => parseAclSpec('user::rwx,,other::---')).toThrow(IllegalArgumentException);
     expect(() => validateAclEntries([...base, base[0]])).toThrow(IllegalArgumentException);
@@ -112,7 +112,7 @@ describe('Hadoop paths and metadata', () => {
 
   it('validates status, quota and checksum metadata', () => {
     const status = new FileStatus({ path: new Path('/file'), length: 12, fileId: 7, blockSize: 1024,
-      owner: 'alice', group: 'users', hasAcl: true, encrypted: true, erasureCoded: true, snapshotEnabled: true });
+      owner: 'user03', group: 'users', hasAcl: true, encrypted: true, erasureCoded: true, snapshotEnabled: true });
     expect([status.getLen(), status.getFileId(), status.getBlockSize()]).toEqual([12n, 7n, 1024n]);
     expect([status.isFile(), status.isDirectory(), status.isSymlink(), status.hasAcl(), status.isEncrypted(),
       status.isErasureCoded(), status.isSnapshotEnabled()]).toEqual([true, false, false, true, true, true, true]);
@@ -160,6 +160,33 @@ describe('Hadoop paths and metadata', () => {
     expect(new GlobPattern('a*').hasWildcard).toBe(true);
     expect(unescapeGlobPattern('a\\*b')).toBe('a*b');
     for (const pattern of ['[abc', '{a,b', 'abc\\']) expect(() => new GlobPattern(pattern)).toThrow();
+  });
+
+  it('applies symbolic umasks and preserves the original permissions', () => {
+    const mask = value => FsPermission.getUMask({ get: () => value });
+    expect(mask('a=rwx,u-w,g-x,o-r').toShort()).toBe(0o214);
+    expect(mask('u=rwx,g=rw,o=r,go-w').toShort()).toBe(0o033);
+    expect(mask('+027').toShort()).toBe(0o027);
+    const permission = new FsPermission(0o1777n).applyUMask(mask('027'));
+    expect(permission.toShort()).toBe(0o1750);
+    expect(permission.getUnmasked().toShort()).toBe(0o1777);
+    expect(FsPermission.valueOf('drwxrwxrwt').toShort()).toBe(0o1777);
+    expect(FsPermission.valueOf('drwxrwxrwT').toShort()).toBe(0o1776);
+    expect(FsPermission.valueOf('-rwsr-sr-t').toShort()).toBe(0o1755);
+    expect(FsPermission.valueOf('-rwSr-Sr-T').toShort()).toBe(0o1644);
+    expect(FsPermission.valueOf('-rwxrwxrwt').toString()).toBe('rwxrwxrwt');
+    expect(FsPermission.valueOf(new FsPermission(0o1777).toString()).toShort()).toBe(0o1777);
+    expect(FsPermission.valueOf('rwxrwxrwT').toShort()).toBe(0o1776);
+    expect(() => FsPermission.valueOf('rwx')).toThrow(IllegalArgumentException);
+    for (const value of [-1n, 0o10000n, 1.5, '999']) expect(() => new FsPermission(value)).toThrow(IllegalArgumentException);
+  });
+
+  it('handles grouped glob literals and invalid character classes', () => {
+    expect(new GlobPattern('{a,{b,c}}[!0-9]').matches('cX')).toBe(true);
+    expect(new GlobPattern('[{,}]').matches('{')).toBe(true);
+    expect(new GlobPattern('a^b').matches('a^b')).toBe(true);
+    for (const pattern of ['[[a]]', '[z-a]']) expect(() => new GlobPattern(pattern)).toThrow();
+    expect(unescapeGlobPattern('trailing\\')).toBe('trailing\\');
   });
 });
 

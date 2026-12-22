@@ -45,18 +45,18 @@ describe('capacity scheduler reservations', () => {
           { capability: { memory: 1024n, virtualCores: 1 }, numContainers: 1, concurrency: 1, duration: 5000n },
         ] } };
       expect(scheduler.resolveSubmissionQueue('root.plan').path).toBe('root.plan.plan-default');
-      system.submit('root.plan', id, definition, 'alice');
-      system.submit('root.plan', id, definition, 'alice');
+      system.submit('root.plan', id, definition, 'user03');
+      system.submit('root.plan', id, definition, 'user03');
       const records = system.list({ queue: 'root.plan', reservationId: formatReservationId(id), includeResourceAllocations: true });
       expect(records).toHaveLength(1);
       expect(records[0].allocationRequests.length).toBeGreaterThan(0);
-      expect(records[0].user).toBe('alice');
-      expect(() => system.submit('root.plan', { ...id, id: 2n }, { ...definition, deadline: BigInt(now - 1) }, 'alice')).toThrow();
-      system.update(id, { ...definition, reservationName: 'updated' }, 'alice');
+      expect(records[0].user).toBe('user03');
+      expect(() => system.submit('root.plan', { ...id, id: 2n }, { ...definition, deadline: BigInt(now - 1) }, 'user03')).toThrow();
+      system.update(id, { ...definition, reservationName: 'updated' }, 'user03');
       expect(system.list({ queue: 'root.plan' })[0].reservationDefinition.reservationName).toBe('updated');
-      system.delete(id, 'alice');
+      system.delete(id, 'user03');
       expect(system.list({ queue: 'root.plan' })).toEqual([]);
-      expect(() => system.delete(id, 'alice')).toThrow();
+      expect(() => system.delete(id, 'user03')).toThrow();
     },
   );
 });

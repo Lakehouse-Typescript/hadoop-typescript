@@ -39,7 +39,7 @@ it('replays namespace edits and restores a checkpoint after a restart', async ()
     const append = await fs.append(file);
     try { await append.write('append'); } finally { await append.close(); }
     await fs.setPermission(file, new FsPermission('640'));
-    await fs.modifyAclEntries(dir, parseAclSpec('user:alice:r-x'));
+    await fs.modifyAclEntries(dir, parseAclSpec('user:user03:r-x'));
     await fs.setXAttr(file, { namespace: XAttrNamespace.USER, name: 'tag', value: Buffer.from('saved') });
     await fs.setQuota(dir, 100, 1_000_000n);
     await fs.setStoragePolicy(dir, 'HOT');
@@ -54,7 +54,7 @@ it('replays namespace edits and restores a checkpoint after a restart', async ()
     await start();
     expect(await read('/replay/file')).toEqual(Buffer.concat([data, Buffer.from('append')]));
     expect((await fs.getFileStatus(file)).getPermission().toShort()).toBe(0o640);
-    expect((await fs.getAclStatus(dir)).entries.some(e => e.name === 'alice')).toBe(true);
+    expect((await fs.getAclStatus(dir)).entries.some(e => e.name === 'user03')).toBe(true);
     expect((await fs.getXAttrs(file))[0].value.toString()).toBe('saved');
     expect((await read('/replay/renamed-link'))).toEqual(Buffer.concat([data, Buffer.from('append')]));
     expect((await read('/replay/target')).length).toBe(1536);

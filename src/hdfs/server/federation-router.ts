@@ -123,6 +123,7 @@ interface Route {
 interface ConnectionEntry {
   readonly key: string;
   readonly pending: Promise<HdfsRouterConnection>;
+  readonly calls: Map<number, Promise<void>>;
   users: number;
   lastUsed: number;
   timer?: NodeJS.Timeout;
@@ -1356,7 +1357,7 @@ export class HdfsFederationRouter {
         this.#retire(idle);
       }
       const pending = Promise.resolve().then(() => this.#connect(service, identity));
-      entry = { key, pending, users: 0, lastUsed: Date.now(), failed: false };
+      entry = { key, pending, calls: new Map(), users: 0, lastUsed: Date.now(), failed: false };
       this.#connections.set(key, entry);
     }
     if (entry.timer !== undefined) {
@@ -1364,7 +1365,12 @@ export class HdfsFederationRouter {
       delete entry.timer;
     }
     entry.users += 1;
+    const previousCall = entry.calls.get(context.callId);
+    let releaseCall!: () => void;
+    const currentCall = new Promise<void>((resolve) => { releaseCall = resolve; });
+    entry.calls.set(context.callId, currentCall);
     try {
+      await previousCall;
       const connection = await entry.pending;
       const response = await connection.callProtobuf({
         methodName: method, declaringClassProtocolName: CLIENT_NAMENODE_PROTOCOL_NAME,
@@ -1378,6 +1384,8 @@ export class HdfsFederationRouter {
       }
       throw error;
     } finally {
+      releaseCall();
+      if (entry.calls.get(context.callId) === currentCall) entry.calls.delete(context.callId);
       entry.users -= 1;
       entry.lastUsed = Date.now();
       if (entry.users === 0) {

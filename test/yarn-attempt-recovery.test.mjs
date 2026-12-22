@@ -1,3 +1,4 @@
+import { isolateYarnConfiguration } from './helpers/yarn-test-configuration.mjs';
 import { userInfo } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { expect, it } from 'vitest';
@@ -19,7 +20,7 @@ it.each([
   { keep: false, failAgain: false },
   { keep: true, failAgain: true },
 ])('recovers an application attempt with $keep containers and failAgain=$failAgain', async ({ keep, failAgain }) => {
-  const configuration = new YarnConfiguration();
+  const configuration = isolateYarnConfiguration(new YarnConfiguration());
   configuration.set('yarn.resourcemanager.nodemanagers.heartbeat-interval-ms', '60000');
   const rm = new YarnResourceManagerServer({ host: '127.0.0.1', port: 0, resourceTrackerPort: 0,
     schedulerPort: 0, adminPort: 0, webappPort: 0, configuration });

@@ -9,12 +9,12 @@ import {
 import type { YarnNodeIdToLabels, YarnNodeLabel } from '../protocol/node-label-protocol.js';
 import type { YarnNodeId } from '../protocol/resource-tracker-protocol.js';
 import { parseReservationId } from '../protocol/reservation-protocol.js';
+import { YarnWebRequestError } from '../../error-definitions.js';
+
 
 const maximumBodyLength = 4 * 1024 * 1024;
 
-export class YarnWebRequestError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
-}
+export { YarnWebRequestError } from '../../error-definitions.js';
 
 type InputObject = Record<string, unknown>;
 

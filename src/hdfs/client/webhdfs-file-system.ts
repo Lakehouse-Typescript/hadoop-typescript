@@ -602,7 +602,7 @@ export class WebHdfsFileSystem extends FileSystem {
     const qualifiedTarget = (await this.qualifyPath(target)).toUri().path;
     const response = await this.#requestNameNode(await this.qualifyPath(link), 'CREATESYMLINK', 'PUT', {
       destination: qualifiedTarget,
-      createParent: String(createParent),
+      createparent: String(createParent),
     });
     await discardResponse(response);
   }

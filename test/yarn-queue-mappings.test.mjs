@@ -28,7 +28,7 @@ it('places applications with JSON rules and manages flexible queues', async () =
   const root = await mkdtemp(join(tmpdir(), 'queue-rules-'));
   const config = configuration();
   const queues = new CapacitySchedulerQueues(config);
-  const context = { submittedQueue: 'default', user: 'alice', applicationName: 'report',
+  const context = { submittedQueue: 'default', user: 'user03', applicationName: 'report',
     groups: ['primary', 'engineering'], rawGroups: ['primary', 'engineering'] };
   const resolve = (rules, changes = {}) => new CapacitySchedulerJsonMappingRules(JSON.stringify({ rules }), '', queues)
     .resolve({ ...context, ...changes }, 1000);
@@ -36,14 +36,14 @@ it('places applications with JSON rules and manages flexible queues', async () =
   try {
     expect(queues.createAutoCreatedQueuePath('root.team.engineering', true, 1000, true).isParent).toBe(true);
     expect(queues.createAutoCreatedQueuePath('root.team.batch', true, 1000).autoCreated).toBe(true);
-    expect(resolve([rule('primaryGroupUser', { parentQueue: 'root.team' })]).path).toBe('root.team.primary.alice');
-    expect(resolve([rule('secondaryGroupUser', { parentQueue: 'root.team' })]).path).toBe('root.team.engineering.alice');
+    expect(resolve([rule('primaryGroupUser', { parentQueue: 'root.team' })]).path).toBe('root.team.primary.user03');
+    expect(resolve([rule('secondaryGroupUser', { parentQueue: 'root.team' })]).path).toBe('root.team.engineering.user03');
     expect(resolve([rule('secondaryGroup', { parentQueue: 'root.team' })], { groups: ['primary', 'batch'] }).path).toBe('root.team.batch');
     expect(resolve([rule('applicationName', { parentQueue: 'root.team' })]).path).toBe('root.team.report');
-    expect(resolve([rule('custom', { customPlacement: 'root.team.%user' })]).path).toBe('root.team.alice');
+    expect(resolve([rule('custom', { customPlacement: 'root.team.%user' })]).path).toBe('root.team.user03');
     expect(resolve([rule('setDefaultQueue', { value: 'root.team.batch' }), rule('defaultQueue')]).path).toBe('root.team.batch');
     expect(resolve([rule('specified')], { submittedQueue: 'root.default' }).path).toBe('root.default');
-    expect(resolve([{ type: 'group', matches: 'engineering', policy: 'user', parentQueue: 'root.team' }]).path).toBe('root.team.alice');
+    expect(resolve([{ type: 'group', matches: 'engineering', policy: 'user', parentQueue: 'root.team' }]).path).toBe('root.team.user03');
     expect(resolve([{ type: 'application', matches: 'report', policy: 'primaryGroup', parentQueue: 'root.team' }],
       { groups: ['analytics'] }).path).toBe('root.team.analytics');
     expect(resolve([rule('custom', { customPlacement: 'root.missing', create: false, fallbackResult: 'placeDefault' })]).path).toBe('root.default');
@@ -55,14 +55,14 @@ it('places applications with JSON rules and manages flexible queues', async () =
     config.set('yarn.scheduler.capacity.mapping-rule-format', 'json');
     config.set('yarn.scheduler.capacity.mapping-rule-json-file', rulesFile);
     const mappings = new CapacitySchedulerQueueMappings(config, queues, { getGroups: async () => context.groups });
-    expect((await mappings.resolve(undefined, 'alice', 'report', 1000)).path).toBe('root.team.alice');
-    expect((await mappings.resolve('root.default', 'alice', 'report')).path).toBe('root.default');
-    queues.registerApplication('root.team.alice', 'app1', 1000n);
+    expect((await mappings.resolve(undefined, 'user03', 'report', 1000)).path).toBe('root.team.user03');
+    expect((await mappings.resolve('root.default', 'user03', 'report')).path).toBe('root.default');
+    queues.registerApplication('root.team.user03', 'app1', 1000n);
     queues.removeExpiredDynamicQueues(3000);
-    expect(queues.getConfiguredQueue('root.team.alice')).toBeDefined();
+    expect(queues.getConfiguredQueue('root.team.user03')).toBeDefined();
     queues.unregisterApplication('app1');
     queues.removeExpiredDynamicQueues(3000);
-    expect(queues.getConfiguredQueue('root.team.alice')).toBeUndefined();
+    expect(queues.getConfiguredQueue('root.team.user03')).toBeUndefined();
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
@@ -73,18 +73,18 @@ it('applies legacy mappings and recalculates active leaf capacities', async () =
   config.set('yarn.scheduler.capacity.queue-mappings-override.enable', 'true');
   const queues = new CapacitySchedulerQueues(config);
   const mappings = new CapacitySchedulerQueueMappings(config, queues, { getGroups: async () => ['engineering'] });
-  const alice = await mappings.resolve('root.default', 'alice', 'report', 1000);
-  const bob = await mappings.resolve('default', 'bob', 'report', 1001);
-  expect(alice.path).toBe('root.legacy.alice');
-  expect(bob.path).toBe('root.legacy.bob');
-  queues.registerApplication(alice.path, 'a', 1000n);
-  queues.registerApplication(bob.path, 'b', 1001n);
-  expect(alice.capacity).toBe(25);
-  expect(bob.capacity).toBe(25);
-  const restored = queues.reconfigured(config, [{ queuePath: alice.path, applicationKey: 'a', submitTime: 1000n }]);
-  expect(restored.getConfiguredQueue(alice.path).capacity).toBe(25);
+  const user03 = await mappings.resolve('root.default', 'user03', 'report', 1000);
+  const user06 = await mappings.resolve('default', 'user06', 'report', 1001);
+  expect(user03.path).toBe('root.legacy.user03');
+  expect(user06.path).toBe('root.legacy.user06');
+  queues.registerApplication(user03.path, 'a', 1000n);
+  queues.registerApplication(user06.path, 'b', 1001n);
+  expect(user03.capacity).toBe(25);
+  expect(user06.capacity).toBe(25);
+  const restored = queues.reconfigured(config, [{ queuePath: user03.path, applicationKey: 'a', submitTime: 1000n }]);
+  expect(restored.getConfiguredQueue(user03.path).capacity).toBe(25);
   queues.unregisterApplication('a'); queues.unregisterApplication('b');
-  expect(alice.capacity).toBe(0);
+  expect(user03.capacity).toBe(0);
 });
 
 it('reports invalid mapping configuration and handles unavailable groups', async () => {
@@ -97,5 +97,31 @@ it('reports invalid mapping configuration and handles unavailable groups', async
   }
   config.set('yarn.scheduler.capacity.queue-mappings', 'g:engineering:root.default');
   const mappings = new CapacitySchedulerQueueMappings(config, queues, { getGroups: async () => { throw new Error('unavailable'); } });
-  expect((await mappings.resolve('default', 'alice', 'report')).path).toBe('root.default');
+  expect((await mappings.resolve('default', 'user03', 'report')).path).toBe('root.default');
+});
+
+it('creates nested flexible queues with parent and leaf templates and enforces limits', () => {
+  const config = configuration();
+  for (const [key, value] of Object.entries({
+    'yarn.scheduler.capacity.root.team.auto-queue-creation-v2.max-queues': '2',
+    'yarn.scheduler.capacity.root.team.auto-queue-creation-v2.parent-template.capacity': '2w',
+    'yarn.scheduler.capacity.root.team.auto-queue-creation-v2.leaf-template.capacity': '3w',
+    'yarn.scheduler.capacity.root.team.*.*.auto-queue-creation-v2.leaf-template.capacity': '4w',
+  })) config.set(key, value);
+  const queues = new CapacitySchedulerQueues(config);
+  expect(queues.createAutoCreatedQueuePath('root.team.org.service.user', true, 1000).configuredCapacity).toBe(4);
+  expect(queues.getConfiguredQueue('root.team.org').configuredCapacity).toBe(2);
+  expect(queues.getConfiguredQueue('root.team.org.service').isParent).toBe(true);
+  expect(queues.createAutoCreatedQueuePath('root.team.other', true, 1000).configuredCapacity).toBe(3);
+  expect(queues.createAutoCreatedQueuePath('root.team.overflow', true, 1000)).toBeUndefined();
+  expect(queues.createAutoCreatedQueuePath('root.team.org.service.user.extra', true, 1000)).toBeUndefined();
+  expect(queues.createAutoCreatedQueuePath('root.default.child', true, 1000)).toBeUndefined();
+  expect(queues.createAutoCreatedQueuePath('root.team.missing', false, 1000)).toBeUndefined();
+  const restored = queues.reconfigured(config, [{ queuePath: 'root.team.org.service.user', applicationKey: 'app', submitTime: 1000n }]);
+  expect(restored.getConfiguredQueue('root.team.org.service.user').configuredCapacity).toBe(4);
+  restored.removeExpiredDynamicQueues(3000);
+  expect(restored.getConfiguredQueue('root.team.org.service.user')).toBeDefined();
+  restored.unregisterApplication('app');
+  restored.removeExpiredDynamicQueues(5000);
+  expect(restored.getConfiguredQueue('root.team.org')).toBeUndefined();
 });

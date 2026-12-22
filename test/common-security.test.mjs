@@ -15,16 +15,16 @@ import { getHdfsDelegationToken, getHdfsTokenService, getWebHdfsDelegationToken,
 it('maps principals using configured Hadoop rules and parses RPC protection settings', () => {
   const conf = new HdfsConfiguration();
   const simple = createHadoopUserNameMapper(conf, false);
-  expect(simple('Alice/host@REALM')).toBe('Alice');
+  expect(simple('User03/host@REALM')).toBe('User03');
   const secure = createHadoopUserNameMapper(conf, true, 'REALM');
-  expect(secure('alice@REALM')).toBe('alice');
-  expect(() => secure('alice@OTHER')).toThrow();
+  expect(secure('user03@REALM')).toBe('user03');
+  expect(() => secure('user03@OTHER')).toThrow();
   conf.set('hadoop.security.auth_to_local', 'RULE:[2:$1-$2](service-.*)s/service/worker/L DEFAULT');
   const custom = createHadoopUserNameMapper(conf, true, 'REALM');
   expect(custom('service/HOST@REALM')).toBe('worker-host');
-  expect(custom('bob@REALM')).toBe('bob');
+  expect(custom('user06@REALM')).toBe('user06');
   conf.set('hadoop.security.auth_to_local.mechanism', 'mit');
-  expect(createHadoopUserNameMapper(conf, true, 'REALM')('bob@OTHER')).toBe('bob@OTHER');
+  expect(createHadoopUserNameMapper(conf, true, 'REALM')('user06@OTHER')).toBe('user06@OTHER');
   expect(resolveHadoopKerberosPrincipal('nn/_HOST@REALM', 'EXAMPLE.COM')).toBe('nn/example.com@REALM');
   expect(splitHadoopKerberosPrincipal('nn/example@REALM')).toMatchObject({ service: 'nn', host: 'example' });
   expect(parseHadoopRpcQop('authentication,integrity,privacy')).toEqual(['authentication', 'integrity', 'privacy']);
@@ -33,7 +33,7 @@ it('maps principals using configured Hadoop rules and parses RPC protection sett
 
 it('loads writable and protobuf credentials and selects tokens for logical and RPC services', async () => {
   const root = await mkdtemp(join(tmpdir(), 'hadoop-credentials-'));
-  const identifier = encodeHdfsDelegationTokenIdentifier({ owner: 'alice', renewer: 'alice', realUser: '',
+  const identifier = encodeHdfsDelegationTokenIdentifier({ owner: 'user03', renewer: 'user03', realUser: '',
     issueDate: 1n, maxDate: 10000n, sequenceNumber: 1, masterKeyId: 1 });
   const token = (alias, kind, service) => ({ alias, kind, service, identifier, password: Buffer.from('secret') });
   const tokens = new Map([
@@ -63,13 +63,13 @@ it('loads writable and protobuf credentials and selects tokens for logical and R
   try {
     await withHadoopCredentials(bytes, async () => {
       expect((await getHadoopCredentials()).tokens.size).toBe(4);
-      expect((await getHdfsDelegationToken([endpoint], 'cluster', conf)).effectiveUser).toBe('alice');
+      expect((await getHdfsDelegationToken([endpoint], 'cluster', conf)).effectiveUser).toBe('user03');
       expect((await getHdfsDelegationToken([endpoint], undefined, conf)).identifier).toEqual(identifier);
       expect(await getHdfsDelegationToken([endpoint], 'missing', conf)).toBeUndefined();
       expect(await getHdfsTokenService(endpoint, 'cluster', conf)).toBe('ha-hdfs:cluster');
       expect(await getHdfsTokenService(endpoint, undefined, conf)).toBe('127.0.0.1:8020');
-      expect((await getWebHdfsDelegationToken(web, 'webhdfs', undefined, conf)).owner).toBe('alice');
-      expect((await getWebHdfsDelegationToken([], 'swebhdfs', 'cluster', conf)).owner).toBe('alice');
+      expect((await getWebHdfsDelegationToken(web, 'webhdfs', undefined, conf)).owner).toBe('user03');
+      expect((await getWebHdfsDelegationToken([], 'swebhdfs', 'cluster', conf)).owner).toBe('user03');
       expect(await getWebHdfsTokenService(web[0], 'webhdfs', undefined, conf)).toBe('127.0.0.1:9870');
       expect(await getWebHdfsTokenService(web[0], 'swebhdfs', 'cluster', conf)).toBe('ha-swebhdfs:cluster');
       await withHadoopCredentials(undefined, async () => expect((await getHadoopCredentials()).tokens.size).toBe(4));

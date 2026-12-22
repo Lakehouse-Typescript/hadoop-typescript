@@ -116,6 +116,18 @@ it('serves application, reservation, node, and administration APIs', async () =>
         ...(body === undefined ? {} : { body: contentType === 'application/json' ? JSON.stringify(body) : body }),
       });
     };
+    const labels = await (await web('/get-node-labels', 'GET')).json();
+    expect(labels.nodeLabelsInfo.nodeLabelInfo).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'gpu', exclusivity: true }),
+      expect.objectContaining({ name: 'shared', exclusivity: false }),
+    ]));
+    const mappings = await (await web('/get-node-to-labels', 'GET')).json();
+    expect(mappings.nodeToLabelsInfo.nodeToLabels.entry).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: node.host + ':' + node.port }),
+    ]));
+    const selected = await (await web('/label-mappings?labels=gpu', 'GET')).json();
+    expect(selected.labelsToNodesInfo.labelsToNodes.entry).toHaveLength(1);
+    expect(selected.labelsToNodesInfo.labelsToNodes.entry[0].key.name).toBe('gpu');
     const allocated = await web('/apps/new-application', 'POST');
     expect(allocated.status).toBe(200);
     const webId = (await allocated.json())['application-id'];
@@ -137,8 +149,13 @@ it('serves application, reservation, node, and administration APIs', async () =>
     expect((await client.getApplications({ applicationTags: ['web'] }))[0].name).toBe('web-report');
     expect((await web('/apps/' + webId + '/priority', 'PUT', '<applicationpriority><priority>3</priority></applicationpriority>', 'application/xml')).status).toBe(200);
     expect((await web('/apps/' + webId + '/queue', 'PUT', { queue: 'default' })).status).toBe(200);
+    expect((await (await web('/apps/' + webId + '/queue', 'GET')).json()).queue).toBe('root.default');
+    expect((await (await web('/apps/' + webId + '/priority', 'GET')).json()).priority).toBe(3);
+    expect((await (await web('/apps/' + webId + '/state', 'GET')).json()).state).toBeTruthy();
     expect((await web('/apps/' + webId + '/timeout', 'PUT', { type: 'LIFETIME', expiryTime: expiry })).status).toBe(200);
     expect((await web('/apps/' + webId + '/timeouts/LIFETIME', 'GET')).status).toBe(200);
+    expect((await (await web('/apps/' + webId + '/timeouts', 'GET')).json()).timeouts.timeout).toHaveLength(1);
+    expect((await web('/apps/' + webId + '/timeouts/INVALID', 'GET')).status).toBe(400);
     expect((await web('/apps/' + webId + '/state', 'PUT', { state: 'RUNNING' })).status).toBe(400);
     expect((await web('/apps/' + webId + '/state', 'PUT', { state: 'KILLED', diagnostics: 'done' })).status).toBe(200);
     expect((await web('/add-node-labels', 'POST', { nodeLabelInfo: [{ name: 'web', exclusivity: false }] })).status).toBe(200);

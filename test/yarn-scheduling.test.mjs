@@ -1,3 +1,4 @@
+import { isolateYarnConfiguration } from './helpers/yarn-test-configuration.mjs';
 import assert from 'node:assert/strict';
 import { userInfo } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -10,13 +11,17 @@ import {
   YarnFinalApplicationStatus,
   YarnNodeManagerServer,
   YarnResourceManagerServer,
+  formatApplicationId,
+  formatApplicationAttemptId,
+  formatContainerId,
 } from '../src/yarn/index.js';
 import { getYarnAMRMTokenFromCredentials } from '../src/yarn/protocol/amrm-token.js';
+import { YarnContainerManagementClient } from '../src/yarn/client/container-management-client.js';
 import { encodeYarnContainerLaunchContext } from '../src/yarn/protocol/container-management-protocol.js';
 import { decodeContainer, encodeResourceRequest } from '../src/yarn/protocol/scheduling-protocol.js';
 
 test('Managed YARN applications launch and allocate containers', async () => {
-  const configuration = new YarnConfiguration();
+  const configuration = isolateYarnConfiguration(new YarnConfiguration());
   configuration.set('yarn.resourcemanager.nodemanagers.heartbeat-interval-ms', '60000');
   const rm = new YarnResourceManagerServer({
     host: '127.0.0.1',
@@ -27,7 +32,7 @@ test('Managed YARN applications launch and allocate containers', async () => {
     webappPort: 0,
     configuration,
   });
-  let nm, client, am, launched;
+  let nm, client, am, containers, outsider, launched;
   try {
     await rm.listen();
     configuration.set('yarn.resourcemanager.resource-tracker.address', '127.0.0.1:' + rm.getResourceTrackerAddress().port);
@@ -89,11 +94,49 @@ test('Managed YARN applications launch and allocate containers', async () => {
       allocation = await am.allocate({ responseId: allocation.responseId });
     }
     assert.equal(allocation.allocatedContainers.length, 1);
-    assert.equal(decodeContainer(allocation.allocatedContainers[0]).resource.memory, 1024n);
+    const container = decodeContainer(allocation.allocatedContainers[0]);
+    assert.equal(container.resource.memory, 1024n);
     assert.equal((await client.getApplicationReport(applicationId)).state, YarnApplicationState.RUNNING);
+    const allocatedAttemptId = container.id.applicationAttemptId;
+    assert.deepEqual((await client.getApplicationAttemptReport(allocatedAttemptId)).attemptId, allocatedAttemptId);
+    assert.deepEqual((await client.getContainerReport(container.id)).containerId, container.id);
+    assert.ok((await client.getContainers(allocatedAttemptId)).some(report =>
+      report.containerId.id === container.id.id));
+    assert.ok((await client.getQueueInfo({ queueName: 'root', includeApplications: true }))
+      .applications.some(report => report.applicationId.id === applicationId.id));
+    const attemptId = formatApplicationAttemptId(container.id.applicationAttemptId);
+    const containerId = formatContainerId(container.id);
+    const appPath = 'http://127.0.0.1:' + rm.getWebappAddress().port
+      + '/ws/v1/cluster/apps/' + formatApplicationId(applicationId);
+    const get = path => fetch(appPath + path + '?user.name=' + encodeURIComponent(userInfo().username));
+    const attempts = await (await get('/appattempts')).json();
+    assert.equal(attempts.appAttempts.appAttempt[0].appAttemptId, attemptId);
+    assert.equal((await (await get('/appattempts/' + attemptId)).json()).appAttempt.appAttemptId, attemptId);
+    const listedContainers = await (await get('/appattempts/' + attemptId + '/containers')).json();
+    assert.ok(listedContainers.containers.container.some(item => item.containerId === containerId));
+    const detail = await (await get('/appattempts/' + attemptId + '/containers/' + containerId)).json();
+    assert.equal(detail.container.containerId, containerId);
+    assert.equal((await get('/appattempts/invalid')).status, 400);
+    assert.equal((await get('/appattempts/' + attemptId + '/containers/invalid')).status, 400);
+    const connectContainers = effectiveUser => YarnContainerManagementClient.connect({ host: '127.0.0.1',
+      port: nm.getAddress().port, configuration, userInfo: { effectiveUser } });
+    containers = await connectContainers(userInfo().username);
+    outsider = await connectContainers('another-user');
+    const launch = { containerToken: container.containerToken,
+      launchContext: encodeYarnContainerLaunchContext({ commands: ['worker'] }) };
+    assert.deepEqual((await containers.startContainers([launch])).succeededRequests, [container.id]);
+    const unknown = { ...container.id, id: container.id.id + 100n };
+    assert.equal((await containers.getContainerStatuses([unknown])).failedRequests.length, 1);
+    assert.equal((await containers.stopContainers([unknown])).failedRequests.length, 1);
+    assert.equal((await outsider.getContainerStatuses([container.id])).failedRequests.length, 1);
+    assert.equal((await outsider.stopContainers([container.id])).failedRequests.length, 1);
+    assert.deepEqual((await containers.stopContainers([container.id])).succeededRequests, [container.id]);
+    assert.equal((await containers.startContainers([launch])).failedRequests.length, 1);
     await am.finishApplicationMaster({ finalStatus: YarnFinalApplicationStatus.SUCCEEDED });
     assert.equal((await client.getApplicationReport(applicationId)).finalStatus, YarnFinalApplicationStatus.SUCCEEDED);
   } finally {
+    outsider?.close();
+    containers?.close();
     am?.close();
     client?.close();
     await nm?.close();

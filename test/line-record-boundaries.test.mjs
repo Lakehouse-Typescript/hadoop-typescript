@@ -1,0 +1,124 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { gzipSync } from 'node:zlib';
+import { expect, it } from 'vitest';
+import { Configuration } from '../src/common/config/index.js';
+import { Path, RawLocalFileSystem } from '../src/common/fs/index.js';
+import { FileSplit } from '../src/mapreduce/input/file-split.js';
+import {
+  LINE_RECORD_READER_MAX_LINE_LENGTH, LineRecordReader, TEXT_INPUT_FORMAT_RECORD_DELIMITER,
+} from '../src/mapreduce/input/line-record-reader.js';
+
+async function readSplit(fs, path, start, length, options = {}) {
+  const reader = new LineRecordReader(options);
+  const records = [];
+  try {
+    await reader.initialize(fs, new FileSplit(path, start, length));
+    while (await reader.nextKeyValue()) records.push([reader.getCurrentKey().get(), reader.getCurrentValue().toString()]);
+    return records;
+  } finally { await reader.close(); }
+}
+
+it('preserves overlapping multi-byte delimiters at every split boundary', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'mr-delimiters-'));
+  const configuration = new Configuration();
+  configuration.set(TEXT_INPUT_FORMAT_RECORD_DELIMITER, 'abab');
+  const fs = new RawLocalFileSystem(configuration);
+  const data = Buffer.from('xxabaXababyyabababzababtailab');
+  const name = join(root, 'records.txt');
+  const path = new Path(pathToFileURL(name));
+  try {
+    await writeFile(name, data);
+    const expected = await readSplit(fs, path, 0, data.length);
+    expect(expected.map(([, value]) => value)).toEqual(['xxabaX', 'yy', 'abz', 'tailab']);
+    for (let boundary = 1; boundary < data.length; boundary++) {
+      const parts = [
+        ...await readSplit(fs, path, 0, boundary),
+        ...await readSplit(fs, path, boundary, data.length - boundary),
+      ];
+      expect(parts, 'split at ' + boundary).toEqual(expected);
+    }
+    const tinySplits = [];
+    for (let start = 0; start < data.length; start++) tinySplits.push(...await readSplit(fs, path, start, 1));
+    expect(tinySplits).toEqual(expected);
+    expect((await readSplit(fs, path, 0, data.length, { recordDelimiter: Buffer.from('X') })).map(([, value]) => value))
+      .toEqual(['xxaba', 'ababyyabababzababtailab']);
+    expect(() => new LineRecordReader({ recordDelimiter: Buffer.alloc(0) })).toThrow();
+  } finally { await fs.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('reads full gzip splits and skips records beyond the configured limit', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'mr-compressed-'));
+  const configuration = new Configuration();
+  const fs = new RawLocalFileSystem(configuration);
+  const name = join(root, 'records.gz');
+  const data = gzipSync(Buffer.from('\ufeffshort\r\nvery long record\nlast\n'));
+  const path = new Path(pathToFileURL(name));
+  try {
+    await writeFile(name, data);
+    expect((await readSplit(fs, path, 0, data.length)).map(([, value]) => value))
+      .toEqual(['short', 'very long record', 'last']);
+    await expect(readSplit(fs, path, 1, data.length - 1)).rejects.toThrow(/full-file split/);
+    configuration.setInt(LINE_RECORD_READER_MAX_LINE_LENGTH, 10);
+    expect((await readSplit(fs, path, 0, data.length)).map(([, value]) => value)).toEqual(['short', 'last']);
+  } finally { await fs.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it.each([
+  ['||', 'one||two||||three|tail'],
+  ['aba', 'ababaXabaabababaYabaend'],
+  ['aaa', 'aaaaaaXaaaaaaaYaa'],
+  ['aab', 'aaabaabXaabaab'],
+  ['§', 'one§two§§last'],
+])('aligns one-byte splits for delimiter %s', async (delimiter, text) => {
+  const root = await mkdtemp(join(tmpdir(), 'mr-align-'));
+  const fs = new RawLocalFileSystem();
+  const name = join(root, 'records');
+  const path = new Path(pathToFileURL(name));
+  const data = Buffer.from(text);
+  const options = { recordDelimiter: Buffer.from(delimiter) };
+  try {
+    await writeFile(name, data);
+    const expected = await readSplit(fs, path, 0, data.length, options);
+    const actual = [];
+    for (let start = 0; start < data.length; start++) actual.push(...await readSplit(fs, path, start, 1, options));
+    expect(actual).toEqual(expected);
+  } finally { await fs.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('aligns splits across long runs of a self-overlapping delimiter', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'mr-long-delimiter-'));
+  const fs = new RawLocalFileSystem();
+  const name = join(root, 'records');
+  const path = new Path(pathToFileURL(name));
+  const data = Buffer.from('prefixb' + 'a'.repeat(300) + 'tail');
+  const options = { recordDelimiter: Buffer.from('aaa') };
+  try {
+    await writeFile(name, data);
+    const expected = await readSplit(fs, path, 0, data.length, options);
+    for (const boundary of [65, 130, 201, 299, 306]) {
+      expect([
+        ...await readSplit(fs, path, 0, boundary, options),
+        ...await readSplit(fs, path, boundary, data.length - boundary, options),
+      ]).toEqual(expected);
+    }
+  } finally { await fs.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('reads mixed line endings and a BOM across one-byte splits', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'mr-line-endings-'));
+  const fs = new RawLocalFileSystem();
+  const name = join(root, 'records');
+  const path = new Path(pathToFileURL(name));
+  const data = Buffer.from('\ufeffone\r\ntwo\rthree\nfour\r\nlast');
+  try {
+    await writeFile(name, data);
+    const expected = await readSplit(fs, path, 0, data.length);
+    expect(expected.map(([, value]) => value)).toEqual(['one', 'two', 'three', 'four', 'last']);
+    const actual = [];
+    for (let start = 0; start < data.length; start++) actual.push(...await readSplit(fs, path, start, 1));
+    expect(actual).toEqual(expected);
+  } finally { await fs.close(); await rm(root, { recursive: true, force: true }); }
+});

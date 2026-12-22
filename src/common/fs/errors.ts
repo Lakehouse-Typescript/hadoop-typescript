@@ -20,9 +20,4 @@ export class UnsupportedFileSystemException extends HadoopIOException {}
 
 export class UnsupportedOperationException extends HadoopIOException {}
 
-export class IllegalArgumentException extends Error {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options);
-    this.name = new.target.name;
-  }
-}
+export { IllegalArgumentException } from '../../error-definitions.js';

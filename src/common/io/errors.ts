@@ -1,9 +1,5 @@
-export class IOException extends Error {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options);
-    this.name = new.target.name;
-  }
-}
+import { IOException } from '../../error-definitions.js';
+export { IOException } from '../../error-definitions.js';
 
 export class EOFException extends IOException {}
 

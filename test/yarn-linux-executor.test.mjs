@@ -74,4 +74,85 @@ describe.skipIf(process.platform !== 'linux')('Linux container execution with a 
         .rejects.toThrow(/exit-status/);
     } finally { uid.mockRestore(); }
   });
+
+  it('validates identity and working-directory settings before starting a process', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'yarn-executor-validation-'));
+    const uid = vi.spyOn(process, 'getuid').mockReturnValue(0);
+    const valid = { uid: 1000, gid: 1000, supplementaryGroups: [] };
+    const input = { user: 'worker', workingDirectory: root, launchContextSpec: { commands: ['true'] }, localizedResources: new Map() };
+    try {
+      const resolveIdentity = () => valid;
+      for (const options of [{ envPath: 'relative' }, { shellPath: 'relative' }, { maximumDiagnosticsBytes: -1 }]) {
+        expect(() => new YarnLinuxContainerExecutor({ resolveIdentity, ...options })).toThrow(RangeError);
+      }
+      for (const [identity, message] of [
+        [{ ...valid, gid: -1 }, /numeric GID/], [{ ...valid, supplementaryGroups: [-1] }, /supplementary groups/],
+        [{ ...valid, homeDirectory: 'relative' }, /home directory/],
+      ]) {
+        const executor = new YarnLinuxContainerExecutor({ resolveIdentity: () => identity });
+        await expect(executor.startContainer(input)).rejects.toThrow(message);
+      }
+      const executor = new YarnLinuxContainerExecutor({ resolveIdentity, setprivPath: process.execPath,
+        envPath: process.execPath, shellPath: process.execPath });
+      await writeFile(join(root, 'file'), 'data');
+      await expect(executor.startContainer({ ...input, workingDirectory: join(root, 'file') })).rejects.toThrow(/real directory/);
+      await expect(executor.startContainer({ ...input, launchContextSpec: { environment: { 'bad=name': 'value' } } }))
+        .rejects.toThrow(/invalid variable/);
+    } finally { uid.mockRestore(); await rm(root, { recursive: true, force: true }); }
+  });
+
+  it('finishes recovery when the process exits before its group is cleaned up', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'yarn-executor-recovery-'));
+    const uid = vi.spyOn(process, 'getuid').mockReturnValue(0);
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    const exitStatusPath = join(root, '.yarn-container-exit-status-fixture');
+    const executor = new YarnLinuxContainerExecutor({ resolveIdentity: () => ({}), terminationGracePeriodMs: 0 });
+    const recovery = JSON.stringify({ version: 1, processId: state.pid, processGroupId: state.pid,
+      startTimeTicks: '12345', exitStatusPath });
+    try {
+      state.processPresent = false;
+      await writeFile(exitStatusPath, '7\n');
+      const execution = await executor.recoverContainer({ workingDirectory: root }, recovery);
+      expect(await execution.completion).toMatchObject({ exitStatus: 7, diagnostics: /remaining processes were stopped/ });
+      expect(kill).toHaveBeenCalledWith(-state.pid, 'SIGKILL');
+      kill.mockImplementation(() => { throw Object.assign(new Error('Gone'), { code: 'ESRCH' }); });
+      await writeFile(exitStatusPath, 'invalid');
+      await expect(executor.recoverContainer({ workingDirectory: root }, recovery)).rejects.toThrow(/no longer running/);
+    } finally { state.processPresent = true; uid.mockRestore(); kill.mockRestore(); await rm(root, { recursive: true, force: true }); }
+  });
+
+  it('reports launch failures, bounded diagnostics and missing recovered processes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'yarn-executor-failures-'));
+    const uid = vi.spyOn(process, 'getuid').mockReturnValue(0);
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => { throw Object.assign(new Error('Gone'), { code: 'ESRCH' }); });
+    const executor = new YarnLinuxContainerExecutor({ resolveIdentity: () => ({ uid: 1000, gid: 1000, supplementaryGroups: [] }),
+      setprivPath: process.execPath, envPath: process.execPath, shellPath: process.execPath,
+      terminationGracePeriodMs: 0, maximumDiagnosticsBytes: 3 });
+    const input = { user: 'worker', workingDirectory: root, launchContextSpec: { commands: ['true'] }, localizedResources: new Map() };
+    try {
+      vi.mocked(spawn).mockImplementationOnce(() => {
+        const child = new EventEmitter();
+        queueMicrotask(() => child.emit('error', new Error('spawn failed')));
+        return child;
+      });
+      await expect(executor.startContainer(input)).rejects.toThrow(/spawn failed/);
+      vi.mocked(spawn).mockImplementationOnce(() => {
+        const child = Object.assign(new EventEmitter(), { pid: state.pid, stderr: new PassThrough() });
+        queueMicrotask(() => child.emit('spawn'));
+        setImmediate(() => { child.stderr.write('diagnostics'); child.emit('close', null, 'SIGTERM'); });
+        return child;
+      });
+      const execution = await executor.startContainer(input);
+      expect(await execution.completion).toEqual({ exitStatus: 143, diagnostics: 'dia' });
+      state.processPresent = false;
+      await expect(executor.recoverContainer(input, execution.recoveryState)).rejects.toThrow(/no longer running/);
+      state.processPresent = true;
+      const changed = JSON.parse(execution.recoveryState);
+      changed.startTimeTicks = '99999';
+      await expect(executor.recoverContainer(input, JSON.stringify(changed))).rejects.toThrow(/identity no longer matches/);
+    } finally {
+      state.processPresent = true; uid.mockRestore(); kill.mockRestore(); vi.mocked(spawn).mockReset();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

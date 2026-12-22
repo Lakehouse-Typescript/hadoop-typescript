@@ -1,3 +1,4 @@
+import { isolateYarnConfiguration } from './helpers/yarn-test-configuration.mjs';
 import { userInfo } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { expect, it } from 'vitest';
@@ -11,7 +12,7 @@ import {
 } from '../src/yarn/protocol/scheduling-protocol.js';
 
 it.each(['scheduler', 'placement-processor', 'custom'])('places tagged requests with %s', async handler => {
-  const config = new YarnConfiguration();
+  const config = isolateYarnConfiguration(new YarnConfiguration());
   for (const [key, value] of Object.entries({
     'yarn.resourcemanager.nodemanagers.heartbeat-interval-ms': '60000',
     'yarn.resourcemanager.placement-constraints.handler': handler === 'custom' ? 'placement-processor' : handler,
@@ -19,6 +20,15 @@ it.each(['scheduler', 'placement-processor', 'custom'])('places tagged requests 
     'yarn.resourcemanager.placement-constraints.retry-attempts': '2',
   })) config.set(key, value);
   const algorithm = { place({ requests, nodes, canPlace }) {
+    if (requests.length > 0 && nodes.length > 0) {
+      const request = requests[0], node = nodes[0];
+      expect(canPlace('unknown', node.id, [])).toBe(false);
+      expect(canPlace(request.id, 'unknown', [])).toBe(false);
+      expect(canPlace(request.id, node.id, [{ requestId: 'unknown', nodeId: node.id }])).toBe(false);
+      expect(canPlace(request.id, node.id, [{ requestId: request.id, nodeId: 'unknown' }])).toBe(false);
+      const full = Array.from({ length: request.remainingAllocations }, () => ({ requestId: request.id, nodeId: node.id }));
+      expect(canPlace(request.id, node.id, full)).toBe(false);
+    }
     const planned = [];
     for (const request of requests) {
       for (let i = 0; i < request.remainingAllocations; i++) {
@@ -71,6 +81,19 @@ it.each(['scheduler', 'placement-processor', 'custom'])('places tagged requests 
     expect(allocated.map(decodeContainer)).toHaveLength(2);
     expect(new Set(allocated.map(c => decodeContainer(c).nodeId.port)).size).toBe(2);
     expect(decodeRejectedSchedulingRequest(rejected[0]).reason).toBe(YarnSchedulingRequestRejectionReason.COULD_NOT_PLACE_ON_NODE);
+    if (handler === 'placement-processor') {
+      const sizing = { numAllocations: 1, resources: { memory: 1024n, virtualCores: 1 } };
+      const protectedRequest = { allocationRequestId: 2n, priority: 2, allocationTags: ['protected'], resourceSizing: sizing,
+        placementConstraint: { ...anti, value: { ...anti.value, targetExpressions: [{
+          targetType: YarnPlacementConstraintTargetType.ALLOCATION_TAG, targetKey: 'self', targetValues: ['blocker'],
+        }] } } };
+      const blocker = { allocationRequestId: 3n, priority: 3, allocationTags: ['blocker'], resourceSizing: sizing };
+      response = await am.allocate({ responseId: response.responseId,
+        schedulingRequests: [protectedRequest, blocker].map(encodeSchedulingRequest) });
+      const placed = response.allocatedContainers.map(decodeContainer);
+      expect(placed).toHaveLength(2);
+      expect(new Set(placed.map(container => container.nodeId.port)).size).toBe(2);
+    }
     await expect(am.allocate({ responseId: response.responseId, schedulingRequests: [encodeSchedulingRequest({ ...request,
       executionType: { executionType: YarnExecutionType.OPPORTUNISTIC, enforceExecutionType: true } })] })).rejects.toThrow();
     await am.finishApplicationMaster({ finalStatus: YarnFinalApplicationStatus.SUCCEEDED });

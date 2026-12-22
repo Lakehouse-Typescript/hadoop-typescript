@@ -6,6 +6,8 @@ import {
 } from '../common/fs/index.js';
 import '../hdfs/client/hdfs-file-system.js';
 import '../hdfs/client/webhdfs-file-system.js';
+import { ShellUsageError } from '../error-definitions.js';
+
 
 export interface ShellPath {
   readonly fs: FileSystem;
@@ -18,7 +20,7 @@ export interface ShellLocation {
   readonly path: Path;
 }
 
-export class ShellUsageError extends Error {}
+export { ShellUsageError } from '../error-definitions.js';
 
 export class FileSystemPool {
   readonly #filesystems = new Map<string, FileSystem>();
@@ -67,6 +69,7 @@ export class FileSystemPool {
       const next: Path[] = [];
       for (const parent of paths) {
         try {
+          if (!await location.fs.isDirectory(parent)) continue;
           if (pattern.hasWildcard) {
             for (const entry of await location.fs.listStatus(parent)) {
               const name = entry.getPath().getName();

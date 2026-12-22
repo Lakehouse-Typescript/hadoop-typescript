@@ -571,10 +571,10 @@ export function deriveHdfsNamespaceEdits(before: HdfsEditSnapshot, after: HdfsEd
   });
   if (moved.length > 0) {
     if (added.length > 0 || removed.length > 0) return undefined;
-    const roots = moved.filter(({ oldEntry }) => !moved.some(({ oldEntry: possibleParent, newEntry: movedParent }) => (
+    const roots = moved.filter(({ oldEntry, newEntry }) => !moved.some(({ oldEntry: possibleParent, newEntry: movedParent }) => (
       possibleParent.path !== oldEntry.path
       && oldEntry.path.startsWith(`${possibleParent.path}/`)
-      && oldEntry.path.slice(possibleParent.path.length) === movedParent.path.slice(possibleParent.path.length)
+      && oldEntry.path.slice(possibleParent.path.length) === newEntry.path.slice(movedParent.path.length)
     )));
     if (roots.length !== 1) return undefined;
     const root = roots[0]!;

@@ -10,7 +10,7 @@ import {
   FsAction, FsPermission, HadoopUri, Path, XAttrNamespace, XAttrSetFlag, parseAclSpec,
 } from '../src/common/fs/index.js';
 import {
-  HdfsDataNodeServer, HdfsFileSystem, HdfsNameNodeClient, HdfsNameNodeServer, HdfsSyncFlag, RenameOption,
+  HdfsDataNodeServer, HdfsFileSystem, HdfsNameNodeClient, HdfsNameNodeServer, HdfsStorageType, HdfsSyncFlag, RenameOption,
   HdfsFederationRouter, InMemoryFederationStateStore, ROUTER_ADMIN_PROTOCOL_NAME, ROUTER_ADMIN_PROTOCOL_VERSION,
   SafeModeAction, WebHdfsFileSystem,
 } from '../src/hdfs/index.js';
@@ -68,18 +68,54 @@ afterAll(async () => {
 });
 
 describe('HDFS filesystem over RPC and WebHDFS', () => {
+  it('reports each embedded DataNode once', () => {
+    expect(server.getDataNodeInfos().map(info => info.datanodeUuid)).toEqual([node.getInfo().datanodeUuid]);
+    expect(server.getDataNodeInfo().datanodeUuid).toBe(node.getInfo().datanodeUuid);
+  });
+
+  it('accepts WebHDFS XAttr value encodings and reports invalid values', async () => {
+    const file = path('/web-xattr-encoding');
+    await write(rpc, file.toString(), 'data');
+    const request = async (operation, method, params = {}) => {
+      const url = new URL('http://127.0.0.1:' + server.getWebAddresses().http.port + '/webhdfs/v1' + file);
+      for (const [key, value] of Object.entries({ op: operation, 'user.name': userInfo().username, ...params })) {
+        url.searchParams.set(key, value);
+      }
+      return fetch(url, { method });
+    };
+    try {
+      for (const [encoded, bytes] of [
+        ['0x00ff', Buffer.from([0, 255])], ['0sYWJjZA==', Buffer.from('abcd')],
+        ['0sYWJjZA', Buffer.from('abcd')], ['"quoted text"', Buffer.from('quoted text')],
+        ['plain text', Buffer.from('plain text')],
+      ]) {
+        const response = await request('SETXATTR', 'PUT', { 'xattr.name': 'user.tag', 'xattr.value': encoded });
+        expect(response.status).toBe(200);
+        await response.arrayBuffer();
+        expect((await rpc.getXAttrs(file, [{ namespace: XAttrNamespace.USER, name: 'tag' }]))[0].value).toEqual(bytes);
+      }
+      for (const encoded of ['0xabc', '0s%%%']) {
+        const response = await request('SETXATTR', 'PUT', { 'xattr.name': 'user.tag', 'xattr.value': encoded });
+        expect(response.status).toBe(400);
+        await response.arrayBuffer();
+      }
+      expect((await rpc.getXAttrs(file, [{ namespace: XAttrNamespace.USER, name: 'tag' }]))[0].value.toString()).toBe('plain text');
+    } finally { await rpc.delete(file, false); }
+  }, 30_000);
+
   it('reads and changes WebHDFS metadata and snapshots', async () => {
     const dir = path('/web-metadata'), file = path('/web-metadata/file');
     await web.mkdirs(dir);
     try {
       await write(web, '/web-metadata/file', 'web data');
+      expect((await web.listStatus(dir)).map(status => status.getPath().getName())).toEqual(['file']);
       await web.setPermission(file, new FsPermission('640'));
       await web.setTimes(file, 1_700_000_000_000n, -1n);
       await web.access(file, FsAction.READ);
-      await web.modifyAclEntries(dir, parseAclSpec('user:alice:r-x,default:user:bob:r-x'));
-      expect((await web.getAclStatus(dir)).entries.some(e => e.name === 'alice')).toBe(true);
+      await web.modifyAclEntries(dir, parseAclSpec('user:user03:r-x,default:user:user06:r-x'));
+      expect((await web.getAclStatus(dir)).entries.some(e => e.name === 'user03')).toBe(true);
       await web.removeDefaultAcl(dir);
-      await web.removeAclEntries(dir, parseAclSpec('user:alice', false));
+      await web.removeAclEntries(dir, parseAclSpec('user:user03', false));
       await web.removeAcl(dir);
       const attr = { namespace: XAttrNamespace.USER, name: 'label', value: Buffer.from('green') };
       await web.setXAttr(file, attr, [XAttrSetFlag.CREATE]);
@@ -87,7 +123,9 @@ describe('HDFS filesystem over RPC and WebHDFS', () => {
       expect((await web.listXAttrs(file))[0].name).toBe('label');
       await web.removeXAttr(file, attr);
       await web.setQuota(dir, 100, 10_000_000n);
+      await web.setQuota(dir, -1n, 5000n, HdfsStorageType.SSD);
       expect((await web.getQuotaUsage(dir)).getQuota()).toBe(100n);
+      expect((await web.getQuotaUsage(dir)).getStorageTypeQuotaInfos().some(info => info.type === HdfsStorageType.SSD)).toBe(true);
       await web.setStoragePolicy(dir, 'HOT');
       expect((await web.getStoragePolicy(dir)).name).toBe('HOT');
       expect((await web.getAllStoragePolicies()).length).toBeGreaterThan(0);
@@ -102,7 +140,13 @@ describe('HDFS filesystem over RPC and WebHDFS', () => {
       await web.disableErasureCodingPolicy('RS-3-2-1024k');
       expect((await web.getServerDefaults()).replication).toBe(1);
       expect((await web.getTrashRoot(file)).toString()).toContain('.Trash');
-      await web.getTrashRoots(false);
+      const trash = await web.getTrashRoot();
+      const createdTrash = !await web.exists(trash);
+      if (createdTrash) await web.mkdirs(trash);
+      try {
+        expect((await web.getTrashRoots(false)).some(status => status.getPath().equals(trash))).toBe(true);
+        expect((await web.getTrashRoots(true)).some(status => status.getPath().equals(trash))).toBe(true);
+      } finally { if (createdTrash) await web.delete(trash, true); }
       await web.allowSnapshot(dir);
       await web.createSnapshot(dir, 'first');
       expect((await web.getSnapshotListing(dir)).length).toBe(1);
@@ -137,12 +181,18 @@ describe('HDFS filesystem over RPC and WebHDFS', () => {
     await run(shell, ['-mkdir', '-p', '/shell-admin']);
     try {
       await write(rpc, '/shell-admin/file', 'cached data');
-      await run(shell, ['-setfacl', '-m', 'user:alice:r--', '/shell-admin']);
-      expect(await run(shell, ['-getfacl', '-R', '/shell-admin'])).toContain('user:alice:r--');
-      await run(shell, ['-setfacl', '-x', 'user:alice', '/shell-admin']);
+      await run(shell, ['-setfacl', '-m', 'user:user03:r--', '/shell-admin']);
+      expect(await run(shell, ['-getfacl', '-R', '/shell-admin'])).toContain('user:user03:r--');
+      await run(shell, ['-setfacl', '-x', 'user:user03', '/shell-admin']);
       await run(shell, ['-setfattr', '-n', 'user.label', '-v', '0x6869', '/shell-admin/file']);
       expect(await run(shell, ['-getfattr', '-n', 'user.label', '-e', 'base64', '/shell-admin/file'])).toContain('user.label=0saGk=');
+      for (const value of ['0saGk=', '"hi"', 'hi']) {
+        await run(shell, ['-setfattr', '-n', 'user.label', '-v', value, '/shell-admin/file']);
+        expect(await run(shell, ['-getfattr', '-n', 'user.label', '-e', 'hex', '/shell-admin/file'])).toContain('user.label=0x6869');
+      }
+      await run(shell, ['-setfattr', '-n', 'user.label', '-v', '0s%', '/shell-admin/file'], 2);
       await run(shell, ['-setfattr', '-x', 'user.label', '/shell-admin/file']);
+      await run(shell, ['-setrep', '-w', '1', '/shell-admin/file']);
       await run(shell, ['-setStoragePolicy', '/shell-admin', 'HOT']);
       expect(await run(shell, ['-getStoragePolicy', '/shell-admin'])).toContain('HOT');
       expect(await run(shell, ['-listStoragePolicies'])).toContain('HOT');
@@ -161,6 +211,10 @@ describe('HDFS filesystem over RPC and WebHDFS', () => {
       const id = /\d+/.exec(added)[0];
       expect(await run(cache, ['-listDirectives', '-stats', '-pool', 'shell-pool'])).toContain('/shell-admin/file');
       await run(cache, ['-modifyDirective', '-id', id, '-replication', '1', '-ttl', 'never']);
+      const extra = await run(cache, ['-addDirective', '-path', '/shell-admin/new', '-pool', 'shell-pool']);
+      await run(cache, ['-removeDirective', /\d+/.exec(extra)[0]]);
+      await run(cache, ['-listDirectives', '-id', /\d+/.exec(extra)[0]], 1);
+      expect(errors.join('')).toContain('No cache directive');
       await run(cache, ['-removeDirectives', '-path', '/shell-admin/file']);
       await run(cache, ['-removePool', 'shell-pool']);
       expect(await run(ec, ['-listPolicies'])).toContain('RS-3-2');
@@ -220,12 +274,12 @@ describe('HDFS filesystem over RPC and WebHDFS', () => {
     const dir = path('/metadata');
     await rpc.mkdirs(dir);
     await rpc.setPermission(dir, new FsPermission('755'));
-    await rpc.modifyAclEntries(dir, parseAclSpec('user:alice:r--,default:user:bob:r-x'));
+    await rpc.modifyAclEntries(dir, parseAclSpec('user:user03:r--,default:user:user06:r-x'));
     const acl = await rpc.getAclStatus(dir);
-    expect(acl.entries.some(e => e.name === 'alice')).toBe(true);
-    expect(acl.entries.some(e => e.name === 'bob')).toBe(true);
+    expect(acl.entries.some(e => e.name === 'user03')).toBe(true);
+    expect(acl.entries.some(e => e.name === 'user06')).toBe(true);
     await rpc.removeDefaultAcl(dir);
-    await rpc.removeAclEntries(dir, parseAclSpec('user:alice', false));
+    await rpc.removeAclEntries(dir, parseAclSpec('user:user03', false));
     await rpc.removeAcl(dir);
     await rpc.setXAttr(dir, { namespace: XAttrNamespace.USER, name: 'label', value: Buffer.from('blue') }, [XAttrSetFlag.CREATE]);
     expect((await rpc.getXAttrs(dir))[0].value.toString()).toBe('blue');
@@ -324,6 +378,38 @@ describe('HDFS filesystem over RPC and WebHDFS', () => {
     await rpc.delete(path('/links'), true);
   }, 60_000);
 
+  it('handles links, ownership, concatenation and rename options over WebHDFS', async () => {
+    const dir = path('/web-operations');
+    const target = path('/web-operations/target');
+    const source = path('/web-operations/source');
+    const link = path('/web-operations/links/link');
+    await web.mkdirs(dir);
+    try {
+      await write(web, target.toString(), 'first');
+      await write(web, source.toString(), 'second');
+      await web.createSymlink(target, link, true);
+      expect(web.supportsSymlinks()).toBe(true);
+      expect((await web.getFileLinkStatus(link)).isSymlink()).toBe(true);
+      expect((await web.getLinkTarget(link)).toUri().path).toBe(target.toString());
+      expect((await read(web, link.toString())).toString()).toBe('first');
+      const original = await web.getFileStatus(target);
+      await web.setOwner(target, original.getOwner(), original.getGroup());
+      await expect(web.setOwner(target)).rejects.toThrow();
+      await web.concat(target, [source]);
+      expect((await read(web, target.toString())).toString()).toBe('firstsecond');
+      expect(await web.exists(source)).toBe(false);
+      const renamed = path('/web-operations/renamed');
+      await write(web, renamed.toString(), 'old');
+      expect(await web.renameFile(target, renamed)).toBe(false);
+      expect(await web.renameFile(target, renamed, true)).toBe(true);
+      expect((await read(web, renamed.toString())).toString()).toBe('firstsecond');
+      expect(await web.getFileChecksum(renamed, 3n)).toBeUndefined();
+      expect((await web.getStatus()).getCapacity()).toBeGreaterThan(0n);
+    } finally {
+      await web.delete(dir, true);
+    }
+  }, 60_000);
+
   it('routes virtual mounts and administers shared federation state', async () => {
     const address = { host: '127.0.0.1', port: server.getAddress().port };
     const mounts = [
@@ -386,7 +472,7 @@ describe('HDFS filesystem over RPC and WebHDFS', () => {
       const bool = data => { const reader = new ProtobufReader(data); return reader.readBool(reader.nextField()); };
       const text = value => new ProtobufWriter().writeString(1, value).toBuffer();
       const extra = { source: '/readonly', nameserviceId: 'east', destination: '/federated/east', readOnly: true };
-      const encoded = encodeRouterAdminMount(extra, 'alice', 'staff');
+      const encoded = encodeRouterAdminMount(extra, 'user03', 'staff');
       expect(decodeRouterAdminMount(encoded)).toMatchObject(extra);
       expect(bool(await call('addMountTableEntry', new ProtobufWriter().writeBytes(1, encoded).toBuffer()))).toBe(true);
       expect((await store.getMountTable()).revision).toBe(1);

@@ -6,7 +6,7 @@ import { expect, it } from 'vitest';
 import { HdfsConfiguration } from '../src/common/config/index.js';
 import { HadoopUri, Path } from '../src/common/fs/index.js';
 import { HdfsDataNodeServer, HdfsDataNodeReportType, HdfsFileSystem, HdfsNameNodeClient,
-  HdfsNameNodeServer, HdfsNameNodeServerProtocolClient } from '../src/hdfs/index.js';
+  HdfsNameNodeServer, HdfsNameNodeServerProtocolClient, WebHdfsFileSystem } from '../src/hdfs/index.js';
 import { decodeHdfsDelegationTokenIdentifier } from '../src/hdfs/protocol/delegation-token.js';
 
 function configuration(extra = {}) {
@@ -19,15 +19,22 @@ function configuration(extra = {}) {
 it('persists delegation-token renewal and cancellation across NameNode restarts', async () => {
   const root = await mkdtemp(join(tmpdir(), 'hdfs-token-'));
   const conf = configuration({ 'dfs.namenode.delegation.token.always-use': 'true' });
-  let server, client;
+  let server, client, web;
   const start = async () => {
-    server = new HdfsNameNodeServer({ namespaceDirectory: root, blockPoolId: 'BP-token', host: '127.0.0.1', port: 0, configuration: conf });
+    server = new HdfsNameNodeServer({ namespaceDirectory: root, blockPoolId: 'BP-token', host: '127.0.0.1', port: 0,
+      configuration: conf, web: { httpAddress: { host: '127.0.0.1', port: 0 }, advertisedHost: '127.0.0.1' } });
     await server.listen();
     client = await HdfsNameNodeClient.connect({ host: '127.0.0.1', port: server.getAddress().port, configuration: conf });
+    web = new WebHdfsFileSystem(conf, new HadoopUri('webhdfs', '127.0.0.1:' + server.getWebAddresses().http.port, '/'));
   };
-  const stop = async () => { client?.close(); await server?.close(); client = undefined; server = undefined; };
+  const stop = async () => { client?.close(); await web?.close(); await server?.close(); client = undefined; server = undefined; };
   try {
     await start();
+    const webToken = await web.getDelegationToken(userInfo().username);
+    expect(webToken.kind).toBe('WEBHDFS delegation');
+    expect(await web.renewDelegationToken(webToken)).toBeGreaterThan(BigInt(Date.now()));
+    await web.cancelDelegationToken(webToken);
+    await expect(web.renewDelegationToken(webToken)).rejects.toThrow();
     const token = await client.getDelegationToken(userInfo().username);
     expect(decodeHdfsDelegationTokenIdentifier(token.identifier).owner).toBe(userInfo().username);
     expect(await client.renewDelegationToken(token)).toBeGreaterThan(BigInt(Date.now()));
@@ -66,6 +73,10 @@ it('reports a corrupt replica and restores the requested replication', async () 
     const file = new Path('/replicated'), bytes = Buffer.from('replica data '.repeat(80));
     const out = await fs.create(file, { replication: 2, blockSize: 4096n });
     try { await out.write(bytes); } finally { await out.close(); }
+    expect(await client.getPreferredBlockSize(file)).toBe(4096n);
+    expect((await client.getEnclosingRoot(file)).toString()).toBe('/');
+    expect((await fs.getEnclosingRoot(file)).toUri().path).toBe('/');
+    await expect(client.getPreferredBlockSize('/missing')).rejects.toThrow();
     const block = (await client.getBlockLocations(file, 0n, BigInt(bytes.length))).blocks[0];
     expect(block.locations).toHaveLength(2);
     await client.reportBadBlocks([{ ...block, locations: block.locations.slice(0, 1),

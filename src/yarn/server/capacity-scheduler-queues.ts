@@ -8,6 +8,8 @@ import {
   sumYarnResources,
   type YarnResourceCalculator,
 } from '../resource-calculator.js';
+import { CapacitySchedulerQueueError } from '../../error-definitions.js';
+
 
 const propertyPrefix = 'yarn.scheduler.capacity.';
 const rootPath = 'root';
@@ -108,12 +110,7 @@ interface FlexibleQueueTemplate {
   readonly autoRemovalEnabled: boolean;
 }
 
-export class CapacitySchedulerQueueError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'CapacitySchedulerQueueError';
-  }
-}
+export { CapacitySchedulerQueueError } from '../../error-definitions.js';
 
 export class CapacitySchedulerQueues {
   readonly #configuration: YarnConfiguration;

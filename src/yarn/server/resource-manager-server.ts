@@ -1542,7 +1542,8 @@ export class YarnResourceManagerServer {
 
   private nodeOvercommitCandidates(node: StoredNodeManager): StoredContainer[] {
     const key = nodeIdKey(node.nodeId);
-    const containers = [...this.#containers.values()].filter((container) => container.nodeKey === key)
+    // Reverse insertion order so the stable sort prefers newer allocations on ties.
+    const containers = [...this.#containers.values()].filter((container) => container.nodeKey === key).reverse()
       .sort((left, right) => Number(left.applicationMaster) - Number(right.applicationMaster)
         || (left.allocatedAt > right.allocatedAt ? -1 : left.allocatedAt < right.allocatedAt ? 1 : 0));
     let used = sumYarnResources(containers.map((container) => container.resource));
