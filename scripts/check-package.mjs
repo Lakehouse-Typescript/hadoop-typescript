@@ -21,7 +21,9 @@ const result = spawnSync('npm', ['pack', '--dry-run', '--json'], {
 if (result.error) throw result.error;
 const output = [result.stdout, result.stderr].filter(Boolean).join('\n');
 if (result.status !== 0) throw new Error(`npm pack failed with exit code ${String(result.status)}\n${output}`);
-if (/invalid and removed/u.test(output)) throw new Error(`npm removed a package entry during pack\n${output}`);
+if (/invalid and removed|npm auto-corrected some errors/iu.test(output)) {
+  throw new Error(`npm corrected the package manifest during pack\n${output}`);
+}
 
 const reports = JSON.parse(result.stdout ?? '[]');
 const files = new Set((reports[0]?.files ?? []).map((file) => file.path));

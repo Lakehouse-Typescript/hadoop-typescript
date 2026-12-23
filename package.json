@@ -4,7 +4,7 @@
   "description": "Apache Hadoop implemented in TypeScript.",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Lakehouse-Typescript/hadoop-typescript.git"
+    "url": "git+https://github.com/Lakehouse-Typescript/hadoop-typescript.git"
   },
   "homepage": "https://github.com/Lakehouse-Typescript/hadoop-typescript#readme",
   "bugs": {
