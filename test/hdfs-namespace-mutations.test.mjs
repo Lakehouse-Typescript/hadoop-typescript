@@ -136,7 +136,7 @@ it('preserves namespace entries when a rename is rejected', () => withNamespace(
   await ns.delete('/data/target/source/child', false, root);
   await ns.allowSnapshot('/data/target/source', root);
   await ns.createSnapshot('/data/target/source', 'saved', root);
-  await expect(rename('/data/source', '/data/target', true)).rejects.toThrow(/has snapshots/);
+  await expect(rename('/data/source', '/data/target/source', true)).rejects.toThrow(/has snapshots/);
   await ns.createFile('/data/open', file, root);
   await expect(rename('/data/open', '/data/closed')).rejects.toThrow(/being written/);
   expect((await ns.getEntryWithSymlinkResolution('/data/file', root)).entry.path).toBe('/data/file');
@@ -211,3 +211,15 @@ it('measures attribute limits in UTF-8 bytes before applying changes', () => wit
     .rejects.toThrow(/too big/);
   expect((await ns.getXAttrs('/data/file', [attr], root))[0].value).toEqual(attr.value);
 }, { maximumXAttrSize: 8 }));
+
+it('uses the exact destination for rename2 and keeps legacy directory moves', () => withNamespace(async ns => {
+  await ns.mkdirs('/data/draft', directory, root);
+  await ns.mkdirs('/data/output', directory, root);
+  await expect(ns.renameWithOptions('/data/draft', '/data/output', root, false)).rejects.toThrow(/already exists/);
+  expect(await ns.rename('/data/draft', '/data/output', root)).toBe(true);
+  const moved = await ns.getEntryWithSymlinkResolution('/data/output/draft', root);
+  expect(moved.entry.path).toBe('/data/output/draft');
+  await ns.mkdirs('/data/empty', directory, root);
+  await ns.renameWithOptions('/data/output', '/data/empty', root, true);
+  expect((await ns.getEntryWithSymlinkResolution('/data/empty/draft', root)).entry.path).toBe('/data/empty/draft');
+}));

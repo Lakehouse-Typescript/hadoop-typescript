@@ -3421,7 +3421,7 @@ export class HdfsNamespace {
         throw new IOException(`Cannot rename HDFS path while it contains a file being written: ${sourcePath}`);
       }
       const destinationEntry = this.#entries.get(destinationPath);
-      if (destinationEntry?.directory) destinationPath = joinNamespacePath(destinationPath, basename(sourcePath));
+      if (!rename2 && destinationEntry?.directory) destinationPath = joinNamespacePath(destinationPath, basename(sourcePath));
       if (destinationPath === sourcePath) {
         if (strict) return failed(new FileAlreadyExistsException(`HDFS rename source and destination are the same: ${sourcePath}`));
         return { moved: true, removedBlocks: [] };
