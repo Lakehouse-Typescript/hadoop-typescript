@@ -14,11 +14,11 @@
   "type": "module",
   "sideEffects": false,
   "bin": {
-    "hadoop-fs": "./dist/shell/cli.js",
-    "hadoop-ec": "./dist/shell/ec-cli.js",
-    "hadoop-cacheadmin": "./dist/shell/cache-cli.js",
-    "hadoop-sps": "./dist/shell/sps-cli.js",
-    "hadoop-mapreduce": "./dist/mapreduce/yarn-cli.js"
+    "hadoop-fs": "dist/shell/cli.js",
+    "hadoop-ec": "dist/shell/ec-cli.js",
+    "hadoop-cacheadmin": "dist/shell/cache-cli.js",
+    "hadoop-sps": "dist/shell/sps-cli.js",
+    "hadoop-mapreduce": "dist/mapreduce/yarn-cli.js"
   },
   "engines": {
     "node": ">=22.15"
@@ -90,22 +90,24 @@
     "test": "npm run build && vitest run",
     "test:java": "npm run build && node scripts/check-hdfs-java-interop.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "check:package": "node scripts/check-package.mjs",
     "coverage": "vitest run --coverage",
-    "coverage:check": "vitest run --coverage --coverage.thresholds.lines=99"
+    "coverage:check": "vitest run --coverage --coverage.thresholds.lines=99",
+    "prepack": "npm run build"
   },
   "dependencies": {
-    "avsc": "5.7.9",
-    "compress-utils": "0.12.4",
-    "saxes": "6.0.0",
-    "tar": "8.1.8",
-    "yauzl": "3.4.0"
+    "avsc": ">=5.7.9",
+    "compress-utils": ">=0.12.4",
+    "saxes": ">=6.0.0",
+    "tar": ">=8.1.8",
+    "yauzl": ">=3.4.0"
   },
   "devDependencies": {
     "@babel/parser": ">=7.29.21",
-    "@types/node": "^24.0.0",
-    "@types/yauzl": "3.4.0",
-    "@vitest/coverage-v8": "4.1.12",
-    "typescript": "^5.9.3",
-    "vitest": "4.1.12"
+    "@types/node": ">=24.0.0",
+    "@types/yauzl": ">=3.4.0",
+    "@vitest/coverage-v8": ">=4.1.12",
+    "typescript": ">=5.9.3",
+    "vitest": ">=4.1.12"
   }
 }
