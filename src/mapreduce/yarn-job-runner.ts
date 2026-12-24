@@ -26,7 +26,7 @@ import type { Job } from './job.js';
 import { MRJobConfig } from './job-config.js';
 import { FileInputFormat } from './input/file-input-format.js';
 import { FileSplit } from './input/file-split.js';
-import { instantiate, MAPREDUCE_FRAMEWORK_NAME } from './local-job-runner.js';
+import { instantiate, MAPREDUCE_FRAMEWORK_NAME, sortSplitsBySize } from './local-job-runner.js';
 import { FileOutputFormat } from './output/file-output-format.js';
 import { createRegisteredInputSplit } from './split/input-split-factory.js';
 import {
@@ -85,7 +85,7 @@ export class YarnMapReduceRunner {
     if (!Number.isSafeInteger(maximumApplicationAttempts) || maximumApplicationAttempts < 1) {
       throw new RangeError('The maximum number of application attempts must be positive');
     }
-    const inputSplits = await inputFormat.getSplits(FileSystem.get(configuration), inputPaths);
+    const inputSplits = sortSplitsBySize(await inputFormat.getSplits(FileSystem.get(configuration), inputPaths));
     const registeredSplits = new Set<string>();
     const splitFilesystems = new Map<string, FileSystem>();
     const splits = inputSplits.map((split) => {

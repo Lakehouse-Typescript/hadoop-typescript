@@ -46,11 +46,11 @@ it('compresses, merges and recovers sorted shuffle runs without losing records',
 });
 
 it('detects damaged shuffle segments and cleans up failed attempts', async () => {
-  const configuration = new Configuration(), classes = { configuration, keyClass: Text, valueClass: Text };
+  const configuration = new Configuration();
   const workspace = new LocalShuffleWorkspace(configuration), codec = new GzipCodec(configuration);
   try {
     const checkpoint = workspace.checkpoint();
-    const spool = new LocalRecordSpool(workspace, classes, 'attempt');
+    const spool = new LocalRecordSpool(workspace, configuration, 'attempt');
     spool.write(new Text('key'), new Text('value'));
     const segment = spool.finish();
     expect(() => spool.write(new Text('late'), new Text('late'))).toThrow(/finished/);
@@ -58,9 +58,9 @@ it('detects damaged shuffle segments and cleans up failed attempts', async () =>
     const bytes = await readFile(segment.file.path);
     bytes[bytes.length - 1] ^= 1;
     await writeFile(segment.file.path, bytes);
-    const reader = openRecordSegment(segment, classes);
-    try { reader.next(); expect(() => reader.next()).toThrow(/checksum mismatch/); }
-    finally { reader.close(); }
+    const records = spool.read(segment);
+    expect(records.next().value.key.toString()).toBe('key');
+    expect(() => records.next()).toThrow(/checksum mismatch/);
     await expect(compressShuffleSegments([segment], workspace, codec)).rejects.toThrow(/checksum mismatch/);
     workspace.cleanupSince(checkpoint);
     expect(() => workspace.cleanupSince(-1)).toThrow();
@@ -101,9 +101,9 @@ it('keeps original runs readable when merging or decompression fails', async () 
   const workspace = new LocalShuffleWorkspace(configuration), comparator = WritableComparator.get(Text, configuration);
   try {
     const segments = ['a', 'b'].map(key => {
-      const spool = new LocalRecordSpool(workspace, classes, 'run');
-      spool.write(new Text(key), new Text(key));
-      return spool.finish();
+      const spiller = new LocalMapOutputSpiller(workspace, classes, new HashPartitioner(), 1, comparator);
+      spiller.write(new Text(key), new Text(key));
+      return spiller.finish()[0];
     });
     const failure = new Error('merge interrupted');
     expect(() => compactSortedRuns(segments, 2, workspace, classes, comparator, {

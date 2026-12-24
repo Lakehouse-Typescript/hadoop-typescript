@@ -22,8 +22,8 @@ it('recovers complete transactions from a partially written active log', () => w
   await writeFile(join(root, 'unrelated-file'), 'ignored');
   const namespace = new HdfsNamespace(root);
   await namespace.initialize();
-  expect((await namespace.get('/data', user)).directory).toBe(true);
-  expect(await namespace.get('/data/child', user)).toBeUndefined();
+  expect((await namespace.getStatus('/data', user, true)).directory).toBe(true);
+  expect(await namespace.getStatus('/data/child', user, true)).toBeUndefined();
 }));
 
 it.each([

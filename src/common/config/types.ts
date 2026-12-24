@@ -1,5 +1,7 @@
 export type ConfigurationLayer = 'core' | 'hdfs' | 'yarn' | 'mapreduce';
 
+export type ConfigurationTimeUnit = 'ns' | 'us' | 'ms' | 's' | 'm' | 'h' | 'd';
+
 export interface ConfigurationOptions {
   loadDefaults?: boolean;
   layers?: readonly ConfigurationLayer[];

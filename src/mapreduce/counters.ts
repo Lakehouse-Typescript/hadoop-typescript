@@ -1,4 +1,5 @@
 import { HadoopIOException, IllegalArgumentException } from '../common/fs/errors.js';
+import { Text } from '../common/io/bytes-writable.js';
 import type { DataInput, DataOutput } from '../common/io/data.js';
 import type { Writable } from '../common/io/writable.js';
 import { WritableUtils } from '../common/io/writable-utils.js';
@@ -141,17 +142,17 @@ export class Counter implements Writable {
   }
 
   write(output: DataOutput): void {
-    WritableUtils.writeString(output, this.#name);
+    Text.writeString(output, this.#name);
     const hasDistinctDisplayName = this.#name !== this.#displayName;
     output.writeBoolean(hasDistinctDisplayName);
-    if (hasDistinctDisplayName) WritableUtils.writeString(output, this.#displayName);
+    if (hasDistinctDisplayName) Text.writeString(output, this.#displayName);
     WritableUtils.writeVLong(output, this.#value);
   }
 
   readFields(input: DataInput): void {
-    this.#name = WritableUtils.readString(input);
+    this.#name = Text.readString(input);
     this.#displayName = input.readBoolean()
-      ? WritableUtils.readString(input)
+      ? Text.readString(input)
       : this.#name;
     this.#value = WritableUtils.readVLong(input);
   }
@@ -303,7 +304,7 @@ export class CounterGroup implements Writable, Iterable<Counter> {
       }
       WritableUtils.writeVInt(output, schemes.size);
       for (const [scheme, counters] of schemes) {
-        WritableUtils.writeString(output, scheme);
+        writeSchemeName(output, scheme);
         WritableUtils.writeVInt(output, counters.length);
         for (const counter of counters) {
           const parsed = parseFileSystemCounterName(counter.getName());
@@ -313,7 +314,7 @@ export class CounterGroup implements Writable, Iterable<Counter> {
       }
       return;
     }
-    WritableUtils.writeString(output, this.#displayName);
+    Text.writeString(output, this.#displayName);
     WritableUtils.writeVInt(output, this.#counters.size);
     for (const counter of this) counter.write(output);
   }
@@ -342,7 +343,7 @@ export class CounterGroup implements Writable, Iterable<Counter> {
         throw new HadoopIOException(`Invalid number of filesystem counter schemes: ${schemeCount}`);
       }
       for (let schemeIndex = 0; schemeIndex < schemeCount; schemeIndex += 1) {
-        const scheme = WritableUtils.readString(input);
+        const scheme = readSchemeName(input);
         const counterCount = WritableUtils.readVInt(input);
         if (counterCount < 0 || counterCount > fileSystemCounterNames.length) {
           throw new HadoopIOException(`Invalid number of filesystem counters for ${scheme}: ${counterCount}`);
@@ -359,7 +360,7 @@ export class CounterGroup implements Writable, Iterable<Counter> {
       return;
     }
 
-    this.#displayName = WritableUtils.readString(input);
+    this.#displayName = Text.readString(input);
     const count = WritableUtils.readVInt(input);
     if (count < 0) throw new HadoopIOException(`Invalid number of counters in group ${this.name}: ${count}`);
     for (let index = 0; index < count; index += 1) {
@@ -477,7 +478,7 @@ export class Counters implements Writable, Iterable<CounterGroup> {
     }
     WritableUtils.writeVInt(output, genericGroups.length);
     for (const group of genericGroups) {
-      WritableUtils.writeString(output, group.getName());
+      Text.writeString(output, group.getName());
       group.write(output);
     }
   }
@@ -510,7 +511,7 @@ export class Counters implements Writable, Iterable<CounterGroup> {
     const genericGroupCount = WritableUtils.readVInt(input);
     if (genericGroupCount < 0) throw new HadoopIOException(`Invalid number of counter groups: ${genericGroupCount}`);
     for (let index = 0; index < genericGroupCount; index += 1) {
-      const groupName = WritableUtils.readString(input);
+      const groupName = Text.readString(input);
       const storedName = this.#limits.filterGroupName(groupName);
       this.#limits.checkGroupCount([...this.#groups.values()].filter((group) => !group.isFrameworkGroup()).length + 1);
       const group = new CounterGroup(storedName, storedName, this.#limits);
@@ -524,6 +525,23 @@ function getFrameworkCounterNames(groupName: string): readonly string[] | undefi
   if (groupName === TASK_COUNTER_GROUP) return taskCounterNames;
   if (groupName === JOB_COUNTER_GROUP) return jobCounterNames;
   return undefined;
+}
+
+/** Hadoop writes scheme names after a four-byte length, unlike the other strings in this format. */
+function writeSchemeName(output: DataOutput, scheme: string): void {
+  const bytes = Buffer.from(scheme, 'utf8');
+  output.writeInt(bytes.byteLength);
+  output.write(bytes);
+}
+
+function readSchemeName(input: DataInput): string {
+  const first = input.readByte();
+  if (first < 0) throw new HadoopIOException(`Invalid filesystem counter scheme length: ${first}`);
+  // Earlier versions wrote a one-byte length here, which is never zero.
+  const length = first !== 0 ? first : (input.readUnsignedByte() << 16) | input.readUnsignedShort();
+  const bytes = Buffer.alloc(length);
+  input.readFully(bytes);
+  return bytes.toString('utf8');
 }
 
 function compareStrings(left: string, right: string): number {

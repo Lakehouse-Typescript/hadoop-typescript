@@ -124,14 +124,46 @@ describe('Hadoop variable integers', () => {
     }
   });
 
+  it('writes Text strings with the bytes Java writes', () => {
+    for (const [value, bytes, length] of [
+      ['', '00', 0], ['a', '0161', 1], ['héllo', '0668c3a96c6c6f', 6], ['\u{1f600}', '04f09f9880', 4],
+      ['\ud83d', '013f', 1], ['\ude00x', '023f78', 2],
+    ]) {
+      const out = new DataOutputBuffer();
+      expect(Text.writeString(out, value)).toBe(length);
+      expect(out.toBuffer().toString('hex')).toBe(bytes);
+      expect(new Text(value).getBytes().toString('hex')).toBe(bytes.slice(2));
+    }
+    const encoded = Buffer.from('0668c3a96c6c6f', 'hex');
+    expect(Text.readString(new DataInputBuffer(encoded))).toBe('héllo');
+    expect(Text.readString(new DataInputBuffer(encoded), 6)).toBe('héllo');
+    expect(() => Text.readString(new DataInputBuffer(encoded), 5)).toThrow(IOException);
+    expect(() => Text.readString(new DataInputBuffer(Buffer.from([0xff])))).toThrow(IOException);
+    expect(() => Text.readString(new DataInputBuffer(Buffer.from('0568656c6c', 'hex')))).toThrow(EOFException);
+  });
+
+  it('writes nullable strings with the bytes Java writes', () => {
+    for (const [value, bytes, read = value] of [
+      ['', '00000000'], ['a', '0000000161'], ['héllo', '0000000668c3a96c6c6f'], [null, 'ffffffff'],
+      ['\ude00x', '000000023f78', '?x'],
+    ]) {
+      const out = new DataOutputBuffer();
+      WritableUtils.writeString(out, value);
+      expect(out.toBuffer().toString('hex')).toBe(bytes);
+      expect(WritableUtils.readString(new DataInputBuffer(out.toBuffer()))).toBe(read);
+    }
+    const input = (hex) => new DataInputBuffer(Buffer.from(hex, 'hex'));
+    expect(() => WritableUtils.readString(input('fffffffe'))).toThrow(IOException);
+    expect(() => WritableUtils.readString(input('0000000161'), 0)).toThrow(IOException);
+    expect(() => WritableUtils.readString(input('0000000261'))).toThrow(EOFException);
+  });
+
   it('validates lengths, ranges, truncation and safe strings', () => {
     const out = new DataOutputBuffer();
-    expect(WritableUtils.writeString(out, 'héllo')).toBe(6);
-    expect(WritableUtils.readString(new DataInputBuffer(out.toBuffer()))).toBe('héllo');
+    Text.writeString(out, 'héllo');
     expect(WritableUtils.readStringSafely(new DataInputBuffer(out.toBuffer()), 6)).toBe('héllo');
     expect(() => WritableUtils.readStringSafely(new DataInputBuffer(out.toBuffer()), 5)).toThrow(IOException);
     expect(() => WritableUtils.readStringSafely(new DataInputBuffer(), -1)).toThrow(RangeError);
-    expect(() => WritableUtils.readString(new DataInputBuffer(Buffer.from([0xff])))).toThrow(IOException);
     const vint = new DataOutputBuffer();
     WritableUtils.writeVLong(vint, 1n << 40n);
     expect(() => WritableUtils.readVInt(new DataInputBuffer(vint.toBuffer()))).toThrow(IOException);
@@ -194,7 +226,7 @@ describe('Hadoop writables', () => {
     bytes.setSize(5);
     expect(bytes.getLength()).toBe(5);
     bytes.set(Buffer.from([0, 2, 3]), 1, 2);
-    expect(bytes.toString()).toBe('0203');
+    expect(bytes.toString()).toBe('02 03');
     const copy = BytesWritable.read(inputOf(bytes));
     expect(copy.equals(bytes)).toBe(true);
     expect(copy.hashCode()).toBe(bytes.hashCode());

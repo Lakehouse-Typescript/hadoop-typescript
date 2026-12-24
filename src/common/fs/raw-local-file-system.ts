@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access as accessFile, chmod, chown, copyFile, link, lstat, mkdir, open, readdir, readlink, realpath, rename, rm, rmdir, stat, statfs, symlink as createSymlink, unlink, utimes } from 'node:fs/promises';
+import { access as accessFile, chmod, chown, copyFile, cp, link, lstat, mkdir, open, readdir, readlink, realpath, rename, rm, rmdir, stat, statfs, symlink as createSymlink, unlink, utimes } from 'node:fs/promises';
 import type { BigIntStats } from 'node:fs';
-import { dirname, join, parse, sep } from 'node:path';
+import { basename, dirname, join, parse, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { Configuration } from '../config/configuration.js';
@@ -25,6 +25,8 @@ import { FSDataInputStream, FSDataOutputStream } from './streams.js';
 
 const defaultLocalBlockSize = 32n * 1024n * 1024n;
 const execFileAsync = promisify(execFile);
+// These need a directory as the parent; for the others, a path below a regular file does not exist.
+const creatingOperations: ReadonlySet<string> = new Set(['create', 'mkdir', 'rename', 'rename file', 'create symbolic link']);
 
 export class RawLocalFileSystem extends FileSystem {
   static readonly NAME = new HadoopUri('file', '', '/');
@@ -51,7 +53,7 @@ export class RawLocalFileSystem extends FileSystem {
       const remaining = stats.bfree * stats.bsize;
       return new FsStatus(capacity, capacity - remaining, remaining);
     } catch (error) {
-      if (errorCode(error) === 'ENOENT') return new FsStatus(0n, 0n, 0n);
+      if (isMissing(error)) return new FsStatus(0n, 0n, 0n);
       throw mapFileSystemError(error, file, 'filesystem status');
     }
   }
@@ -263,17 +265,27 @@ export class RawLocalFileSystem extends FileSystem {
     if (parent !== undefined) {
       try {
         const parentStatus = await this.getFileStatus(parent);
-        if (!parentStatus.isDirectory()) throw new ParentNotDirectoryException(`Destination parent is not a directory: ${parent}`);
+        if (!parentStatus.isDirectory()) {
+          throw new FileAlreadyExistsException(`Destination exists and is not a directory: ${this.pathToFile(parent)}`);
+        }
       } catch (error) {
-        if (error instanceof FileNotFoundException) return false;
-        throw error;
+        if (!(error instanceof FileNotFoundException)) throw error;
+        if (errorCode(error.cause) === 'ENOTDIR') {
+          throw new ParentNotDirectoryException(`Parent path is not a directory: ${this.pathToFile(parent)}`, { cause: error });
+        }
+        return false;
       }
     }
     if (await this.hasPathEntry(finalDestination)) {
       throw new FileAlreadyExistsException(`Rename destination already exists: ${finalDestination}`);
     }
     try {
-      await rename(sourceFile, destinationFile);
+      try {
+        await rename(sourceFile, destinationFile);
+      } catch (error) {
+        if (errorCode(error) !== 'EXDEV') throw error;
+        await moveAcrossDevices(sourceFile, destinationFile);
+      }
       return true;
     } catch (error) {
       const code = errorCode(error);
@@ -308,7 +320,7 @@ export class RawLocalFileSystem extends FileSystem {
     try {
       metadata = await lstat(file, { bigint: true });
     } catch (error) {
-      if (errorCode(error) === 'ENOENT') return false;
+      if (isMissing(error)) return false;
       throw mapFileSystemError(error, file, 'delete');
     }
     if (qualified.isRoot() || file === parse(file).root) return false;
@@ -351,7 +363,8 @@ export class RawLocalFileSystem extends FileSystem {
   async mkdirs(path: Path, permission = FsPermission.getDirDefault()): Promise<boolean> {
     const qualified = this.makeQualified(path);
     const target = this.pathToFile(qualified);
-    const mode = this.getUfsPermission(permission).toShort();
+    const targetMode = this.getUfsPermission(permission).toShort();
+    const parentMode = this.getUfsPermission(FsPermission.getDirDefault()).toShort();
     const root = parse(target).root;
     const components = target.slice(root.length).split(sep).filter((part) => part.length > 0);
     let current = root;
@@ -361,6 +374,7 @@ export class RawLocalFileSystem extends FileSystem {
       if (component === undefined) continue;
       current = join(current, component);
       const isTarget = index === components.length - 1;
+      const mode = isTarget ? targetMode : parentMode;
       try {
         await mkdir(current, { mode });
         await chmod(current, mode);
@@ -502,7 +516,7 @@ export class RawLocalFileSystem extends FileSystem {
       await lstat(file);
       return true;
     } catch (error) {
-      if (errorCode(error) === 'ENOENT') return false;
+      if (isMissing(error)) return false;
       throw mapFileSystemError(error, file, 'lstat');
     }
   }
@@ -605,6 +619,27 @@ async function lookupLocalName(id: bigint, kind: 'user' | 'group'): Promise<stri
   }
 }
 
+/** Moves a file or directory to another device. The destination appears only after the whole copy succeeds. */
+async function moveAcrossDevices(source: string, destination: string): Promise<void> {
+  const stage = join(dirname(destination), `.${basename(destination)}.${randomUUID()}.rename`);
+  try {
+    await cp(source, stage, {
+      recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false,
+    });
+    await rename(stage, destination);
+  } catch (error) {
+    await rm(stage, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
+  await rm(source, { recursive: true });
+}
+
+/** Whether a path does not exist, including one below a regular file. */
+function isMissing(error: unknown): boolean {
+  const code = errorCode(error);
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
 function parseLocalId(value: string, kind: string): number {
   if (!/^\d+$/.test(value)) throw new IllegalArgumentException('Invalid local ' + kind + ' ID: ' + value);
   const id = Number(value);
@@ -642,7 +677,9 @@ function mapFileSystemError(error: unknown, path: string, operation: string): Er
   const message = error instanceof Error ? error.message : String(error);
   const code = errorCode(error);
   const detail = `${operation} failed for ${path}: ${message}`;
-  if (code === 'ENOENT') return new FileNotFoundException(detail, { cause: error });
+  if (code === 'ENOENT' || (code === 'ENOTDIR' && !creatingOperations.has(operation))) {
+    return new FileNotFoundException(detail, { cause: error });
+  }
   if (code === 'EEXIST' || code === 'EISDIR') return new FileAlreadyExistsException(detail, { cause: error });
   if (code === 'ENOTDIR') return new ParentNotDirectoryException(detail, { cause: error });
   if (code === 'ENOTEMPTY') return new DirectoryNotEmptyException(detail, { cause: error });

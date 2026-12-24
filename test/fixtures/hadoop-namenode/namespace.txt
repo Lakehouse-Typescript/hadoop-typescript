@@ -1,0 +1,57 @@
+/ d 16385 root:supergroup:755 m=1798055468877 q=9223372036854775807/-1/-1 sp=0
+/ec d 16393 root:supergroup:755 m=1798055468872 x=[system.hdfs.erasurecoding.policy=0000000c52532d332d322d313032346b] q=-1/-1/-1 sp=0
+/ec/striped f 16402 root:supergroup:644 m=1798055468872 r=ec2 size=2500000 a=1798055468872 pb=1048576 -9223372036854775792/1009/2500000 sp=0
+/empty d 16392 root:supergroup:770 m=1798055468828 acl=user:bob:r--,group::r-x,group:staff:rwx,default:user::rwx,default:user:bob:rw-,default:group::r-x,default:mask::rwx,default:other::---, x=[trusted.none=, user.label=0001ff] q=100/1099511627776/-1 sp=0
+/more d 16404 root:supergroup:755 m=1798055468883 q=-1/-1/-1 sp=0
+/more/ec d 16407 root:supergroup:755 m=1798055468878 q=-1/-1/-1 sp=0
+/more/one f 16408 root:supergroup:644 m=1798055468880 r=3 size=3145768 a=1798055468879 pb=1048576 1073741835/1012/1048576 1073741836/1013/1048576 1073741837/1014/1048576 1073741838/1015/40 sp=0
+/more/plain d 16406 root:supergroup:755 m=1798055468878 q=-1/2147483648/-1 sp=0
+/more/snap d 16405 root:supergroup:755 m=1798055468890 q=-1/-1/-1 sp=0
+/more/snap/kept f 16414 root:supergroup:644 m=1798055468887 r=3 size=3 a=1798055468887 pb=1048576 1073741842/1019/3 sp=0
+/more/snap/late f 16416 root:supergroup:644 m=1798055468889 r=3 size=6 a=1798055468889 pb=1048576 1073741844/1021/6 sp=0
+/more/target f 16412 root:supergroup:644 m=1798055468881 r=3 size=22 a=1798055468881 pb=1048576 1073741840/1017/22 sp=0
+/more/times f 16413 root:supergroup:750 m=1111111111111 x=[user.b=02] r=2 size=5 a=1111111111112 pb=1048576 1073741841/1018/5 sp=0
+/other d 16394 root:supergroup:755 m=1798055468828 x=[system.hsm.block.storage.policy.id=02] q=-1/-1/-1 sp=2
+/outside d 16391 root:supergroup:755 m=1798055468850 x=[system.hsm.block.storage.policy.id=0c] q=-1/-1/5000000000 sp=12
+/outside/away f 16398 alice:users:644 m=1798055468836 r=3 size=12 a=1798055468836 pb=1048576 1073741829/1005/12 sp=12
+/snap d 16386 root:supergroup:755 m=1798055468852 q=-1/-1/-1 sp=0
+/snap/a d 16387 root:supergroup:755 m=1798055468852 q=-1/-1/-1 sp=0
+/snap/a/deep d 16388 root:supergroup:755 m=1798055468827 q=-1/-1/-1 sp=0
+/snap/a/file f 16395 root:supergroup:600 m=1798055468830 r=3 size=1048653 a=1798055468830 pb=1048576 1073741825/1001/1048576 1073741826/1002/77 sp=0
+/snap/moved f 16397 root:supergroup:644 m=1798055468835 r=3 size=11 a=1798055468835 pb=1048576 1073741828/1004/11 sp=0
+/snap/new f 16400 root:supergroup:644 m=1234567890123 x=[security.hdfs.unreadable.by.superuser=] r=3 size=5 a=1234567890124 pb=1048576 1073741831/1007/5 sp=0
+/snap/newdir f 16401 root:supergroup:644 m=1798055468851 r=3 size=6 a=1798055468851 pb=1048576 1073741832/1008/6 sp=0
+/two-blocks f 16403 root:supergroup:644 m=1798055468873 r=3 size=1048579 a=1798055468873 pb=1048576 1073741833/1010/1048576 1073741834/1011/3 sp=0
+snapshottable /snap 3
+/snap/.snapshot/s1 d 16386 root:supergroup:755 m=1798055468838
+/snap/.snapshot/s1/a d 16387 root:supergroup:755 m=1798055468836
+/snap/.snapshot/s1/a/ünï f 16398 alice:users:644 m=1798055468836 r=3 size=12 a=1798055468836 pb=1048576
+/snap/.snapshot/s1/a/deep d 16388 root:supergroup:755 m=1798055468827
+/snap/.snapshot/s1/a/file f 16395 root:supergroup:644 m=1798055468830 r=3 size=1048653 a=1798055468830 pb=1048576
+/snap/.snapshot/s1/gone f 16396 root:supergroup:644 m=1798055468835 r=3 size=10 a=1798055468835 pb=1048576
+/snap/.snapshot/s1/moved f 16397 root:supergroup:644 m=1798055468835 r=3 size=11 a=1798055468835 pb=1048576
+/snap/.snapshot/s1/olddir d 16389 root:supergroup:755 m=1798055468828
+/snap/.snapshot/s1/olddir/child d 16390 root:supergroup:755 m=1798055468836
+/snap/.snapshot/s1/olddir/child/inner f 16399 root:supergroup:644 m=1798055468836 r=3 size=13 a=1798055468836 pb=1048576
+/snap/.snapshot/s2 d 16386 root:supergroup:755 m=1798055468850
+/snap/.snapshot/s2/a d 16387 root:supergroup:755 m=1798055468850
+/snap/.snapshot/s2/a/deep d 16388 root:supergroup:755 m=1798055468827
+/snap/.snapshot/s2/a/file f 16395 root:supergroup:600 m=1798055468830 r=3 size=1048653 a=1798055468830 pb=1048576
+/snap/.snapshot/s2/a/moved2 f 16397 root:supergroup:644 m=1798055468835 r=3 size=11 a=1798055468835 pb=1048576
+/snap/.snapshot/s2/new f 16400 root:supergroup:644 m=1798055468849 r=3 size=5 a=1798055468849 pb=1048576
+/snap/.snapshot/s2/newdir d 16389 root:supergroup:755 m=1798055468828
+/snap/.snapshot/s2/newdir/child d 16390 root:supergroup:755 m=1798055468836
+/snap/.snapshot/s2/newdir/child/inner f 16399 root:supergroup:644 m=1798055468836 r=3 size=13 a=1798055468836 pb=1048576
+/snap/.snapshot/s3 d 16386 root:supergroup:755 m=1798055468852
+/snap/.snapshot/s3/a d 16387 root:supergroup:755 m=1798055468850
+/snap/.snapshot/s3/a/deep d 16388 root:supergroup:755 m=1798055468827
+/snap/.snapshot/s3/a/file f 16395 root:supergroup:600 m=1798055468830 r=3 size=1048653 a=1798055468830 pb=1048576
+/snap/.snapshot/s3/a/moved2 f 16397 root:supergroup:644 m=1798055468835 r=3 size=11 a=1798055468835 pb=1048576
+/snap/.snapshot/s3/new f 16400 root:supergroup:644 m=1234567890123 r=3 size=5 a=1234567890124 pb=1048576
+/snap/.snapshot/s3/newdir f 16401 root:supergroup:644 m=1798055468851 r=3 size=6 a=1798055468851 pb=1048576
+snapshottable /more/snap 2
+/more/snap/.snapshot/x2 d 16405 root:supergroup:755 m=1798055468889
+/more/snap/.snapshot/x2/kept f 16414 root:supergroup:644 m=1798055468887 r=3 size=3 a=1798055468887 pb=1048576
+/more/snap/.snapshot/renamed d 16405 root:supergroup:755 m=1798055468890
+/more/snap/.snapshot/renamed/kept f 16414 root:supergroup:644 m=1798055468887 r=3 size=3 a=1798055468887 pb=1048576
+/more/snap/.snapshot/renamed/late f 16416 root:supergroup:644 m=1798055468889 r=3 size=6 a=1798055468889 pb=1048576

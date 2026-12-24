@@ -3,16 +3,19 @@ import { HdfsConfiguration } from '../common/config/index.js';
 import { FileSystem } from '../common/fs/file-system.js';
 import { resolveHdfsNameNodeConnection } from '../hdfs/client/hdfs-file-system.js';
 import { HdfsStoragePolicySatisfier } from '../hdfs/server/storage-policy-satisfier.js';
+import { isHelpOption } from './common.js';
 import { parseGenericOptions } from './fs-shell.js';
+
+const usage = 'Usage: hadoop-sps [-fs hdfs://namenode] [-conf file] [-Dkey=value]';
 
 async function main(args: readonly string[]): Promise<void> {
   const configuration = new HdfsConfiguration();
   const remaining = parseGenericOptions(args, configuration);
-  if (remaining.length === 1 && (remaining[0] === '-help' || remaining[0] === '--help')) {
-    process.stdout.write('Usage: hadoop-sps [-fs hdfs://namenode] [-conf file] [-Dkey=value]\n');
+  if (remaining.length === 1 && isHelpOption(remaining[0])) {
+    process.stdout.write(usage + '\n');
     return;
   }
-  if (remaining.length !== 0) throw new Error('Usage: hadoop-sps [-fs hdfs://namenode] [-conf file] [-Dkey=value]');
+  if (remaining.length !== 0) throw new Error(usage);
   const uri = FileSystem.getDefaultUri(configuration);
   if (uri.scheme?.toLowerCase() !== 'hdfs') throw new Error('Configure an HDFS default filesystem with -fs');
   const connection = resolveHdfsNameNodeConnection(uri, configuration);

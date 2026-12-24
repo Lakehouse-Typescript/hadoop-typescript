@@ -308,7 +308,7 @@ export function decodeDatanodeInfo(reader: ProtobufReader): HdfsDataNodeInfo {
   };
 }
 
-function decodeDatanodeId(reader: ProtobufReader): HdfsDataNodeInfo {
+export function decodeDatanodeId(reader: ProtobufReader): HdfsDataNodeInfo {
   let ipAddress: string | undefined;
   let hostName: string | undefined;
   let datanodeUuid: string | undefined;

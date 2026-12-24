@@ -1024,13 +1024,16 @@ export class CapacityReservationSystem {
     );
     const instantaneousCapacity = scaleResource(planCapacity,
       this.getQueuePercentage(plan.queue.path, 'instantaneous-max-capacity', 100) / 100);
-    if (!hasPeriodicAllocations) {
-      for (const start of boundaries) {
-        this.validateCapacityAtTime(
-          userAllocations, start, window, plan.queue.path, averageCapacity,
-          maximumAverageIntegral, instantaneousCapacity,
-        );
+    const failures = new Map<bigint, 'average' | 'instantaneous'>();
+    const check = (allocations: readonly PlannedReservationInterval[], times: Iterable<bigint>): void => {
+      for (const { time, integral, resource } of sampleUsage(allocations, times, window)) {
+        if (!this.#resourceCalculator.fitsIn(integral, maximumAverageIntegral)) failures.set(time, 'average');
+        else if (!this.#resourceCalculator.fitsIn(resource, instantaneousCapacity)) failures.set(time, 'instantaneous');
       }
+    };
+    if (!hasPeriodicAllocations) {
+      check(userAllocations, boundaries);
+      this.rejectCapacityFailure(failures, () => boundaries, window, plan.queue.path, averageCapacity);
       return;
     }
 
@@ -1043,41 +1046,37 @@ export class CapacityReservationSystem {
         ranges.set(`${start}:${end}`, { start, end });
       }
     }
-    for (const range of ranges.values()) {
+    // The ranges overlap heavily, so each stretch of time is expanded and sampled only once.
+    for (const range of mergeRanges([...ranges.values()], window)) {
       const expanded = expandAllocations(userAllocations, range.start, range.end);
-      const sampleTimes = new Set<bigint>([range.start, range.end - window]);
-      for (const allocation of expanded) {
-        sampleTimes.add(allocation.startTime);
-        sampleTimes.add(allocation.endTime);
-        sampleTimes.add(allocation.startTime - window);
-        sampleTimes.add(allocation.endTime - window);
-      }
-      for (const start of sampleTimes) {
-        if (start < range.start || start + window > range.end) continue;
-        this.validateCapacityAtTime(
-          expanded, start, window, plan.queue.path, averageCapacity,
-          maximumAverageIntegral, instantaneousCapacity,
-        );
-      }
+      const times = new Set(range.requiredTimes);
+      for (const time of rangeSampleTimes(expanded, range, window)) times.add(time);
+      check(expanded, times);
     }
+    this.rejectCapacityFailure(failures, function* () {
+      for (const range of ranges.values()) {
+        yield* rangeSampleTimes(expandAllocations(userAllocations, range.start, range.end), range, window);
+      }
+    }, window, plan.queue.path, averageCapacity);
   }
 
-  private validateCapacityAtTime(allocations: readonly PlannedReservationInterval[], start: bigint,
-    window: bigint, queuePath: string, averageCapacity: number,
-    maximumAverageIntegral: YarnResource,
-    instantaneousCapacity: YarnResource): void {
-    const integral = integrate(allocations, start, start + window);
-    if (!this.#resourceCalculator.fitsIn(integral, maximumAverageIntegral)) {
-      throw new CapacityReservationPlanningError(
-        `Reservation exceeds the average capacity of ${averageCapacity}% over a ${window} ms window for queue ${queuePath}`,
-      );
+  /** Reports the failure at the first sample time; the order matters only when both limits are exceeded. */
+  private rejectCapacityFailure(failures: ReadonlyMap<bigint, 'average' | 'instantaneous'>,
+    orderedTimes: () => Iterable<bigint>, window: bigint, queuePath: string, averageCapacity: number): void {
+    const kinds = new Set(failures.values());
+    let [first] = kinds;
+    if (first === undefined) return;
+    if (kinds.size > 1) {
+      for (const time of orderedTimes()) {
+        const failure = failures.get(time);
+        if (failure === undefined) continue;
+        first = failure;
+        break;
+      }
     }
-    const peak = resourceAt(allocations, start);
-    if (!this.#resourceCalculator.fitsIn(peak, instantaneousCapacity)) {
-      throw new CapacityReservationPlanningError(
-        `Reservation exceeds the instantaneous capacity of ${this.getQueuePercentage(queuePath, 'instantaneous-max-capacity', 100)}% for queue ${queuePath}`,
-      );
-    }
+    throw new CapacityReservationPlanningError(first === 'average'
+      ? `Reservation exceeds the average capacity of ${averageCapacity}% over a ${window} ms window for queue ${queuePath}`
+      : `Reservation exceeds the instantaneous capacity of ${this.getQueuePercentage(queuePath, 'instantaneous-max-capacity', 100)}% for queue ${queuePath}`);
   }
 
   private getPlanCapacity(plan: ReservationPlan): YarnResource {
@@ -1253,15 +1252,90 @@ function addResources(left: YarnResource, right: YarnResource): YarnResource {
   return addYarnResources(left, right);
 }
 
-function integrate(allocations: readonly ReservationIntervalAllocation[], start: bigint,
-  end: bigint): YarnResource {
-  const integrated: YarnResource[] = [];
-  for (const allocation of allocations) {
-    const overlapStart = allocation.startTime > start ? allocation.startTime : start;
-    const overlapEnd = allocation.endTime < end ? allocation.endTime : end;
-    if (overlapEnd <= overlapStart) continue;
-    integrated.push(multiplyYarnResourceBy(allocation.resource, overlapEnd - overlapStart));
+/** Joins ranges whose sample times overlap; the ends of every joined range must still be sampled. */
+function mergeRanges(ranges: readonly { readonly start: bigint; readonly end: bigint }[], window: bigint): {
+  readonly start: bigint; readonly end: bigint; readonly requiredTimes: readonly bigint[];
+}[] {
+  const merged: { start: bigint; end: bigint; requiredTimes: bigint[] }[] = [];
+  for (const { start, end } of [...ranges].sort((left, right) => compareBigInt(left.start, right.start))) {
+    let current = merged.at(-1);
+    if (current === undefined || start > current.end - window) {
+      current = { start, end, requiredTimes: [] };
+      merged.push(current);
+    }
+    current.end = maxBigInt(current.end, end);
+    current.requiredTimes.push(start, end - window);
   }
-  return sumYarnResources(integrated);
+  return merged;
+}
+
+/** Yields the times at which the usage of a window inside the range can peak. */
+function* rangeSampleTimes(expanded: readonly PlannedReservationInterval[],
+  range: { readonly start: bigint; readonly end: bigint }, window: bigint): Generator<bigint> {
+  const lastTime = range.end - window;
+  yield range.start;
+  yield lastTime;
+  for (const { startTime, endTime } of expanded) {
+    for (const time of [startTime, endTime, startTime - window, endTime - window]) {
+      if (time >= range.start && time <= lastTime) yield time;
+    }
+  }
+}
+
+/** Computes usage at each time, and its integral over the window that follows, in one pass over the allocations. */
+function* sampleUsage(allocations: readonly PlannedReservationInterval[], times: Iterable<bigint>, window: bigint): Generator<{
+  readonly time: bigint; readonly integral: YarnResource; readonly resource: YarnResource;
+}> {
+  const resources = [...new Set(allocations.map((allocation) => allocation.resource))];
+  const names = getYarnResourceTypes(...resources);
+  const amounts = new Map(resources.map((resource) => [resource, names.map((name) => getYarnResourceValue(resource, name))]));
+  const changes = new Map<bigint, bigint[]>();
+  const addChange = (time: bigint, amount: readonly bigint[], sign: bigint): void => {
+    const change = changes.get(time) ?? names.map(() => 0n);
+    amount.forEach((value, index) => { change[index]! += sign * value; });
+    changes.set(time, change);
+  };
+  for (const { startTime, endTime, resource } of allocations) {
+    if (endTime <= startTime) continue;
+    addChange(startTime, amounts.get(resource)!, 1n);
+    addChange(endTime, amounts.get(resource)!, -1n);
+  }
+  const events = [...changes].sort(([left], [right]) => compareBigInt(left, right));
+  // Each cursor moves forward only, because the sample times are visited in order.
+  const createCursor = () => {
+    let next = 0;
+    let position = events[0]?.[0] ?? 0n;
+    const usage = names.map(() => 0n);
+    const integral = names.map(() => 0n);
+    const advance = (time: bigint): void => {
+      if (time <= position) return;
+      usage.forEach((value, index) => { integral[index]! += value * (time - position); });
+      position = time;
+    };
+    return {
+      usage, integral,
+      moveTo(time: bigint): void {
+        for (let event = events[next]; event !== undefined && event[0] <= time; event = events[++next]) {
+          advance(event[0]);
+          event[1].forEach((value, index) => { usage[index]! += value; });
+        }
+        advance(time);
+      },
+    };
+  };
+  const template = createYarnResource(new Map(names.map((name) => [name, 0n])), ...resources);
+  const toResource = (values: readonly bigint[]): YarnResource =>
+    createYarnResource(new Map(names.map((name, index) => [name, values[index]!])), template);
+  const start = createCursor();
+  const end = createCursor();
+  for (const time of [...new Set(times)].sort(compareBigInt)) {
+    start.moveTo(time);
+    end.moveTo(time + window);
+    yield {
+      time,
+      integral: toResource(end.integral.map((value, index) => value - start.integral[index]!)),
+      resource: toResource(start.usage),
+    };
+  }
 }
 

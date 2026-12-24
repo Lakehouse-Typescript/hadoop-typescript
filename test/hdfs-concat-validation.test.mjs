@@ -32,20 +32,20 @@ it('validates concat inputs before changing any files', async () => {
     await create('/data/striped', { erasureCodingPolicy: 'RS-3-2-1024k' });
     const concat = (target, sources) => namespace.concat(target, sources, user);
     for (const [target, sources, message] of [
-      ['/data', ['/data/source'], /target is not a file/],
+      ['/data', ['/data/source'], /Path is not a file: \/data$/],
       ['/data/target', [], /source count/],
-      ['/data/target', ['/data'], /source is not a file/],
-      ['/data/target', ['/data/target'], /unique and differ/],
-      ['/data/target', ['/data/source', '/data/source'], /unique and differ/],
-      ['/data/target', ['/other/source'], /target directory/],
-      ['/data/target', ['/data/large'], /block size/],
-      ['/data/target', ['/data/working'], /empty, unavailable, or under construction/],
-      ['/data/target', ['/data/empty'], /empty, unavailable, or under construction/],
-      ['/data/target', ['/data/striped'], /different erasure coding policies/],
+      ['/data/target', ['/data'], /Path is not a file: \/data$/],
+      ['/data/target', ['/data/target'], /same with the target file/],
+      ['/data/target', ['/data/source', '/data/source'], /two of the source files are the same/],
+      ['/data/target', ['/other/source'], /not in the same directory/],
+      ['/data/target', ['/data/large'], /greater than the target file's preferred block size/],
+      ['/data/target', ['/data/working'], /invalid or empty or underConstruction/],
+      ['/data/target', ['/data/empty'], /invalid or empty or underConstruction/],
+      ['/data/target', ['/data/striped'], /different erasure coding policy/],
     ]) await expect(concat(target, sources)).rejects.toThrow(message);
     await namespace.allowSnapshot('/data', user);
     await namespace.createSnapshot('/data', 'before', user);
-    await expect(concat('/data/target', ['/data/source'])).rejects.toThrow(/in a snapshot/);
+    await expect(concat('/data/target', ['/data/source'])).rejects.toThrow(/is in snapshot/);
     await namespace.deleteSnapshot('/data', 'before', user);
     await concat('/data/target', ['/data/source']);
     expect((await namespace.getEntryWithSymlinkResolution('/data/target', user)).entry.length).toBe(200n);

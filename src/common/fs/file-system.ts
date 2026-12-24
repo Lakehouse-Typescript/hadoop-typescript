@@ -4,6 +4,7 @@ import { IOException } from '../io/errors.js';
 import {
   HadoopIOException,
   IllegalArgumentException,
+  ParentNotDirectoryException,
   UnsupportedFileSystemException,
   UnsupportedOperationException,
 } from './errors.js';
@@ -22,7 +23,7 @@ import type {
 } from '../../hdfs/protocol/snapshot-diff.js';
 import type { HdfsDelegationToken } from '../../hdfs/protocol/delegation-token.js';
 import { iterateSnapshotDiffListings } from '../../hdfs/protocol/snapshot-diff-iterator.js';
-import { GlobPattern, unescapeGlobPattern } from './glob-pattern.js';
+import { expandGlobPattern, GlobPattern, unescapeGlobPattern } from './glob-pattern.js';
 import { FsAction, FsPermission } from './fs-permission.js';
 import type { AclEntry, AclStatus } from './acl.js';
 import type { BlockStoragePolicy } from './storage-policy.js';
@@ -107,7 +108,9 @@ export abstract class FileSystem {
             ? new Path(uriOrConfiguration).toUri()
             : Path.fromUri(uriOrConfiguration).toUri();
     const defaultUri = this.getDefaultUri(conf);
-    const uri = requestedUri.scheme === undefined
+    const usesDefault = requestedUri.scheme === undefined
+      || (requestedUri.authority === undefined && sameScheme(requestedUri, defaultUri));
+    const uri = usesDefault
       ? new HadoopUri(defaultUri.scheme, requestedUri.authority ?? defaultUri.authority, requestedUri.path)
       : requestedUri;
     const scheme = uri.scheme?.toLowerCase();
@@ -167,7 +170,7 @@ export abstract class FileSystem {
     const absolute = path.isAbsolute() ? path : new Path(this.#workingDirectory ?? new Path('/'), path);
     return new Path(new HadoopUri(
       this.#uri.scheme,
-      this.#uri.authority,
+      this.#uri.authority ?? '',
       absolute.toUri().path,
     ));
   }
@@ -428,6 +431,14 @@ export abstract class FileSystem {
   ): Promise<FileStatus[] | null> {
     const qualified = await this.qualifyPath(pathPattern);
     const uri = qualified.toUri();
+    const expanded = expandGlobPattern(uri.path);
+    if (expanded[0] !== uri.path) {
+      const alternatives = expanded.map((path) => new Path(new HadoopUri(uri.scheme, uri.authority, path)));
+      if (alternatives.length === 1) return this.globStatus(alternatives[0]!, filter);
+      const matches: FileStatus[] = [];
+      for (const alternative of alternatives) matches.push(...await this.globStatus(alternative, filter) ?? []);
+      return matches.sort((left, right) => left.getPath().compareTo(right.getPath()));
+    }
     const segments = uri.path.split('/').filter((segment) => segment.length > 0);
     const patterns = segments.map((segment) => new GlobPattern(segment));
     const hasWildcard = patterns.some((pattern) => pattern.hasWildcard);
@@ -452,11 +463,13 @@ export abstract class FileSystem {
             if (pattern.matches(path.getName())) next.push({ path, status });
           }
         } else {
+          // A wildcard may have matched files, which have no children to look up.
+          if (index > 0 && patterns[index - 1]!.hasWildcard && !candidate.status.isDirectory()) continue;
           const path = new Path(candidate.path, unescapeGlobPattern(segment));
           try {
             next.push({ path, status: await this.getFileStatus(path) });
           } catch (error) {
-            if (!isNotFound(error)) throw error;
+            if (!isNotFound(error) && !(error instanceof ParentNotDirectoryException)) throw error;
           }
         }
       }
@@ -584,8 +597,13 @@ export abstract class FileSystem {
     if (inputScheme !== undefined && inputScheme !== expectedScheme) {
       throw new IllegalArgumentException(`Wrong filesystem: ${path}, expected ${this.#uri.toString()}`);
     }
-    const expectedAuthority = normalizeAuthority(this.#uri.authority);
-    const inputAuthority = normalizeAuthority(input.authority);
+    const expectedAuthority = this.#uri.authority?.toLowerCase();
+    let inputAuthority = input.authority?.toLowerCase();
+    if (inputScheme !== undefined && inputAuthority === undefined && expectedAuthority !== undefined) {
+      // "hdfs:///x" names the default filesystem when that has the same scheme.
+      const defaultUri = FileSystem.getDefaultUri(this.#configuration);
+      if (sameScheme(input, defaultUri)) inputAuthority = defaultUri.authority?.toLowerCase();
+    }
     if ((inputScheme !== undefined && inputAuthority !== expectedAuthority)
       || (inputScheme === undefined && inputAuthority !== undefined && inputAuthority !== expectedAuthority)) {
       const localAlias = expectedScheme === 'file' && inputAuthority === 'localhost';
@@ -611,9 +629,8 @@ function normalizeFileSystemUri(uri: HadoopUri): HadoopUri {
   return new HadoopUri(scheme, uri.authority ?? (scheme === 'file' ? '' : undefined), uri.path);
 }
 
-function normalizeAuthority(authority: string | undefined): string | undefined {
-  if (authority === undefined || authority.length === 0) return undefined;
-  return authority.toLowerCase();
+function sameScheme(left: HadoopUri, right: HadoopUri): boolean {
+  return left.scheme?.toLowerCase() === right.scheme?.toLowerCase();
 }
 
 function toNonNegativeLong(value: number | bigint, name: string): bigint {

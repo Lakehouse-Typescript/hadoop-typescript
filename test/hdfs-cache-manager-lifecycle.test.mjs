@@ -26,8 +26,8 @@ it('tracks pool permissions, limits, pagination, cached replicas and expiration'
   const pool = cache.addPool({ poolName: 'fast', ownerName: 'user03', groupName: 'staff', mode: 0o660,
     limit: 100n, maxRelativeExpiryMs: 60_000n, defaultReplication: 2 }, root);
   cache.addPool({ poolName: 'slow', ownerName: 'user03', groupName: 'staff', mode: 0o660, limit: 500n }, root);
-  expect(() => cache.addPool({ poolName: 'bad', limit: -1n }, root)).toThrow(/limit/);
-  expect(() => cache.addPool({ poolName: 'guest' }, outsider)).toThrow(/superuser/);
+  expect(() => cache.addPool({ poolName: 'bad', limit: -1n }, root)).toThrow(/Limit is negative/);
+  expect(() => cache.addPool({ poolName: 'guest' }, outsider)).toThrow(/Superuser privilege is required/);
   expect(() => cache.addPool(pool, root)).toThrow(/already exists/);
   expect(cache.listPools('', outsider)).toEqual({ entries: [{ info: { poolName: 'fast' },
     stats: { bytesNeeded: 0n, bytesCached: 0n, bytesOverlimit: 0n, filesNeeded: 0n, filesCached: 0n } }], hasMore: true });

@@ -43,7 +43,7 @@ describe('ViewFS mount tables', () => {
       .set('fs.viewfs.mounttable.default.linkFallback', uri(fallback));
     const fs = FileSystem.get('viewfs:///', config);
     try {
-      expect(fs.getHomeDirectory().toString()).toBe('viewfs:///user/alice');
+      expect(fs.getHomeDirectory().toString()).toBe('viewfs:/user/alice');
       expect((await fs.getFileStatus(path('/'))).isDirectory()).toBe(true);
       expect((await fs.listStatus(path('/'))).map(s => s.getPath().getName()).sort()).toEqual(['data']);
       expect((await fs.getFileLinkStatus(path('/data'))).isSymlink()).toBe(true);
@@ -64,7 +64,7 @@ describe('ViewFS mount tables', () => {
       await fs.setPermission(path('/data/first'), new FsPermission('600'));
       expect((await fs.getFileStatus(path('/data/first'))).getPermission().toShort()).toBe(0o600);
       expect((await fs.resolvePath(path('/data/first'))).toString()).toContain('file:');
-      expect((await fs.getEnclosingRoot(path('/data/first'))).toString()).toBe('viewfs:///data');
+      expect((await fs.getEnclosingRoot(path('/data/first'))).toString()).toBe('viewfs:/data');
       expect(await fs.getAllStoragePolicies()).toEqual([]);
       await expect(fs.getStoragePolicy(path('/data/first'))).rejects.toThrow(UnsupportedOperationException);
       expect(await fs.rename(path('/data/first'), path('/data/renamed'))).toBe(true);

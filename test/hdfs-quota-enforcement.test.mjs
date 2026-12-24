@@ -91,6 +91,8 @@ it('rejects policy changes that would exceed a storage-type quota', () => withNa
   await ns.setQuota('/data', HDFS_QUOTA_DONT_SET, 20n, root, HdfsStorageType.SSD);
   await expect(ns.setStoragePolicy('/data', 12, root)).rejects.toThrow(/Storage type quota/);
   expect((await ns.getStoragePolicy('/data/file', root)).name).toBe('HOT');
+  expect((await ns.getQuotaUsage('/data', root)).getTypeConsumed(HdfsStorageType.DISK)).toBe(0n);
+  await ns.setStoragePolicy('/data', 7, root);
   expect((await ns.getQuotaUsage('/data', root)).getTypeConsumed(HdfsStorageType.DISK)).toBe(30n);
 }));
 
@@ -109,7 +111,7 @@ it('keeps storage policies separate for snapshots with reused paths', () => with
   await ns.setStoragePolicy('/data', 2, root);
   await create(20n, 1);
   await ns.createSnapshot('/data', 'second', root);
-  const summary = await ns.getContentSummary('/data/.snapshot', root);
+  const summary = await ns.getContentSummary('/data', root);
   expect([HdfsStorageType.DISK, HdfsStorageType.SSD, HdfsStorageType.ARCHIVE]
     .map(type => summary.getTypeConsumed(type))).toEqual([60n, 30n, 20n]);
 }));

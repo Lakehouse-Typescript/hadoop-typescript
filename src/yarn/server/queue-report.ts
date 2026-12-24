@@ -12,6 +12,8 @@ export interface YarnQueueApplicationHistory {
   readonly submissionQueue: string;
   readonly state: YarnApplicationState;
   readonly schedulerRunning: boolean;
+  /** Number of applications that this entry describes. */
+  readonly count: number;
 }
 
 export interface YarnQueueReportOptions extends YarnSchedulerUsageOptions {
@@ -79,13 +81,13 @@ export function buildYarnQueueInfo(
 
     let submitted = 0, running = 0, pending = 0, completed = 0, killed = 0, failed = 0;
     for (const app of options.history) {
-      if (within(app.submissionQueue, current.path)) submitted++;
+      if (within(app.submissionQueue, current.path)) submitted += app.count;
       if (!within(app.queue, current.path)) continue;
-      if (app.state === YarnApplicationState.FINISHED) completed++;
-      else if (app.state === YarnApplicationState.KILLED) killed++;
-      else if (app.state === YarnApplicationState.FAILED) failed++;
-      else if (app.schedulerRunning) running++;
-      else pending++;
+      if (app.state === YarnApplicationState.FINISHED) completed += app.count;
+      else if (app.state === YarnApplicationState.KILLED) killed += app.count;
+      else if (app.state === YarnApplicationState.FAILED) failed += app.count;
+      else if (app.schedulerRunning) running += app.count;
+      else pending += app.count;
     }
     const activeUsers = new Set(options.activities
       .filter((activity) => activity.kind === 'pending' && activity.count > 0 && within(activity.queue, current.path))

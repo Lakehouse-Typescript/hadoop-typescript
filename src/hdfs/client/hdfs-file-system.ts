@@ -3,8 +3,11 @@ import { HdfsConfiguration } from '../../common/config/index.js';
 import { RemoteRpcException, isHadoopRpcSecurityEnabled } from '../../common/ipc/index.js';
 import type { Configuration } from '../../common/config/configuration.js';
 import {
+  AccessControlException,
+  DirectoryNotEmptyException,
   FileNotFoundException,
   HadoopIOException,
+  ParentNotDirectoryException,
   UnsupportedOperationException,
 } from '../../common/fs/errors.js';
 import { FileStatus } from '../../common/fs/file-status.js';
@@ -337,7 +340,7 @@ export class HdfsFileSystem extends FileSystem {
     const status = resolved.status;
     if (status === undefined) throw new FileNotFoundException(`HDFS path does not exist: ${resolved.path}`);
     if (status.isDirectory()) throw new HadoopIOException(`HDFS path is a directory: ${qualified}`);
-    const readSession = client.createReadSession(resolved.path, { readEncryptedDataAsIs: this.#readEncryptedDataAsIs });
+    const readSession = client.createReadSession(resolved.path, { readEncryptedDataAsIs: this.#readEncryptedDataAsIs, status });
     const backend: FSDataInputBackend = {
       readAt: async (buffer, position, offset, length) => {
         const data = await readSession.readAt(position, length);
@@ -347,7 +350,7 @@ export class HdfsFileSystem extends FileSystem {
       seekToNewSource: (position) => readSession.seekToNewSource(position),
       close: () => readSession.close(),
     };
-    return new FSDataInputStream(backend, await client.getVisibleFileLength(resolved.path), this.getStatistics());
+    return new FSDataInputStream(backend, await readSession.getLength(), this.getStatistics());
   }
 
   /** Returns the encrypted key metadata for a readable HDFS file. */
@@ -398,7 +401,7 @@ export class HdfsFileSystem extends FileSystem {
   async create(path: Path, options: CreateOptions = {}): Promise<FSDataOutputStream> {
     this.getStatistics().incrementWriteOps();
     const qualified = await this.qualifyPath(path);
-    const resolved = await resolvePathThroughSymlinks(this, qualified, this.#configuration);
+    const resolved = await resolvePathThroughSymlinks(this, qualified, this.#configuration, true, true);
     if (resolved.fileSystem !== this) return resolved.fileSystem.create(resolved.path, options);
     const stream = await (await this.getClient()).createOutputStream(resolved.path, options);
     return new FSDataOutputStream(stream, {}, this.getStatistics());
@@ -420,7 +423,7 @@ export class HdfsFileSystem extends FileSystem {
   ): Promise<boolean> {
     this.getStatistics().incrementWriteOps();
     const resolvedSource = await resolvePathThroughSymlinks(this, await this.qualifyPath(source), this.#configuration, false);
-    const resolvedDestination = await resolvePathThroughSymlinks(this, await this.qualifyPath(destination), this.#configuration, false);
+    const resolvedDestination = await resolvePathThroughSymlinks(this, await this.qualifyPath(destination), this.#configuration, false, true);
     if (!sameFileSystem(resolvedSource.fileSystem, resolvedDestination.fileSystem)) {
       throw new HadoopIOException('HDFS rename cannot cross filesystem boundaries');
     }
@@ -456,7 +459,12 @@ export class HdfsFileSystem extends FileSystem {
     this.getStatistics().incrementWriteOps();
     const resolved = await resolvePathThroughSymlinks(this, await this.qualifyPath(path), this.#configuration, false);
     if (resolved.fileSystem !== this) return resolved.fileSystem.delete(resolved.path, recursive);
-    return (await this.getClient()).delete(resolved.path, recursive);
+    try {
+      return await (await this.getClient()).delete(resolved.path, recursive);
+    } catch (error) {
+      if (!(error instanceof RemoteRpcException) || !error.remoteClassName.endsWith('.PathIsNotEmptyDirectoryException')) throw error;
+      throw new DirectoryNotEmptyException(error.remoteMessage, { cause: error });
+    }
   }
 
   override async concat(target: Path, sources: readonly Path[]): Promise<void> {
@@ -756,7 +764,7 @@ export class HdfsFileSystem extends FileSystem {
 
   async mkdirs(path: Path, permission = FsPermission.getDirDefault()): Promise<boolean> {
     this.getStatistics().incrementWriteOps();
-    const resolved = await resolvePathThroughSymlinks(this, await this.qualifyPath(path), this.#configuration);
+    const resolved = await resolvePathThroughSymlinks(this, await this.qualifyPath(path), this.#configuration, true, true);
     if (resolved.fileSystem !== this) return resolved.fileSystem.mkdirs(resolved.path, permission);
     return (await this.getClient()).mkdirs(resolved.path, this.getUfsPermission(permission));
   }
@@ -921,7 +929,7 @@ export class HdfsFileSystem extends FileSystem {
 
   override async createSymlink(target: Path, link: Path, createParent = false): Promise<void> {
     this.getStatistics().incrementWriteOps();
-    const resolved = await resolvePathThroughSymlinks(this, await this.qualifyPath(link), this.#configuration, false);
+    const resolved = await resolvePathThroughSymlinks(this, await this.qualifyPath(link), this.#configuration, false, true);
     if (resolved.fileSystem !== this) return resolved.fileSystem.createSymlink(target, resolved.path, createParent);
     const directoryPermission = this.getUfsPermission(FsPermission.getDirDefault());
     await (await this.getClient()).createSymlink(
@@ -1004,23 +1012,38 @@ async function resolvePathThroughSymlinks(
   path: Path,
   configuration: Configuration,
   followFinal = true,
+  creates = false,
   visited = new Set<string>(),
   depth = 0,
 ): Promise<ResolvedFileSystemPath> {
   if (depth > 32) throw new HadoopIOException(`Too many symbolic links while resolving ${path}`);
   const qualified = fileSystem.makeQualified(path);
+  if (fileSystem instanceof HdfsFileSystem) {
+    // The NameNode looks up a path at once. Only links have to be followed here, one part of the path after the other.
+    try {
+      const status = await fileSystem[rawHdfsLinkStatus](qualified);
+      if (status === undefined || !status.isSymlink() || !followFinal) return { fileSystem, path: qualified, status };
+    } catch (error) {
+      if (!(error instanceof RemoteRpcException)) throw error;
+      // The request itself then fails with the exception that Hadoop has for creating something here.
+      if (creates && error.remoteClassName.endsWith('.AccessControlException')) {
+        return { fileSystem, path: qualified, status: undefined };
+      }
+      if (!/\.Unresolved(?:Path|Link)Exception$/.test(error.remoteClassName)) throw error;
+    }
+  }
   const uri = qualified.toUri();
   const raw = fileSystem instanceof HdfsFileSystem && isReservedRawPath(qualified);
   const relativePath = raw ? uri.path.slice(reservedRawPathPrefix.length) : uri.path;
   const components = relativePath.split('/').filter((component) => component.length > 0);
   let currentPath = fileSystem.makeQualified(new Path(raw ? reservedRawPathPrefix : '/'));
-  let status = await getLinkStatusOrMissing(fileSystem, currentPath);
-  if (status === undefined) return { fileSystem, path: qualified, status: undefined };
-  if (components.length === 0) return { fileSystem, path: currentPath, status };
+  if (components.length === 0) {
+    return { fileSystem, path: currentPath, status: await getLinkStatusOrMissing(fileSystem, currentPath) };
+  }
 
   for (let index = 0; index < components.length; index += 1) {
     currentPath = new Path(currentPath, components[index]!);
-    status = await getLinkStatusOrMissing(fileSystem, currentPath);
+    const status = await getLinkStatusOrMissing(fileSystem, currentPath);
     if (status === undefined) {
       const remainder = components.slice(index + 1).join('/');
       return {
@@ -1077,16 +1100,15 @@ async function resolvePathThroughSymlinks(
         rewritten,
         configuration,
         followFinal,
+        creates,
         visited,
         depth + 1,
       );
     }
-    if (!isFinalComponent && !status.isDirectory()) {
-      throw new HadoopIOException(`Path is not a directory: ${currentPath}`);
-    }
     if (isFinalComponent) return { fileSystem, path: currentPath, status };
+    if (!status.isDirectory()) throw new ParentNotDirectoryException(`Path is not a directory: ${currentPath}`);
   }
-  return { fileSystem, path: currentPath, status };
+  throw new HadoopIOException(`Could not resolve ${path}`);
 }
 
 async function getLinkStatusOrMissing(fileSystem: FileSystem, path: Path): Promise<FileStatus | undefined> {

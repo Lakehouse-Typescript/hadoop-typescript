@@ -37,6 +37,7 @@ const defaultEnvPath = '/usr/bin/env';
 const defaultShellPath = '/bin/bash';
 const defaultTerminationGracePeriodMs = 5_000;
 const defaultMaximumDiagnosticsBytes = 64 * 1024;
+const diagnosticsDrainTimeoutMs = 500;
 const maximumLinuxId = 0xffff_ffff;
 
 /** Runs Linux containers as their resolved operating-system users through setpriv. */
@@ -180,8 +181,15 @@ export class YarnLinuxContainerExecutor implements YarnContainerExecutor {
     const completion = new Promise<YarnContainerExecutionResult>((resolveResult) => {
       resolveCompletion = resolveResult;
     });
-    child.once('close', (code, signal) => {
-      void cleanupProcessGroup().then(() => {
+    const diagnosticsClosed = new Promise<void>((resolveClosed) => {
+      if (child.stderr === null) resolveClosed();
+      else child.stderr.once('close', resolveClosed);
+    });
+    // A process that left the group can hold stderr open long after the container exits.
+    child.once('exit', (code, signal) => {
+      void cleanupProcessGroup().then(async () => {
+        await Promise.race([diagnosticsClosed, delayUnref(diagnosticsDrainTimeoutMs)]);
+        child.stderr?.destroy();
         const diagnostics = Buffer.concat(diagnosticChunks).toString('utf8')
           + (spawnError === undefined ? '' : `${Buffer.concat(diagnosticChunks).byteLength === 0 ? '' : '\n'}${spawnError.message}`);
         resolveCompletion({

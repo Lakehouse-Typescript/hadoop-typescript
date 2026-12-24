@@ -1,6 +1,6 @@
 import type { Readable, Writable } from 'node:stream';
 import { Configuration, HdfsConfiguration } from '../common/config/index.js';
-import { FileSystemPool, ShellUsageError, writeOutput } from './common.js';
+import { FileSystemPool, isHelpOption, ShellUsageError, writeOutput } from './common.js';
 import { CommandContext, type ShellIO } from './command-context.js';
 import { commands } from './commands.js';
 
@@ -40,7 +40,7 @@ export class FsShell {
           + 'Use -help to list commands.\n');
         return 2;
       }
-      if (command === '-help' || command === '-usage') {
+      if (isHelpOption(command) || command === '-usage') {
         await this.help(args, command === '-usage');
         return 0;
       }

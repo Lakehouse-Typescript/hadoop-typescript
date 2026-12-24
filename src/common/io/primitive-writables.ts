@@ -1,3 +1,4 @@
+import { formatJavaDouble, formatJavaFloat } from '../java-number.js';
 import type { DataInput, DataOutput } from './data.js';
 import { IOException } from './errors.js';
 import { WritableUtils } from './writable-utils.js';
@@ -35,7 +36,7 @@ export class BooleanWritable implements WritableComparable<BooleanWritable> {
   }
 
   hashCode(): number {
-    return this.#value ? 1231 : 1237;
+    return this.#value ? 0 : 1;
   }
 
   toString(): string {
@@ -219,7 +220,7 @@ export class LongWritable implements WritableComparable<LongWritable> {
   }
 
   hashCode(): number {
-    return hashLong(this.#value);
+    return Number(BigInt.asIntN(32, this.#value));
   }
 
   toString(): string {
@@ -311,7 +312,7 @@ export class VLongWritable implements WritableComparable<VLongWritable> {
   }
 
   hashCode(): number {
-    return hashLong(this.#value);
+    return Number(BigInt.asIntN(32, this.#value));
   }
 
   toString(): string {
@@ -357,13 +358,14 @@ export class FloatWritable implements WritableComparable<FloatWritable> {
   }
 
   hashCode(): number {
+    if (Number.isNaN(this.#value)) return 0x7fc0_0000;
     const buffer = Buffer.allocUnsafe(4);
     buffer.writeFloatBE(this.#value);
     return buffer.readInt32BE(0);
   }
 
   toString(): string {
-    return String(this.#value);
+    return formatJavaFloat(this.#value);
   }
 
   static read(input: DataInput): FloatWritable {
@@ -405,13 +407,14 @@ export class DoubleWritable implements WritableComparable<DoubleWritable> {
   }
 
   hashCode(): number {
+    if (Number.isNaN(this.#value)) return 0;
     const buffer = Buffer.allocUnsafe(8);
     buffer.writeDoubleBE(this.#value);
     return buffer.readInt32BE(4);
   }
 
   toString(): string {
-    return String(this.#value);
+    return formatJavaDouble(this.#value);
   }
 
   static read(input: DataInput): DoubleWritable {
@@ -445,9 +448,4 @@ function toLong(value: number | bigint): bigint {
   }
   if (!Number.isSafeInteger(value)) throw new RangeError(`Long number must be a safe integer: ${value}`);
   return BigInt(value);
-}
-
-function hashLong(value: bigint): number {
-  const unsigned = BigInt.asUintN(64, value);
-  return Number(BigInt.asIntN(32, unsigned ^ (unsigned >> 32n)));
 }

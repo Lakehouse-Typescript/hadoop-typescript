@@ -35,7 +35,7 @@ describe.skipIf(process.platform !== 'linux')('Linux container execution with a 
       async onProcessStarted(recovery) {
         const { exitStatusPath } = JSON.parse(recovery);
         await writeFile(exitStatusPath, '7\n');
-        setImmediate(() => child.emit('close', 7, null));
+        setImmediate(() => { child.stderr.destroy(); child.emit('exit', 7, null); });
       } };
     const executor = new YarnLinuxContainerExecutor({ resolveIdentity: () => ({ uid: 1000, gid: 1000, supplementaryGroups: [10, 10] }),
       setprivPath: process.execPath, envPath: process.execPath, shellPath: process.execPath, terminationGracePeriodMs: 0 });
@@ -121,6 +121,28 @@ describe.skipIf(process.platform !== 'linux')('Linux container execution with a 
     } finally { state.processPresent = true; uid.mockRestore(); kill.mockRestore(); await rm(root, { recursive: true, force: true }); }
   });
 
+  it('completes when the process exits although a background process still holds its error output', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'yarn-executor-background-'));
+    const uid = vi.spyOn(process, 'getuid').mockReturnValue(0);
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => { throw Object.assign(new Error('Gone'), { code: 'ESRCH' }); });
+    // The stream never ends, as when a daemon started by the container inherited it, so 'close' is never emitted.
+    const child = Object.assign(new EventEmitter(), { pid: state.pid, stderr: new PassThrough() });
+    vi.mocked(spawn).mockImplementationOnce(() => { queueMicrotask(() => child.emit('spawn')); return child; });
+    const executor = new YarnLinuxContainerExecutor({ resolveIdentity: () => ({ uid: 1000, gid: 1000, supplementaryGroups: [] }),
+      setprivPath: process.execPath, envPath: process.execPath, shellPath: process.execPath, terminationGracePeriodMs: 0 });
+    try {
+      const execution = await executor.startContainer({ user: 'worker', workingDirectory: root,
+        launchContextSpec: { commands: ['daemon &'] }, localizedResources: new Map() });
+      child.stderr.write('started');
+      child.emit('exit', 0, null);
+      expect(await execution.completion).toEqual({ exitStatus: 0, diagnostics: 'started' });
+      expect(child.stderr.destroyed).toBe(true);
+    } finally {
+      uid.mockRestore(); kill.mockRestore(); vi.mocked(spawn).mockReset();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('reports launch failures, bounded diagnostics and missing recovered processes', async () => {
     const root = await mkdtemp(join(tmpdir(), 'yarn-executor-failures-'));
     const uid = vi.spyOn(process, 'getuid').mockReturnValue(0);
@@ -139,7 +161,7 @@ describe.skipIf(process.platform !== 'linux')('Linux container execution with a 
       vi.mocked(spawn).mockImplementationOnce(() => {
         const child = Object.assign(new EventEmitter(), { pid: state.pid, stderr: new PassThrough() });
         queueMicrotask(() => child.emit('spawn'));
-        setImmediate(() => { child.stderr.write('diagnostics'); child.emit('close', null, 'SIGTERM'); });
+        setImmediate(() => { child.stderr.end('diagnostics'); child.emit('exit', null, 'SIGTERM'); });
         return child;
       });
       const execution = await executor.startContainer(input);

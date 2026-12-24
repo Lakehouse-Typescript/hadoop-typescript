@@ -1,7 +1,10 @@
 import { constants as bufferConstants } from 'node:buffer';
 import { IOException } from '../../common/io/index.js';
-import { HdfsDataNodeBlockWriter, type HdfsDataNodeBlockWriterOptions } from './data-node-writer.js';
-import type { HdfsLocatedBlock } from '../protocol/block-locations.js';
+import { HdfsDataNodeBlockWriter, HdfsPipelineException, type HdfsDataNodeBlockWriterOptions } from './data-node-writer.js';
+import {
+  defaultHdfsBlockWriteRetries, HdfsExcludedDataNodes, openHdfsBlock, validateHdfsBlockWriteRetries,
+} from './hdfs-block-pipeline.js';
+import type { HdfsDataNodeInfo, HdfsLocatedBlock } from '../protocol/block-locations.js';
 import { expandHdfsStripedBlockGroup } from '../protocol/block-locations.js';
 import {
   encodeHdfsErasureCodingStripe,
@@ -16,7 +19,11 @@ export interface HdfsStripedOutputStreamOptions {
   readonly initialPosition?: bigint;
   readonly previousBlock?: HdfsLocatedBlock;
   readonly blockWriter: Omit<HdfsDataNodeBlockWriterOptions, 'blockSize'>;
-  readonly addBlock: (previousBlock?: HdfsLocatedBlock) => Promise<HdfsLocatedBlock>;
+  readonly addBlock: (
+    previousBlock?: HdfsLocatedBlock, excludedNodes?: readonly HdfsDataNodeInfo[],
+  ) => Promise<HdfsLocatedBlock>;
+  /** How often to ask for another block group after a data-cell DataNode of a new one could not be reached. */
+  readonly blockWriteRetries?: number;
   readonly abandonBlock: (block: HdfsLocatedBlock) => Promise<void>;
   readonly releaseLease?: () => void;
   readonly complete: (lastBlock?: HdfsLocatedBlock) => Promise<boolean>;
@@ -31,6 +38,7 @@ export class HdfsStripedOutputStream {
   readonly #policy: HdfsErasureCodingPolicy;
   readonly #groupCapacity: bigint;
   readonly #stripeSize: number;
+  readonly #excludedNodes = new HdfsExcludedDataNodes();
   #writers: (HdfsDataNodeBlockWriter | undefined)[] | undefined;
   #stripeBuffer: Buffer | undefined;
   #stripeLength = 0;
@@ -56,6 +64,7 @@ export class HdfsStripedOutputStream {
     if (!Number.isSafeInteger(stripeSize) || stripeSize > bufferConstants.MAX_LENGTH) {
       throw new RangeError(`HDFS erasure-coded stripe exceeds the maximum buffer size: ${stripeSize}`);
     }
+    validateHdfsBlockWriteRetries(options.blockWriteRetries ?? defaultHdfsBlockWriteRetries);
     const retries = options.completeRetries ?? 5;
     const delay = options.completeRetryDelayMs ?? 400;
     const maximumDelay = options.completeRetryMaxDelayMs ?? 60_000;
@@ -101,7 +110,7 @@ export class HdfsStripedOutputStream {
           if (chunkLength <= 0) throw new IOException('Striped HDFS block group has no remaining capacity');
           const chunk = Buffer.from(bytes.subarray(start + written, start + written + chunkLength));
           const dataUnit = Math.floor(this.#stripeLength / this.#policy.cellSize);
-          await this.#writers![dataUnit]!.write(chunk);
+          await this.useWriter(dataUnit, (writer) => writer.write(chunk));
           this.#stripeBuffer!.set(chunk, this.#stripeLength);
           this.#stripeLength += chunkLength;
           this.#currentGroupBytes += BigInt(chunkLength);
@@ -124,7 +133,7 @@ export class HdfsStripedOutputStream {
     return this.runSerially(async () => {
       this.ensureWritable();
       try {
-        await Promise.all((this.#writers ?? []).flatMap((writer) => writer === undefined ? [] : [writer.flush()]));
+        await Promise.all((this.#writers ?? []).map((_, index) => this.useWriter(index, (writer) => writer.flush())));
       } catch (error) {
         throw await this.captureFailure(error);
       }
@@ -178,40 +187,72 @@ export class HdfsStripedOutputStream {
 
   private async openNextGroup(): Promise<void> {
     if (this.#writers !== undefined) return;
-    const group = await this.#options.addBlock(this.#lastBlock);
+    this.#writers = await openHdfsBlock({
+      retries: this.#options.blockWriteRetries ?? defaultHdfsBlockWriteRetries,
+      excludedNodes: this.#excludedNodes,
+      allocate: (excludedNodes) => this.#options.addBlock(this.#lastBlock, excludedNodes),
+      open: (group) => this.openGroupWriters(group),
+      abandon: async (group) => {
+        await this.#options.abandonBlock(group);
+        this.#currentBlock = undefined;
+      },
+    });
+    this.#stripeBuffer = Buffer.alloc(this.#stripeSize);
+    this.#stripeLength = 0;
+    this.#currentGroupBytes = 0n;
+  }
+
+  private async openGroupWriters(group: HdfsLocatedBlock): Promise<(HdfsDataNodeBlockWriter | undefined)[]> {
     this.#currentBlock = group;
     const expectedOffset = this.#position - this.#currentGroupBytes;
     if (group.fileOffset !== expectedOffset) {
       throw new IOException(`NameNode allocated block group at file offset ${group.fileOffset}; expected ${expectedOffset}`);
     }
+    const { dataUnits, parityUnits } = this.#policy.schema;
     const internalBlocks = expandHdfsStripedBlockGroup(group, this.#policy);
-    if (internalBlocks.length !== this.#policy.schema.dataUnits + this.#policy.schema.parityUnits
-      || internalBlocks.slice(0, this.#policy.schema.dataUnits).some((block) => block === undefined)) {
+    if (internalBlocks.length !== dataUnits + parityUnits
+      || internalBlocks.slice(0, dataUnits).some((block) => block === undefined)) {
       throw new IOException(`NameNode did not allocate every data block in striped group ${group.blockId}`);
     }
-    const availableBlocks = internalBlocks.flatMap((block, index) => block === undefined ? [] : [{ block, index }]);
-    const results = await Promise.allSettled(availableBlocks.map(({ block }) => HdfsDataNodeBlockWriter.connect(block, {
-      ...this.#options.blockWriter,
-      blockSize: this.#options.blockSize,
-    })));
-    const writers: (HdfsDataNodeBlockWriter | undefined)[] = Array.from({ length: internalBlocks.length });
+    const results = await Promise.allSettled(internalBlocks.map(async (block) => block === undefined ? undefined
+      : HdfsDataNodeBlockWriter.connect(block, { ...this.#options.blockWriter, blockSize: this.#options.blockSize })));
+    const writers = results.map((result) => result.status === 'fulfilled' ? result.value : undefined);
     const dataFailures: Error[] = [];
-    for (let resultIndex = 0; resultIndex < results.length; resultIndex += 1) {
-      const result = results[resultIndex]!;
-      const internalBlockIndex = availableBlocks[resultIndex]!.index;
-      if (result.status === 'fulfilled') writers[internalBlockIndex] = result.value;
-      else if (internalBlockIndex < this.#policy.schema.dataUnits) dataFailures.push(asError(result.reason));
+    let unreachableNode: HdfsDataNodeInfo | undefined;
+    for (const [index, result] of results.entries()) {
+      if (result.status === 'fulfilled') continue;
+      if (index < dataUnits) dataFailures.push(asError(result.reason));
+      if (!(result.reason instanceof HdfsPipelineException)) continue;
+      const node = internalBlocks[index]!.locations[0]!;
+      this.#excludedNodes.add(node);
+      if (index < dataUnits) unreachableNode ??= node;
     }
     if (dataFailures.length > 0) {
       for (const writer of writers) writer?.close();
-      throw new IOException(`Could not open every data-cell writer for striped block group ${group.blockId}`, {
-        cause: new AggregateError(dataFailures),
-      });
+      const message = `Could not open every data-cell writer for striped block group ${group.blockId}`;
+      const options = { cause: new AggregateError(dataFailures) };
+      if (unreachableNode === undefined) throw new IOException(message, options);
+      throw new HdfsPipelineException(message, group.locations.indexOf(unreachableNode), options);
     }
-    this.#writers = writers;
-    this.#stripeBuffer = Buffer.alloc(this.#stripeSize);
-    this.#stripeLength = 0;
-    this.#currentGroupBytes = 0n;
+    return writers;
+  }
+
+  /** Runs an operation on one internal block. Parity makes up for DataNodes that fail while the group is written. */
+  private async useWriter(index: number, operation: (writer: HdfsDataNodeBlockWriter) => Promise<unknown>): Promise<void> {
+    const writer = this.#writers?.[index];
+    if (writer === undefined) return;
+    try {
+      await operation(writer);
+    } catch (error) {
+      if (!(error instanceof HdfsPipelineException) && index < this.#policy.schema.dataUnits) throw error;
+      writer.close();
+      if (this.#writers === undefined) return;
+      this.#writers[index] = undefined;
+      const remaining = this.#writers.filter((value) => value !== undefined).length;
+      if (remaining < this.#policy.schema.dataUnits) {
+        throw new IOException(`Too many DataNodes failed in striped block group ${this.#currentBlock?.blockId}`, { cause: error });
+      }
+    }
   }
 
   private async encodeCurrentStripe(): Promise<void> {
@@ -223,50 +264,28 @@ export class HdfsStripedOutputStream {
     });
     const encoded = encodeHdfsErasureCodingStripe(this.#policy, dataCells);
     for (let parityIndex = 0; parityIndex < encoded.parityShards.length; parityIndex += 1) {
-      const internalBlockIndex = this.#policy.schema.dataUnits + parityIndex;
-      const writer = this.#writers![internalBlockIndex];
-      if (writer === undefined) continue;
-      try {
-        await writer.write(encoded.parityShards[parityIndex]!);
-      } catch {
-        writer.close();
-        this.#writers![internalBlockIndex] = undefined;
-      }
+      await this.useWriter(this.#policy.schema.dataUnits + parityIndex, (writer) => (
+        writer.write(encoded.parityShards[parityIndex]!)
+      ));
     }
     this.#stripeLength = 0;
   }
 
   private async finishCurrentGroup(): Promise<void> {
     if (this.#writers === undefined || this.#currentBlock === undefined) return;
-    const writers = this.#writers;
-    try {
-      const finishResults = await Promise.allSettled(writers.map((writer) => (
-        writer === undefined ? Promise.resolve() : writer.finish()
-      )));
-      const dataFailures = finishResults.flatMap((result, index) => (
-        index < this.#policy.schema.dataUnits && result.status === 'rejected' ? [asError(result.reason)] : []
-      ));
-      if (dataFailures.length > 0) {
-        throw new IOException(`Could not finalize every data block in striped group ${this.#currentBlock.blockId}`, {
-          cause: new AggregateError(dataFailures),
-        });
-      }
-      for (let index = this.#policy.schema.dataUnits; index < finishResults.length; index += 1) {
-        if (finishResults[index]!.status === 'rejected') {
-          writers[index]?.close();
-          writers[index] = undefined;
-        }
-      }
-      this.#lastBlock = { ...this.#currentBlock, numBytes: this.#currentGroupBytes };
-      this.#writers = undefined;
-      this.#stripeBuffer = undefined;
-      this.#currentBlock = undefined;
-      this.#currentGroupBytes = 0n;
-      this.#stripeLength = 0;
-    } catch (error) {
-      for (const writer of writers) writer?.close();
-      throw error;
+    const results = await Promise.allSettled(this.#writers.map((_, index) => this.useWriter(index, (writer) => writer.finish())));
+    const failures = results.flatMap((result) => result.status === 'rejected' ? [asError(result.reason)] : []);
+    if (failures.length > 0) {
+      throw new IOException(`Could not finalize every data block in striped group ${this.#currentBlock.blockId}`, {
+        cause: new AggregateError(failures),
+      });
     }
+    this.#lastBlock = { ...this.#currentBlock, numBytes: this.#currentGroupBytes };
+    this.#writers = undefined;
+    this.#stripeBuffer = undefined;
+    this.#currentBlock = undefined;
+    this.#currentGroupBytes = 0n;
+    this.#stripeLength = 0;
   }
 
   private ensureWritable(): void {
@@ -298,6 +317,7 @@ export class HdfsStripedOutputStream {
         cause: new AggregateError([this.#failure, asError(completionError)]),
       });
     }
+    this.#options.releaseLease?.();
     return this.#failure;
   }
 

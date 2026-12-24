@@ -9,6 +9,7 @@ import {
   HadoopKerberosSaslClient, HadoopRpcUnwrappedFrames, parseHadoopRpcQop, splitHadoopKerberosPrincipal,
   type HadoopRpcKerberosClientOptions, type HadoopRpcQop,
 } from './kerberos-sasl.js';
+import { RpcInputBuffer } from './rpc-input-buffer.js';
 import { HadoopDigestRpcSecurityLayer, type HadoopRpcSecurityLayer } from './rpc-security-layer.js';
 import {
   continueDigestMd5Client,
@@ -129,7 +130,7 @@ export class HadoopRpcClient {
   readonly #pingEnabled: boolean;
   readonly #pingIntervalMs: number;
   readonly #pending = new Map<number, PendingCall>();
-  #incoming = Buffer.alloc(0);
+  readonly #incoming = new RpcInputBuffer();
   #nextCallId = 0;
   #effectiveUser: string | undefined;
   #contextSent = false;
@@ -387,23 +388,20 @@ export class HadoopRpcClient {
   async #onData(chunk: Buffer): Promise<void> {
     if (this.#closed) return;
     this.#lastActivityAtMs = performance.now();
-    const data = this.#incoming.byteLength === 0 ? Buffer.from(chunk) : Buffer.concat([this.#incoming, chunk]);
-    let offset = 0;
+    this.#incoming.push(chunk);
     try {
-      while (data.byteLength - offset >= 4) {
-        const length = data.readInt32BE(offset);
+      for (let length = this.#incoming.peekInt32(); length !== undefined; length = this.#incoming.peekInt32()) {
         if (length === -1) throw new IOException('Hadoop server sent a legacy pre-v9 error response');
         if (length <= 0) throw new IOException(`Hadoop RPC response has invalid length: ${length}`);
         if (this.#maximumResponseLength > 0 && length > this.#maximumResponseLength) {
           throw new IOException(`Hadoop RPC response length ${length} exceeds limit ${this.#maximumResponseLength}`);
         }
         const frameLength = length + 4;
-        if (data.byteLength - offset < frameLength) break;
+        if (this.#incoming.length < frameLength) break;
         const maximumFrameLength = this.#maximumResponseLength === 0
           ? 0x7fffffff
           : this.#maximumResponseLength;
-        const response = decodeRpcResponseFrame(data.subarray(offset, offset + frameLength), maximumFrameLength);
-        offset += frameLength;
+        const response = decodeRpcResponseFrame(this.#incoming.read(frameLength), maximumFrameLength);
         if (this.#securityLayer !== undefined) {
           if (response.header.callId !== SASL_CALL_ID || response.header.status !== RpcStatusProto.SUCCESS) {
             throw new IOException('Hadoop RPC requires a protected SASL response');
@@ -422,8 +420,7 @@ export class HadoopRpcClient {
         } else this.#handleResponse(response.header, response.payload);
         if (this.#closed) return;
       }
-      this.#incoming = Buffer.from(data.subarray(offset));
-      if (this.#maximumResponseLength > 0 && this.#incoming.byteLength > this.#maximumResponseLength + 3) {
+      if (this.#maximumResponseLength > 0 && this.#incoming.length > this.#maximumResponseLength + 3) {
         throw new IOException('Buffered Hadoop RPC response exceeds the configured maximum');
       }
     } catch (error) {

@@ -1,7 +1,7 @@
 import type { Writable } from 'node:stream';
 import { Configuration } from '../common/config/configuration.js';
 import {
-  FileNotFoundException, FileStatus, FileSystem, FsPermission, GlobPattern, HadoopIOException, HadoopUri,
+  expandGlobPattern, FileNotFoundException, FileStatus, FileSystem, FsPermission, GlobPattern, HadoopIOException, HadoopUri,
   Path, unescapeGlobPattern,
 } from '../common/fs/index.js';
 import '../hdfs/client/hdfs-file-system.js';
@@ -21,6 +21,11 @@ export interface ShellLocation {
 }
 
 export { ShellUsageError } from '../error-definitions.js';
+
+/** Reports whether an argument asks for command help. */
+export function isHelpOption(argument: string | undefined): boolean {
+  return argument === '-help' || argument === '--help' || argument === '-h';
+}
 
 export class FileSystemPool {
   readonly #filesystems = new Map<string, FileSystem>();
@@ -53,6 +58,19 @@ export class FileSystemPool {
   async expand(value: string, local = false): Promise<ShellPath[]> {
     const location = this.location(value, local);
     const uri = location.path.toUri();
+    const alternatives = expandGlobPattern(uri.path);
+    if (alternatives[0] !== uri.path) {
+      const matches: ShellPath[] = [];
+      for (const alternative of alternatives) {
+        try {
+          matches.push(...await this.expand(new Path(new HadoopUri(uri.scheme, uri.authority, alternative)).toString(), local));
+        } catch (error) {
+          if (!(error instanceof FileNotFoundException)) throw error;
+        }
+      }
+      if (matches.length === 0) throw new FileNotFoundException('No matches for ' + value);
+      return matches.sort((a, b) => a.path.compareTo(b.path));
+    }
     const parts = uri.path.split('/').filter(Boolean);
     const patterns = parts.map((part) => new GlobPattern(part));
     const firstWildcard = patterns.findIndex((pattern) => pattern.hasWildcard);

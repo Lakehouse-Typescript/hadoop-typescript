@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { HdfsConfiguration } from '../src/common/config/index.js';
 import { XAttrNamespace, XAttrSetFlag, parseAclSpec } from '../src/common/fs/index.js';
 import { HdfsNamespace } from '../src/hdfs/server/namespace.js';
 import { HDFS_STORAGE_POLICY_XATTR_NAME } from '../src/hdfs/protocol/storage-policy.js';
@@ -144,7 +145,26 @@ it('migrates legacy inode IDs in live entries and snapshot history', async () =>
     if (snapshot.followingOpenFiles) snapshot.followingOpenFiles = snapshot.followingOpenFiles.map(oldId);
   }
   const ns = await restore(legacy);
-  expect((await ns.get('/data/file', user)).fileId).toBe(BigInt(entry(checkpoint, '/data/file').fileId));
-  expect((await ns.get('/data/.snapshot/before/file', user)).fileId).toBe(BigInt(entry(checkpoint, '/data/file').fileId));
+  expect((await ns.getStatus('/data/file', user, true)).fileId).toBe(BigInt(entry(checkpoint, '/data/file').fileId));
+  expect((await ns.getStatus('/data/.snapshot/before/file', user, true)).fileId).toBe(BigInt(entry(checkpoint, '/data/file').fileId));
   expect(await ns.mkdirs('/data/new', directory, user)).toBe(true);
 });
+
+it('takes checkpoints less often the larger the namespace is, up to a limit', async () => {
+  const countCheckpoints = async (directories, settings = {}) => {
+    const path = await mkdtemp(join(root, 'interval-'));
+    const configuration = new HdfsConfiguration();
+    for (const [name, value] of Object.entries(settings)) configuration.set(name, value);
+    const ns = new HdfsNamespace(path, { configuration });
+    await ns.initialize();
+    const checkpoints = new Set();
+    for (let index = 0; index < directories; index += 1) {
+      await ns.mkdirs(`/d${index % 50}/e${index}`, directory, user);
+      if (index % 10 === 9) checkpoints.add(JSON.parse(await readFile(join(path, 'namespace.snapshot.json'), 'utf8')).transactionId);
+    }
+    return checkpoints.size - 1;
+  };
+  // The second checkpoint follows about 1,000 transactions after the first, when there are about 2,000 entries.
+  expect(await countCheckpoints(1_800)).toBe(1);
+  expect(await countCheckpoints(100, { 'dfs.namenode.checkpoint.txns': '20' })).toBeGreaterThanOrEqual(5);
+}, 30_000);

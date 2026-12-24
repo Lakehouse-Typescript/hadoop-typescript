@@ -1,7 +1,6 @@
 import { Configuration } from '../config/configuration.js';
-import { IOException } from './errors.js';
+import { IOException, UTFDataFormatException } from './errors.js';
 import { encodeDelimitedMessage } from './protobuf.js';
-import { WritableUtils } from './writable-utils.js';
 import { DEFAULT_WRITABLE_CLASS_REGISTRY } from './writable-collections.js';
 import { WritableClassRegistry } from './writable-class-registry.js';
 import { WritableFactories } from './writable-factories.js';
@@ -333,20 +332,20 @@ function writeObject(
 ): void {
   if (instance === undefined) throw new IOException('ObjectWritable does not support undefined values');
   if (instance === null) {
-    WritableUtils.writeString(output, writableInterfaceClassName);
-    WritableUtils.writeString(output, nullInstanceClassName);
-    WritableUtils.writeString(output, declaredType.className);
+    writeUtf8(output, writableInterfaceClassName);
+    writeUtf8(output, nullInstanceClassName);
+    writeUtf8(output, declaredType.className);
     return;
   }
 
-  WritableUtils.writeString(output, declaredType.className);
+  writeUtf8(output, declaredType.className);
   switch (declaredType.kind) {
     case 'primitive':
       writePrimitive(output, instance, declaredType.className);
       return;
     case 'string':
       if (typeof instance !== 'string') throw new IOException('ObjectWritable java.lang.String value must be a string');
-      WritableUtils.writeString(output, instance);
+      writeUtf8(output, instance);
       return;
     case 'array': {
       const values = arrayValues(instance);
@@ -370,12 +369,12 @@ function writeObject(
       if (actualClassName === undefined) {
         throw new IOException(`Writable ${instance.constructor.name} has no Hadoop class name registration`);
       }
-      WritableUtils.writeString(output, actualClassName);
+      writeUtf8(output, actualClassName);
       instance.write(output);
       return;
     }
     case 'enum':
-      WritableUtils.writeString(output, declaredType.encode(instance));
+      writeUtf8(output, declaredType.encode(instance));
       return;
     case 'protobuf':
       output.write(encodeDelimitedMessage(declaredType.encode(instance)));
@@ -383,14 +382,62 @@ function writeObject(
   }
 }
 
+/**
+ * Writes the two-byte-length string format of Java's deprecated UTF8 class, which encodes each UTF-16 unit separately.
+ * Java cuts off strings over 21,845 characters; this writes all that fits in the format and rejects longer ones.
+ */
+function writeUtf8(output: DataOutput, value: string): void {
+  const bytes = Buffer.allocUnsafe(value.length * 3);
+  let length = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const unit = value.charCodeAt(index);
+    if (unit <= 0x7f) {
+      bytes[length++] = unit;
+    } else {
+      if (unit <= 0x7ff) {
+        bytes[length++] = 0xc0 | (unit >> 6);
+      } else {
+        bytes[length++] = 0xe0 | (unit >> 12);
+        bytes[length++] = 0x80 | ((unit >> 6) & 0x3f);
+      }
+      bytes[length++] = 0x80 | (unit & 0x3f);
+    }
+  }
+  if (length > 0xffff) throw new IOException(`ObjectWritable string is too long: ${length} bytes`);
+  output.writeShort(length);
+  output.write(bytes.subarray(0, length));
+}
+
+function readUtf8(input: DataInput): string {
+  const bytes = Buffer.alloc(input.readUnsignedShort());
+  input.readFully(bytes);
+  const units: string[] = [];
+  let offset = 0;
+  while (offset < bytes.length) {
+    const first = bytes[offset]!;
+    const size = first < 0x80 ? 1 : first >> 5 === 0b110 ? 2 : first >> 4 === 0b1110 ? 3 : first >> 3 === 0b11110 ? 4 : 0;
+    if (size === 0 || offset + size > bytes.length) throw new UTFDataFormatException(`Invalid ObjectWritable string at byte ${offset}`);
+    let code = size === 1 ? first : first & (0x7f >> size);
+    for (let index = 1; index < size; index += 1) {
+      const next = bytes[offset + index]!;
+      if ((next & 0xc0) !== 0x80) throw new UTFDataFormatException(`Invalid ObjectWritable string at byte ${offset + index}`);
+      code = (code << 6) | (next & 0x3f);
+    }
+    if (code > 0x10ffff) throw new UTFDataFormatException(`Invalid ObjectWritable string at byte ${offset}`);
+    units.push(String.fromCodePoint(code));
+    offset += size;
+  }
+  return units.join('');
+}
+
 function decodeObject(input: DataInput, environment: ObjectWritableEnvironment): DecodedObjectWritable {
-  const className = WritableUtils.readString(input);
+  const className = readUtf8(input);
   const declaredType = resolveType(className, environment);
   switch (declaredType.kind) {
     case 'primitive':
       return { value: readPrimitive(input, declaredType.className), declaredType };
     case 'string':
-      return { value: WritableUtils.readString(input), declaredType };
+      return { value: readUtf8(input), declaredType };
     case 'array': {
       const length = input.readInt();
       if (length < 0) throw new IOException(`Invalid ObjectWritable array length: ${length}`);
@@ -407,9 +454,9 @@ function decodeObject(input: DataInput, environment: ObjectWritableEnvironment):
       return { value: values, declaredType };
     }
     case 'writable': {
-      const actualClassName = WritableUtils.readString(input);
+      const actualClassName = readUtf8(input);
       if (actualClassName === nullInstanceClassName) {
-        const nullTypeName = WritableUtils.readString(input);
+        const nullTypeName = readUtf8(input);
         return { value: null, declaredType: resolveType(nullTypeName, environment) };
       }
       const valueClass = environment.writableClassRegistry.getClass(actualClassName);
@@ -420,7 +467,7 @@ function decodeObject(input: DataInput, environment: ObjectWritableEnvironment):
       return { value, declaredType };
     }
     case 'enum':
-      return { value: declaredType.decode(WritableUtils.readString(input)), declaredType };
+      return { value: declaredType.decode(readUtf8(input)), declaredType };
     case 'protobuf':
       return { value: declaredType.decode(readDelimitedMessage(input)), declaredType };
   }

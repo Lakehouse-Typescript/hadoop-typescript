@@ -78,11 +78,11 @@ it('forwards HDFS metadata, snapshots, concat and trash through a mount', async 
     await fs.unsetErasureCodingPolicy(path('/mount'));
     await fs.mkdirs(path('/mount/.Trash/' + user));
     await fs.mkdirs(path('/mount/.Trash/other'));
-    expect((await fs.getTrashRoot(path('/mount/renamed'))).toString()).toBe('viewfs:///mount/.Trash/' + user);
+    expect((await fs.getTrashRoot(path('/mount/renamed'))).toString()).toBe('viewfs:/mount/.Trash/' + user);
     expect((await fs.getTrashRoots(false)).map(status => status.getPath().getName())).toContain(user);
     expect((await fs.getTrashRoots(true)).map(status => status.getPath().getName())).toContain('other');
     await fs.mkdirs(path('/home/.Trash'));
-    expect((await fs.getTrashRoot(path('/home/file'))).toString()).toBe('viewfs:///home/.Trash');
+    expect((await fs.getTrashRoot(path('/home/file'))).toString()).toBe('viewfs:/home/.Trash');
     expect((await fs.getLinkTarget(path('/mount'))).toString()).toContain('/data');
   } finally {
     await fs?.close();

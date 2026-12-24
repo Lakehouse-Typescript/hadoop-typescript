@@ -35,7 +35,7 @@ it('reports unreadable and mismatched checkpoint markers and restores a valid ch
     await writeFile(marker, originalMarker);
     const restored = new HdfsNamespace(root);
     await restored.initialize();
-    expect((await restored.get('/saved', user)).directory).toBe(true);
+    expect((await restored.getStatus('/saved', user, true)).directory).toBe(true);
     const configuration = new HdfsConfiguration();
     configuration.set('dfs.namenode.ec.system.default.policy', 'unknown');
     await expect(new HdfsNamespace(root, { configuration }).initialize()).rejects.toThrow(/Unknown default HDFS erasure coding policy/);

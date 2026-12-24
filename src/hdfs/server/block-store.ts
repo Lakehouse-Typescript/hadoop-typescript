@@ -41,6 +41,8 @@ interface BlockRecord {
   originalState?: HdfsDataNodeReplicaState;
   pendingRecoveryLength?: bigint;
   pendingRecoveryChecksum?: number;
+  /** Bytes of an open replica that readers may see. Unknown after a restart, when the replica awaits recovery. */
+  acknowledgedLength?: bigint;
 }
 
 interface BlockManifest {
@@ -231,6 +233,7 @@ export class HdfsDataNodeBlockStore {
       dataPath,
       ...block,
       numBytes: 0n,
+      acknowledgedLength: 0n,
       checksum,
       state: HdfsDataNodeReplicaState.RBW,
     };
@@ -279,32 +282,126 @@ export class HdfsDataNodeBlockStore {
       || this.#replicaRecoveryOperations.has(key)) {
       throw new IOException(`HDFS block ${block.blockId} is not available for append`);
     }
-    this.#openingWrites.add(key);
+    return this.reopenReplica(record, generationStamp, expectedLength, checksum, block.generationStamp);
+  }
+
+  /** Retries an append on a replica that an earlier attempt may already have opened. */
+  async recoverAppend(
+    block: HdfsDataNodeBlockId,
+    generationStamp: bigint,
+    expectedLength: bigint,
+    checksum: DataChecksum,
+  ): Promise<HdfsDataNodeBlockWriteSession> {
+    const record = await this.getReplicaForPipelineRecovery(block, generationStamp, checksum);
+    this.requirePipelineLength(record, expectedLength);
+    return this.reopenReplica(record, generationStamp, expectedLength, checksum,
+      record.state === HdfsDataNodeReplicaState.FINALIZED ? record.generationStamp : undefined);
+  }
+
+  /** Reopens a partly written replica for a rebuilt pipeline, without the bytes the old pipeline did not acknowledge. */
+  async recoverWrite(
+    block: HdfsDataNodeBlockId,
+    generationStamp: bigint,
+    minimumLength: bigint,
+    maximumLength: bigint,
+    checksum: DataChecksum,
+  ): Promise<HdfsDataNodeBlockWriteSession> {
+    const record = await this.getReplicaForPipelineRecovery(block, generationStamp, checksum);
+    const length = record.acknowledgedLength;
+    if (record.state !== HdfsDataNodeReplicaState.RBW || length === undefined) {
+      throw new IOException(`HDFS block ${block.blockId} is not being written on this DataNode`);
+    }
+    if (length < minimumLength || record.numBytes > maximumLength) {
+      throw new IOException(`HDFS block ${block.blockId} has ${length} acknowledged of ${record.numBytes} bytes; `
+        + `pipeline recovery needs ${minimumLength} to ${maximumLength}`);
+    }
+    return this.reopenReplica(record, generationStamp, length, checksum);
+  }
+
+  /** Finalizes a completely written replica whose pipeline failed while it was being closed. */
+  async recoverClose(block: HdfsDataNodeBlockId, generationStamp: bigint, expectedLength: bigint): Promise<HdfsStoredBlock> {
+    const record = await this.getReplicaForPipelineRecovery(block, generationStamp);
+    this.requirePipelineLength(record, expectedLength);
+    this.#openingWrites.add(record.key);
+    try {
+      const recovered: BlockRecord = { ...record, generationStamp, state: HdfsDataNodeReplicaState.FINALIZED };
+      await this.persistManifest(recovered);
+      await syncDirectory(this.#directory);
+      replaceReplicaRecord(record, recovered);
+      return this.toStoredBlock(record);
+    } finally {
+      this.#openingWrites.delete(record.key);
+    }
+  }
+
+  private async getReplicaForPipelineRecovery(
+    block: HdfsDataNodeBlockId, generationStamp: bigint, checksum?: DataChecksum,
+  ): Promise<BlockRecord> {
+    await this.initialize();
+    validateBlockId(block);
+    const key = createBlockKey(block.blockPoolId, block.blockId);
+    const record = this.#blocks.get(key);
+    if (record === undefined || (record.state !== HdfsDataNodeReplicaState.FINALIZED
+      && (record.state !== HdfsDataNodeReplicaState.RBW || record.acknowledgedLength === undefined))
+      || record.generationStamp < block.generationStamp || record.generationStamp > generationStamp
+      || (checksum !== undefined && (record.checksum.getChecksumType() !== checksum.getChecksumType()
+        || record.checksum.getBytesPerChecksum() !== checksum.getBytesPerChecksum()))
+      || this.#activeWrites.has(key) || this.#openingWrites.has(key) || this.#replicaRecoveryOperations.has(key)) {
+      throw new IOException(`HDFS block ${block.blockId} is not available for pipeline recovery`);
+    }
+    return record;
+  }
+
+  private requirePipelineLength(record: BlockRecord, expectedLength: bigint): void {
+    if (record.numBytes !== expectedLength || (record.state === HdfsDataNodeReplicaState.RBW
+      && record.acknowledgedLength !== expectedLength)) {
+      throw new IOException(`HDFS block ${record.blockId} has ${record.numBytes} bytes; pipeline recovery needs ${expectedLength}`);
+    }
+  }
+
+  private async reopenReplica(
+    record: BlockRecord, generationStamp: bigint, length: bigint, checksum: DataChecksum, finalizedGenerationStamp?: bigint,
+  ): Promise<HdfsDataNodeBlockWriteSession> {
+    this.#openingWrites.add(record.key);
+    const previous = { ...record };
+    const metadataPath = getBlockMetadataPath(record.dataPath);
     let file: FileHandle | undefined;
     let metadata: FileHandle | undefined;
-    const previousChecksum = record.checksum;
+    let truncating = false;
     try {
       file = await open(record.dataPath, 'r+');
-      metadata = await open(getBlockMetadataPath(record.dataPath), 'r+');
+      metadata = await open(metadataPath, 'r+');
       await readBlockMetadataHeader(metadata, checksum);
+      if (length < previous.numBytes) {
+        // Rejects a corrupt last chunk before its checksum is computed again for the shorter length.
+        await getVisibleBlockChecksum(file, metadata, checksum, length, previous.numBytes);
+      }
       record.generationStamp = generationStamp;
       record.checksum = checksum;
       record.state = HdfsDataNodeReplicaState.RBW;
+      record.numBytes = length;
+      record.acknowledgedLength = length;
       await this.persistManifest(record);
+      if (length < previous.numBytes) {
+        truncating = true;
+        await trimBlockMetadata(file, metadataPath, checksum, length);
+        await file.truncate(Number(length));
+        await file.sync();
+      }
       const session = new HdfsDataNodeBlockWriteSession(
-        this, { ...block, generationStamp }, checksum, key, file, metadata, this.#maximumBlockLength, expectedLength, true,
+        this, { blockPoolId: record.blockPoolId, blockId: record.blockId, generationStamp }, checksum, record.key,
+        file, metadata, this.#maximumBlockLength, length, true, finalizedGenerationStamp,
       );
-      this.#activeWrites.set(key, session);
+      this.#activeWrites.set(record.key, session);
       return session;
     } catch (error) {
-      record.generationStamp = block.generationStamp;
-      record.checksum = previousChecksum;
-      record.state = HdfsDataNodeReplicaState.FINALIZED;
+      if (truncating) delete record.acknowledgedLength;
+      else replaceReplicaRecord(record, previous);
       await metadata?.close().catch(() => undefined);
       await file?.close().catch(() => undefined);
       throw error;
     } finally {
-      this.#openingWrites.delete(key);
+      this.#openingWrites.delete(record.key);
     }
   }
 
@@ -318,28 +415,36 @@ export class HdfsDataNodeBlockStore {
     const key = createBlockKey(blockPoolId, blockId);
     const record = this.#blocks.get(key);
     if (record === undefined) throw new IOException(`HDFS block ${blockId} is not stored on this DataNode`);
-    if (record.generationStamp !== generationStamp) {
+    // An append or a pipeline recovery raises the stamp while readers still hold the older one.
+    if (record.generationStamp < generationStamp
+      || (visibleLength === undefined && record.generationStamp !== generationStamp)) {
       throw new IOException(`HDFS block ${blockId} has generation stamp ${record.generationStamp}, requested ${generationStamp}`);
     }
-    if (record.state !== HdfsDataNodeReplicaState.FINALIZED
-      && !(visibleLength !== undefined && record.state === HdfsDataNodeReplicaState.RBW && this.#activeWrites.has(key))) {
+    if (record.state !== HdfsDataNodeReplicaState.FINALIZED && !(visibleLength !== undefined
+      && record.state === HdfsDataNodeReplicaState.RBW && record.acknowledgedLength !== undefined)) {
       throw new IOException(`HDFS block ${blockId} is not finalized on this DataNode`);
     }
     if (visibleLength !== undefined && (visibleLength < 0n || visibleLength > record.numBytes)) {
       throw new IOException(`HDFS block ${blockId} has ${record.numBytes} bytes, requested ${visibleLength}`);
     }
+    const opened = { ...record };
     const file = await open(record.dataPath, 'r');
     try {
       const metadata = await open(getBlockMetadataPath(record.dataPath), 'r');
       try {
         await readBlockMetadataHeader(metadata, record.checksum);
+        const numBytes = visibleLength ?? opened.numBytes;
         const session = this.#activeWrites.get(key);
-        const visibleLastChecksum = visibleLength === undefined ? undefined
-          : session !== undefined ? await session.getVisibleChecksum(visibleLength, file, metadata)
-            : visibleLength < record.numBytes
-              ? await getVisibleBlockChecksum(file, metadata, record.checksum, visibleLength, record.numBytes) : undefined;
+        let visibleLastChecksum = session !== undefined ? await session.getVisibleChecksum(numBytes, file, metadata)
+          : numBytes < opened.numBytes
+            ? await getVisibleBlockChecksum(file, metadata, opened.checksum, numBytes, opened.numBytes)
+            : await readLastChecksum(metadata, opened.checksum, numBytes);
+        const newSession = this.#activeWrites.get(key);
+        if (newSession !== undefined && newSession !== session) {
+          visibleLastChecksum = await newSession.getVisibleChecksum(numBytes, file, metadata);
+        }
         return {
-          ...record, numBytes: visibleLength ?? record.numBytes, file, metadata,
+          ...this.toStoredBlock(opened), numBytes, file, metadata,
           ...(visibleLastChecksum === undefined ? {} : { visibleLastChecksum }),
         };
       } catch (error) {
@@ -360,11 +465,9 @@ export class HdfsDataNodeBlockStore {
     if (record.generationStamp < generationStamp) {
       throw new IOException(`HDFS block ${blockId} has an older generation stamp than requested`);
     }
-    if (record.state === HdfsDataNodeReplicaState.FINALIZED
-      || (record.state === HdfsDataNodeReplicaState.RBW && this.#activeWrites.has(key))
-      || (record.state === HdfsDataNodeReplicaState.RUR
-        && record.originalState === HdfsDataNodeReplicaState.FINALIZED)) return record.numBytes;
-    return -1n;
+    const state = record.state === HdfsDataNodeReplicaState.RUR ? record.originalState : record.state;
+    if (state === HdfsDataNodeReplicaState.FINALIZED) return record.numBytes;
+    return state === HdfsDataNodeReplicaState.RBW ? record.acknowledgedLength ?? -1n : -1n;
   }
 
   async getBlock(blockPoolId: string, blockId: bigint): Promise<HdfsStoredBlock | undefined> {
@@ -387,13 +490,12 @@ export class HdfsDataNodeBlockStore {
     readonly remaining: bigint;
   }> {
     await this.initialize();
-    const [filesystem, blocks] = await Promise.all([
-      statfs(this.#directory, { bigint: true }),
-      this.listBlocks(blockPoolId),
-    ]);
+    const filesystem = await statfs(this.#directory, { bigint: true });
+    let dfsUsed = 0n;
+    for (const record of this.#blocks.values()) if (record.blockPoolId === blockPoolId) dfsUsed += record.numBytes;
     return {
       capacity: filesystem.blocks * filesystem.bsize,
-      dfsUsed: blocks.reduce((used, block) => used + block.numBytes, 0n),
+      dfsUsed,
       remaining: filesystem.bavail * filesystem.bsize,
     };
   }
@@ -443,6 +545,7 @@ export class HdfsDataNodeBlockStore {
       delete record.originalState;
       await this.persistManifest(record);
       await syncDirectory(this.#directory);
+      delete record.acknowledgedLength;
       this.#activeWrites.delete(key);
       return this.toStoredBlock(record);
     } catch (error) {
@@ -466,6 +569,26 @@ export class HdfsDataNodeBlockStore {
     } catch (error) {
       record.numBytes = previousLength;
       throw error;
+    }
+  }
+
+  acknowledgeWrite(key: string, length: bigint): void {
+    const record = this.#blocks.get(key);
+    if (record?.acknowledgedLength === undefined) return;
+    if (length > record.acknowledgedLength) record.acknowledgedLength = length;
+  }
+
+  /** Puts back the finalized replica of an append that ended before any data arrived. */
+  async cancelAppend(key: string, handle: FileHandle, generationStamp: bigint): Promise<void> {
+    await handle.close().catch(() => undefined);
+    const record = this.#blocks.get(key);
+    try {
+      if (record === undefined || record.state !== HdfsDataNodeReplicaState.RBW) return;
+      const restored: BlockRecord = { ...record, generationStamp, state: HdfsDataNodeReplicaState.FINALIZED };
+      await this.persistManifest(restored);
+      replaceReplicaRecord(record, restored);
+    } finally {
+      this.#activeWrites.delete(key);
     }
   }
 
@@ -952,7 +1075,9 @@ export class HdfsDataNodeBlockWriteSession {
   readonly #metadata: FileHandle;
   readonly #maximumBlockLength: bigint;
   #numBytes: bigint;
+  readonly #initialLength: bigint;
   readonly #preserveExisting: boolean;
+  readonly #finalizedGenerationStamp: bigint | undefined;
   #closed = false;
   #finalized = false;
   #operations: Promise<void> = Promise.resolve();
@@ -967,6 +1092,7 @@ export class HdfsDataNodeBlockWriteSession {
     maximumBlockLength: bigint,
     initialLength = 0n,
     preserveExisting = false,
+    finalizedGenerationStamp?: bigint,
   ) {
     this.#store = store;
     this.#block = block;
@@ -976,15 +1102,25 @@ export class HdfsDataNodeBlockWriteSession {
     this.#metadata = metadata;
     this.#maximumBlockLength = maximumBlockLength;
     this.#numBytes = initialLength;
+    this.#initialLength = initialLength;
     this.#preserveExisting = preserveExisting;
+    this.#finalizedGenerationStamp = finalizedGenerationStamp;
   }
 
   get numBytes(): bigint {
     return this.#numBytes;
   }
 
-  write(data: Uint8Array, offset: bigint, sync: boolean): Promise<void> {
-    return this.runSerially(() => this.writeInternal(data, offset, sync));
+  /** Stores a packet. Pass acknowledged as false while DataNodes further down the pipeline still have to confirm it. */
+  write(data: Uint8Array, offset: bigint, sync: boolean, acknowledged = true): Promise<void> {
+    return this.runSerially(async () => {
+      await this.writeInternal(data, offset, sync);
+      if (acknowledged) this.acknowledge(offset + BigInt(data.byteLength));
+    });
+  }
+
+  acknowledge(length: bigint): void {
+    this.#store.acknowledgeWrite(this.#key, length);
   }
 
   getVisibleChecksum(length: bigint, data: FileHandle, metadata: FileHandle): Promise<Buffer | undefined> {
@@ -1083,6 +1219,12 @@ export class HdfsDataNodeBlockWriteSession {
 
   private async abortInternal(): Promise<void> {
     if (this.#closed) return;
+    if (this.#finalizedGenerationStamp !== undefined && this.#numBytes === this.#initialLength) {
+      this.#closed = true;
+      await this.#metadata.close().catch(() => undefined);
+      await this.#store.cancelAppend(this.#key, this.#file, this.#finalizedGenerationStamp);
+      return;
+    }
     if (this.#preserveExisting) {
       await this.suspendInternal();
       return;
@@ -1209,6 +1351,16 @@ function replaceReplicaRecord(record: BlockRecord, updated: BlockRecord): void {
   if (updated.originalState === undefined) delete record.originalState;
   if (updated.pendingRecoveryLength === undefined) delete record.pendingRecoveryLength;
   if (updated.pendingRecoveryChecksum === undefined) delete record.pendingRecoveryChecksum;
+  if (updated.acknowledgedLength === undefined || updated.state === HdfsDataNodeReplicaState.FINALIZED) {
+    delete record.acknowledgedLength;
+  }
+}
+
+/** Reads the stored checksum of a partial last chunk, which a later append would replace. */
+async function readLastChecksum(metadata: FileHandle, checksum: DataChecksum, length: bigint): Promise<Buffer | undefined> {
+  const remainder = length % BigInt(checksum.getBytesPerChecksum());
+  if (remainder === 0n || checksum.getChecksumType() === ChecksumType.NULL) return undefined;
+  return readBlockChecksums(metadata, checksum, length - remainder, Number(remainder));
 }
 
 function isFileNotFound(error: unknown): boolean {

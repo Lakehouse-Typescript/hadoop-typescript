@@ -37,9 +37,13 @@ export class HadoopGroups {
     this.#negativeCacheTtlMs = secondsToMilliseconds(
       configuration.getInt('hadoop.security.groups.negative-cache.secs', 30),
     );
-    this.#shellCommandTimeoutMs = parseShellCommandTimeout(
-      configuration.getTrimmed('hadoop.security.groups.shell.command.timeout', '0s'),
+    this.#shellCommandTimeoutMs = Number(
+      configuration.getTimeDuration('hadoop.security.groups.shell.command.timeout', 0n, 's', 'ms'),
     );
+    if (!Number.isSafeInteger(this.#shellCommandTimeoutMs) || this.#shellCommandTimeoutMs < 0) {
+      throw new IOException('Invalid Hadoop group shell command timeout: '
+        + configuration.get('hadoop.security.groups.shell.command.timeout'));
+    }
   }
 
   getGroups(user: string): Promise<readonly string[]> {
@@ -90,14 +94,22 @@ export class HadoopGroups {
     try {
       const { stdout } = await execFileAsync('id', ['-Gn', user], {
         encoding: 'utf8',
+        env: { ...process.env, LC_ALL: 'C' },
         maxBuffer: 1024 * 1024,
         timeout: this.#shellCommandTimeoutMs,
       });
       return normalizeGroups(stdout.split(/\s+/), user);
     } catch (error) {
+      if (isUnknownUser(error)) return Object.freeze([]);
       throw new IOException(`Could not resolve Hadoop groups for user ${user}`, { cause: error });
     }
   }
+}
+
+/** Tells a user that the host does not know from a lookup that could not run or finish. */
+function isUnknownUser(error: unknown): boolean {
+  if (!(error instanceof Error) || !('code' in error) || !('stderr' in error)) return false;
+  return typeof error.code === 'number' && /no such user|unknown user/i.test(String(error.stderr));
 }
 
 function parseStaticMappings(value: string): ReadonlyMap<string, readonly string[]> {
@@ -135,21 +147,4 @@ function normalizeGroups(groups: readonly string[], user: string): readonly stri
 
 function secondsToMilliseconds(seconds: number): number {
   return seconds > 0 ? seconds * 1000 : 0;
-}
-
-function parseShellCommandTimeout(value: string): number {
-  const match = /^\s*(\d+)\s*(ms|s|m|h|d)?\s*$/i.exec(value);
-  if (match === null) throw new IOException(`Invalid Hadoop group shell command timeout: ${value}`);
-  const amount = Number(match[1]);
-  const unit = match[2]?.toLowerCase() ?? 's';
-  const multiplier = unit === 'ms' ? 1
-    : unit === 's' ? 1000
-      : unit === 'm' ? 60_000
-        : unit === 'h' ? 3_600_000
-          : 86_400_000;
-  const timeout = amount * multiplier;
-  if (!Number.isSafeInteger(timeout)) {
-    throw new IOException(`Hadoop group shell command timeout is too large: ${value}`);
-  }
-  return timeout;
 }

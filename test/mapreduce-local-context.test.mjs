@@ -6,7 +6,7 @@ import { Counters, JobID, TaskAttemptID, TaskID, TaskType, Reducer, TASK_COUNTER
 import { HashPartitioner } from '../src/mapreduce/classes.js';
 import { LocalJobCommitContext, LocalReducerContext, LocalTaskAttemptContext, combineMapOutputSegments }
   from '../src/mapreduce/local-job-runner.js';
-import { LocalRecordSpool, LocalShuffleWorkspace, openRecordSegment } from '../src/mapreduce/local-shuffle.js';
+import { LocalMapOutputSpiller, LocalShuffleWorkspace, openRecordSegment } from '../src/mapreduce/local-shuffle.js';
 
 function fixture() {
   const configuration = new Configuration();
@@ -14,9 +14,9 @@ function fixture() {
   const workspace = new LocalShuffleWorkspace(configuration);
   const job = new JobID('123', 1), attempt = new TaskAttemptID(new TaskID(job, TaskType.MAP, 0), 0);
   const comparator = WritableComparator.get(Text, configuration);
-  const spool = new LocalRecordSpool(workspace, classes, 'input');
-  for (const [key, value] of [['a', '1'], ['a', '2'], ['b', '3']]) spool.write(new Text(key), new Text(value));
-  return { configuration, classes, workspace, job, attempt, comparator, segment: spool.finish() };
+  const spiller = new LocalMapOutputSpiller(workspace, classes, new HashPartitioner(), 1, comparator);
+  for (const [key, value] of [['a', '1'], ['a', '2'], ['b', '3']]) spiller.write(new Text(key), new Text(value));
+  return { configuration, classes, workspace, job, attempt, comparator, segment: spiller.finish()[0] };
 }
 
 it('drains partially consumed reducer groups and reports invalid comparators', () => {
@@ -56,7 +56,7 @@ it('keeps input runs available when a combiner fails', async () => {
   }
   try {
     await expect(combineMapOutputSegments(FailingCombiner, [f.segment], f.workspace, f.classes,
-      new HashPartitioner(), 1, f.comparator, f.comparator, f.configuration, { count: 0, limit: 100 },
+      new HashPartitioner(), 1, f.comparator, f.comparator, f.configuration,
       f.attempt, new Counters(f.configuration))).rejects.toBe(failure);
     await expect(access(f.segment.file.path)).resolves.toBeUndefined();
     const source = openRecordSegment(f.segment, f.classes);

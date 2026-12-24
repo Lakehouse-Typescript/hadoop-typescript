@@ -157,7 +157,7 @@ it('maps missing and inaccessible local metadata operations', async () => {
     await expect(fs.access(missing, FsAction.READ)).rejects.toBeInstanceOf(FileNotFoundException);
     await expect(fs.setTimes(missing, 1000, 1000)).rejects.toBeInstanceOf(FileNotFoundException);
     await expect(fs.createSymlink(new Path(file), new Path(file))).rejects.toThrow(/create symbolic link/);
-    await expect(fs.delete(new Path(join(file, 'child')))).rejects.toBeInstanceOf(ParentNotDirectoryException);
+    expect(await fs.delete(new Path(join(file, 'child')))).toBe(false);
     await expect(fs.setOwner(new Path(file), '4294967296')).rejects.toThrow(/out of range/);
     await expect(fs.concat(missing, [new Path(file)])).rejects.toBeInstanceOf(FileNotFoundException);
     hooks.readdir = (_native, path) => { if (path === root) throw failure('EACCES'); };

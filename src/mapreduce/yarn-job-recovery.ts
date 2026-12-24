@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { HadoopIOException } from '../common/fs/errors.js';
+import { FileNotFoundException, HadoopIOException } from '../common/fs/errors.js';
 import type { FileSystem } from '../common/fs/file-system.js';
 import { Path } from '../common/fs/path.js';
 import type { YarnApplicationTaskStatus } from '../yarn/application-master-task-runner.js';
 import type { TaskAttemptContext } from './classes.js';
 import { FileOutputCommitter } from './output/file-output-committer.js';
 import {
-  jobApplicationDirectory, readJobArtifact, writeJobArtifact, type YarnMapWinner,
+  jobApplicationDirectory, readJobArtifact, taskOutputDirectory, writeJobArtifact, type YarnMapWinner,
 } from './yarn-job-artifacts.js';
 
 type CheckpointState = 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED';
@@ -210,10 +210,11 @@ export function restoreTaskStatus(checkpoint: YarnTaskCheckpoint, recover: boole
   };
 }
 
-export async function writeAtomicJobArtifact(fs: FileSystem, path: Path, bytes: Uint8Array): Promise<void> {
-  const parent = path.getParent();
-  if (parent === undefined) throw new HadoopIOException('Job artifact must have a parent: ' + path);
-  const temporary = new Path(parent, '.' + path.getName() + '.' + randomUUID() + '.tmp');
+export async function writeAtomicJobArtifact(
+  fs: FileSystem, path: Path, bytes: Uint8Array, temporaryDirectory = path.getParent(),
+): Promise<void> {
+  if (temporaryDirectory === undefined) throw new HadoopIOException('Job artifact must have a parent: ' + path);
+  const temporary = new Path(temporaryDirectory, '.' + path.getName() + '.' + randomUUID() + '.tmp');
   let published = false;
   try {
     await writeJobArtifact(fs, temporary, bytes);
@@ -230,17 +231,28 @@ export async function writeAtomicJobArtifact(fs: FileSystem, path: Path, bytes: 
 }
 
 export async function publicationMatches(fs: FileSystem, directory: Path, stagingPath: Path): Promise<boolean> {
-  const marker = new Path(directory, publicationMarker);
-  if (!await fs.exists(marker)) return false;
-  return (await readJobArtifact(fs, marker)).equals(Buffer.from(stagingPath.toString()));
+  try {
+    return (await readJobArtifact(fs, new Path(directory, publicationMarker))).equals(Buffer.from(stagingPath.toString()));
+  } catch (error) {
+    if (error instanceof FileNotFoundException) return false;
+    throw error;
+  }
 }
 
 export async function markPublication(fs: FileSystem, directory: Path, stagingPath: Path): Promise<void> {
-  await writeAtomicJobArtifact(fs, new Path(directory, publicationMarker), Buffer.from(stagingPath.toString()));
+  // A temporary file inside the directory would be published with it if the master stopped here.
+  await writeAtomicJobArtifact(fs, new Path(directory, publicationMarker), Buffer.from(stagingPath.toString()),
+    taskOutputDirectory(stagingPath));
 }
 
 export async function removePublicationMarker(fs: FileSystem, directory: Path, stagingPath: Path): Promise<void> {
-  if (await publicationMatches(fs, directory, stagingPath)) await fs.delete(new Path(directory, publicationMarker));
+  if (!await publicationMatches(fs, directory, stagingPath)) return;
+  try {
+    await fs.delete(new Path(directory, publicationMarker));
+  } catch (error) {
+    // The master and the client both remove the marker, so the other one can be faster.
+    if (!(error instanceof FileNotFoundException)) throw error;
+  }
 }
 
 function isCheckpoint(value: unknown): value is YarnTaskCheckpoint {

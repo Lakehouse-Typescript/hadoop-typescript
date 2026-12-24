@@ -36,8 +36,8 @@ it.each(['snapshot', 'marker'])('recovers after a checkpoint %s cannot be replac
     expect((await readdir(imageDirectory)).filter(name => name.includes('.tmp-'))).toEqual([]);
     const restored = new HdfsNamespace(root);
     await restored.initialize();
-    expect((await restored.get('/committed', user)).directory).toBe(true);
-    expect((await restored.get('/later', user)).directory).toBe(true);
+    expect((await restored.getStatus('/committed', user, true)).directory).toBe(true);
+    expect((await restored.getStatus('/later', user, true)).directory).toBe(true);
     expect(BigInt((await readFile(marker, 'utf8')).trim())).toBe(await restored.getCurrentEditLogTxid(user));
   } finally { await rm(root, { recursive: true, force: true }); }
 });

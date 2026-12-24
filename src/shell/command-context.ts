@@ -62,8 +62,10 @@ export class CommandContext {
   }
 }
 
+/** Shows a qualified path. Like Java, keeps the slashes of "file:///x", which Path.toString() leaves out. */
 export function displayPath(path: Path, original: string): string {
-  return /^[A-Za-z][A-Za-z0-9+.-]*:/.test(original) ? path.toString() : path.toUri().path;
+  const uri = path.toUri();
+  return /^[A-Za-z][A-Za-z0-9+.-]*:/.test(original) ? uri.scheme + '://' + (uri.authority ?? '') + uri.path : uri.path;
 }
 
 /** Walk links as entries without following them into another directory. */

@@ -106,12 +106,10 @@ export class FileOutputCommitter extends OutputCommitter {
 
   private async commitJobOnce(context: OutputCommitterJobContext): Promise<void> {
     if (this.#algorithmVersion === 1) {
-      const jobAttemptPath = this.getJobAttemptPath(context);
-      if (await this.#fileSystem.exists(jobAttemptPath)) {
-        for (const status of await this.#fileSystem.listStatus(jobAttemptPath)) {
-          if (status.getPath().getName() === temporaryDirectoryName) continue;
-          await this.mergePath(status.getPath(), this.#outputPath);
-        }
+      // A missing directory means that committed task output was lost, so the listing must fail.
+      for (const status of await this.#fileSystem.listStatus(this.getJobAttemptPath(context))) {
+        if (status.getPath().getName() === temporaryDirectoryName) continue;
+        await this.mergePath(status.getPath(), this.#outputPath);
       }
     }
 
@@ -135,7 +133,7 @@ export class FileOutputCommitter extends OutputCommitter {
     )) {
       const marker = await this.#fileSystem.create(
         new Path(this.#outputPath, successfulJobMarkerName),
-        { overwrite: this.isCommitJobRepeatable(context) },
+        { overwrite: true },
       );
       await marker.close();
     }

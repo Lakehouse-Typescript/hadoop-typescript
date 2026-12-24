@@ -85,3 +85,24 @@ it('reuses, retires and replaces router connections around interrupted calls', a
     await rm(root, { recursive: true, force: true });
   }
 }, 45_000);
+
+it('renews leases while one nameservice is unavailable', async () => {
+  const failing = new Set(['east']), renewed = [];
+  const router = new HdfsFederationRouter({ ...options, host: '127.0.0.1',
+    nameservices: [...nameservices, { id: 'west', blockPoolId: 'BP-west', endpoints: [{ host: 'localhost', port: 8021 }] }],
+    connect: async (service) => ({ close() {}, callProtobuf: async () => {
+      if (failing.has(service.id)) throw new Error(service.id + ' is down');
+      renewed.push(service.id);
+      return { payload: Buffer.alloc(0) };
+    } }) });
+  let client;
+  try {
+    await router.listen();
+    client = await HdfsNameNodeClient.connect({ host: '127.0.0.1', port: router.getAddress().port,
+      configuration: new HdfsConfiguration().set('user.name', userInfo().username) });
+    await client.renewLease();
+    expect(renewed).toEqual(['west']);
+    failing.add('west');
+    await expect(client.renewLease()).rejects.toThrow(/is down/);
+  } finally { client?.close(); await router.close(); }
+});

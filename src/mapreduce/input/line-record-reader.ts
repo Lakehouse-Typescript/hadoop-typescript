@@ -25,6 +25,7 @@ export interface LineRecordReaderOptions {
 interface ReadLineResult {
   readonly bytes: Buffer;
   readonly bytesConsumed: bigint;
+  readonly delimiterLength?: number;
 }
 
 /** Reads Hadoop TextInputFormat records from a single file split. */
@@ -135,6 +136,10 @@ export class LineRecordReader {
 
       if (extraRecord) this.#needsAdditionalRecord = false;
       if (newSize === 0n || newSize < BigInt(this.#maxLineLength)) break;
+      // An over-long record is skipped even when it is the last one in this split.
+      const position = source.getPosition();
+      if (this.#recordDelimiter !== undefined && (position === this.#splitEnd
+        || position - BigInt(line.delimiterLength ?? 0) < this.#splitEnd)) newSize = 0n;
     }
 
     if (newSize === 0n) {
@@ -277,7 +282,7 @@ export class LineRecordReader {
       if (byte === delimiter[matchedBytes]) {
         matchedBytes += 1;
         if (matchedBytes === delimiter.byteLength) {
-          return { bytes: value.toBuffer(), bytesConsumed };
+          return { bytes: value.toBuffer(), bytesConsumed, delimiterLength: matchedBytes };
         }
       } else {
         value.append(byte);

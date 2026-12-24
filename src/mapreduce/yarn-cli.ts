@@ -25,8 +25,14 @@ import { readJobManifest } from './yarn-job-artifacts.js';
 import { YarnMapReduceRunner, type YarnMapReduceJobFactory } from './yarn-job-runner.js';
 import { runYarnMapReduceTask } from './yarn-task-runtime.js';
 
+const usage = 'Usage: hadoop-mapreduce submit <module> [--wait] | status <application-id> | kill <application-id> | history <path>';
+
 export async function runYarnMapReduceCli(args: readonly string[]): Promise<void> {
   const [mode, directoryValue, kind, indexValue, attemptValue, applicationAttemptValue] = args;
+  if (args.length === 1 && (mode === '-help' || mode === '--help' || mode === '-h')) {
+    process.stdout.write(usage + '\n');
+    return;
+  }
   if (mode === 'submit' && directoryValue !== undefined && (args.length === 2 || (args.length === 3 && kind === '--wait'))) {
     const module: { createYarnJob?: YarnMapReduceJobFactory } = await import(pathToFileURL(resolve(directoryValue)).href);
     if (typeof module.createYarnJob !== 'function') throw new Error('The job module must export createYarnJob');
@@ -81,7 +87,7 @@ export async function runYarnMapReduceCli(args: readonly string[]): Promise<void
   }
   if (directoryValue === undefined || (mode !== 'master' && mode !== 'task')
     || (mode === 'master' && args.length !== 2) || (mode === 'task' && args.length !== 6)) {
-    throw new Error('Usage: hadoop-mapreduce submit <module> [--wait] | status <application-id> | kill <application-id> | history <path>');
+    throw new Error(usage);
   }
   const directory = new Path(directoryValue);
   const fs = FileSystem.get(directory, new HadoopConfiguration());

@@ -3,7 +3,6 @@ import { IOException } from '../common/io/errors.js';
 import { Text } from '../common/io/bytes-writable.js';
 import type { DataInput, DataOutput } from '../common/io/data.js';
 import type { WritableComparable } from '../common/io/writable.js';
-import { WritableUtils } from '../common/io/writable-utils.js';
 
 const taskTypeOrder = [
   'MAP',
@@ -199,7 +198,7 @@ export class TaskID extends ID<TaskID> {
   override write(output: DataOutput): void {
     super.write(output);
     this.#jobId.write(output);
-    WritableUtils.writeString(output, this.#type);
+    Text.writeString(output, this.#type);
   }
 
   override readFields(input: DataInput): void {
@@ -359,7 +358,7 @@ function normalizeTaskType(type: TaskType | boolean | number): TaskType {
 }
 
 function readTaskType(input: DataInput): TaskType {
-  const value = WritableUtils.readString(input);
+  const value = Text.readString(input);
   if (taskTypeOrder.includes(value as typeof taskTypeOrder[number])) return value as TaskType;
   throw new IOException(`Unknown MapReduce task type in Writable ID: ${value}`);
 }

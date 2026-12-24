@@ -2,6 +2,7 @@ import { hostname as localHostname } from 'node:os';
 import { TextDecoder } from 'node:util';
 import { IOException } from '../io/index.js';
 import { loadHadoopGssApi, type HadoopGssApi, type HadoopGssContext } from '../security/gssapi.js';
+import { RpcInputBuffer } from './rpc-input-buffer.js';
 
 export type HadoopRpcQop = 'authentication' | 'integrity' | 'privacy';
 
@@ -203,23 +204,19 @@ export class HadoopKerberosSecurityLayer {
 }
 
 export class HadoopRpcUnwrappedFrames {
-  #buffer = Buffer.alloc(0);
+  readonly #buffer = new RpcInputBuffer();
   readonly #maximum: number;
 
   constructor(maximum: number) { this.#maximum = maximum; }
 
   push(data: Buffer): Buffer[] {
-    const combined = this.#buffer.length === 0 ? data : Buffer.concat([this.#buffer, data]);
+    this.#buffer.push(data);
     const frames: Buffer[] = [];
-    let offset = 0;
-    while (combined.length - offset >= 4) {
-      const length = combined.readInt32BE(offset);
+    for (let length = this.#buffer.peekInt32(); length !== undefined; length = this.#buffer.peekInt32()) {
       if (length < 1 || length > this.#maximum) throw new IOException(`Invalid unwrapped Hadoop RPC frame length: ${length}`);
-      if (combined.length - offset < length + 4) break;
-      frames.push(Buffer.from(combined.subarray(offset + 4, offset + 4 + length)));
-      offset += length + 4;
+      if (this.#buffer.length < length + 4) break;
+      frames.push(this.#buffer.read(length + 4).subarray(4));
     }
-    this.#buffer = Buffer.from(combined.subarray(offset));
     if (this.#buffer.length > this.#maximum + 3) throw new IOException('Unwrapped Hadoop RPC frame exceeds its limit');
     return frames;
   }

@@ -1,3 +1,4 @@
+import { connectWithNMToken, signNMToken } from './helpers/yarn-nm-client.mjs';
 import { isolateYarnConfiguration } from './helpers/yarn-test-configuration.mjs';
 import assert from 'node:assert/strict';
 import { userInfo } from 'node:os';
@@ -16,9 +17,10 @@ import {
   formatContainerId,
 } from '../src/yarn/index.js';
 import { getYarnAMRMTokenFromCredentials } from '../src/yarn/protocol/amrm-token.js';
-import { YarnContainerManagementClient } from '../src/yarn/client/container-management-client.js';
 import { encodeYarnContainerLaunchContext } from '../src/yarn/protocol/container-management-protocol.js';
 import { decodeContainer, encodeResourceRequest } from '../src/yarn/protocol/scheduling-protocol.js';
+
+const nmTokenMasterKey = Buffer.from('node manager token test key');
 
 test('Managed YARN applications launch and allocate containers', async () => {
   const configuration = isolateYarnConfiguration(new YarnConfiguration());
@@ -31,6 +33,7 @@ test('Managed YARN applications launch and allocate containers', async () => {
     adminPort: 0,
     webappPort: 0,
     configuration,
+    nmTokenMasterKey,
   });
   let nm, client, am, containers, outsider, launched;
   try {
@@ -118,10 +121,9 @@ test('Managed YARN applications launch and allocate containers', async () => {
     assert.equal(detail.container.containerId, containerId);
     assert.equal((await get('/appattempts/invalid')).status, 400);
     assert.equal((await get('/appattempts/' + attemptId + '/containers/invalid')).status, 400);
-    const connectContainers = effectiveUser => YarnContainerManagementClient.connect({ host: '127.0.0.1',
-      port: nm.getAddress().port, configuration, userInfo: { effectiveUser } });
-    containers = await connectContainers(userInfo().username);
-    outsider = await connectContainers('another-user');
+    containers = await connectWithNMToken(allocation.nmTokens[0], configuration);
+    outsider = await connectWithNMToken(signNMToken(nmTokenMasterKey, container.nodeId, { attemptId: 1,
+      applicationId: { ...applicationId, id: applicationId.id + 1 } }, 'another-user'), configuration);
     const launch = { containerToken: container.containerToken,
       launchContext: encodeYarnContainerLaunchContext({ commands: ['worker'] }) };
     assert.deepEqual((await containers.startContainers([launch])).succeededRequests, [container.id]);

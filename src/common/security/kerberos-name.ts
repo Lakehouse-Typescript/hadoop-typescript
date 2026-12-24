@@ -81,7 +81,10 @@ function parseRules(input: string): readonly (NameRule | 'DEFAULT')[] {
 
 function compilePattern(pattern: string, global = false, whole = false): RegExp {
   const insensitive = pattern.startsWith('(?i)');
-  const source = insensitive ? pattern.slice(4) : pattern;
+  // Java allows a backslash before any punctuation; a Unicode-mode expression allows it before only some.
+  const source = (insensitive ? pattern.slice(4) : pattern).replace(/\\([\s\S])/g, (escape, char: string) => (
+    /[ -/:-@[-`{-~]/.test(char) ? `\\x${char.charCodeAt(0).toString(16)}` : escape
+  ));
   return new RegExp(whole ? `^(?:${source})$` : source, `${global ? 'g' : ''}${insensitive ? 'i' : ''}u`);
 }
 

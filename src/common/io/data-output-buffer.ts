@@ -89,13 +89,16 @@ export class DataOutputBuffer implements DataOutput {
 
   writeFloat(value: number): void {
     this.ensureCapacity(4);
-    this.#data.writeFloatBE(value, this.#length);
+    // Java writes every NaN with the same bits.
+    if (Number.isNaN(value)) this.#data.writeUInt32BE(0x7fc0_0000, this.#length);
+    else this.#data.writeFloatBE(value, this.#length);
     this.#length += 4;
   }
 
   writeDouble(value: number): void {
     this.ensureCapacity(8);
-    this.#data.writeDoubleBE(value, this.#length);
+    if (Number.isNaN(value)) this.#data.writeBigUInt64BE(0x7ff8_0000_0000_0000n, this.#length);
+    else this.#data.writeDoubleBE(value, this.#length);
     this.#length += 8;
   }
 

@@ -9,6 +9,7 @@ import {
   type HdfsCachePage, type HdfsCachePoolEntry, type HdfsCachePoolInfo, type HdfsCachePoolStats,
 } from '../protocol/cache-directives.js';
 import type { HdfsNamespaceUser } from './namespace.js';
+import { requireSuperuser } from './superuser.js';
 
 export class InvalidRequestException extends IOException {}
 
@@ -68,7 +69,7 @@ export class HdfsCacheManager {
   addPool(info: HdfsCachePoolInfo, user: HdfsNamespaceUser): StoredPool {
     requireSuperuser(user);
     validatePool(info);
-    if (this.#pools.has(info.poolName)) throw new InvalidRequestException(`Cache pool ${info.poolName} already exists`);
+    if (this.#pools.has(info.poolName)) throw new InvalidRequestException(`Cache pool ${info.poolName} already exists.`);
     const pool: StoredPool = {
       poolName: info.poolName, ownerName: info.ownerName ?? user.name, groupName: info.groupName ?? user.groups[0] ?? user.name,
       mode: info.mode ?? 0o755, limit: info.limit ?? HDFS_CACHE_UNLIMITED,
@@ -82,7 +83,7 @@ export class HdfsCacheManager {
   modifyPool(info: HdfsCachePoolInfo, user: HdfsNamespaceUser): StoredPool {
     requireSuperuser(user);
     validatePool(info);
-    const pool = this.pool(info.poolName);
+    const pool = this.existingPool(info.poolName);
     const updated = { ...pool, ...info };
     this.#pools.set(info.poolName, updated);
     return updated;
@@ -90,7 +91,8 @@ export class HdfsCacheManager {
 
   removePool(poolName: string, user: HdfsNamespaceUser): void {
     requireSuperuser(user);
-    this.pool(poolName);
+    if (poolName.length === 0) throw new IOException('invalid empty cache pool name');
+    if (!this.#pools.has(poolName)) throw new InvalidRequestException(`Cannot remove non-existent cache pool ${poolName}`);
     this.#pools.delete(poolName);
     for (const [id, directive] of this.#directives) {
       if (directive.pool === poolName) this.#directives.delete(id);
@@ -139,7 +141,7 @@ export class HdfsCacheManager {
   }
 
   listDirectives(previous: bigint, filter: HdfsCacheDirectiveInfo, user: HdfsNamespaceUser): HdfsCachePage<HdfsCacheDirectiveEntry> {
-    if (filter.replication !== undefined) throw new InvalidRequestException('Filtering by replication is unsupported');
+    if (filter.replication !== undefined) throw new InvalidRequestException('Filtering by replication is unsupported.');
     const path = filter.path === undefined ? undefined : validatePath(filter.path);
     if (filter.id !== undefined) this.directive(filter.id);
     const scan = this.scan();
@@ -296,16 +298,24 @@ export class HdfsCacheManager {
   }
 
   private pool(name: string | undefined): StoredPool {
-    if (name === undefined || name.length === 0) throw new InvalidRequestException('No cache pool specified');
+    if (name === undefined) throw new InvalidRequestException('No pool specified.');
+    if (name.length === 0) throw new InvalidRequestException('Invalid empty pool name.');
     const pool = this.#pools.get(name);
-    if (pool === undefined) throw new InvalidRequestException(`Unknown cache pool ${name}`);
+    if (pool === undefined) throw new InvalidRequestException(`Unknown pool ${name}`);
+    return pool;
+  }
+
+  private existingPool(name: string): StoredPool {
+    const pool = this.#pools.get(name);
+    if (pool === undefined) throw new InvalidRequestException(`Cache pool ${name} does not exist.`);
     return pool;
   }
 
   private directive(id: bigint | undefined): StoredDirective {
-    if (id === undefined || id <= 0n) throw new InvalidRequestException('A positive cache directive ID is required');
+    if (id === undefined) throw new InvalidRequestException('Must supply an ID.');
+    if (id <= 0n) throw new InvalidRequestException('Invalid negative ID.');
     const directive = this.#directives.get(id);
-    if (directive === undefined) throw new InvalidRequestException(`No cache directive with ID ${id}`);
+    if (directive === undefined) throw new InvalidRequestException(`No directive with ID ${id} found.`);
     return directive;
   }
 
@@ -314,7 +324,8 @@ export class HdfsCacheManager {
     const used = this.scan().pools.get(pool.poolName)?.bytesNeeded ?? 0n;
     const needed = this.#filesAt(path).reduce((sum, file) => sum + file.length, 0n) * BigInt(replication);
     if (used + needed > pool.limit) {
-      throw new InvalidRequestException(`Caching ${path} would exceed the limit of pool ${pool.poolName}`);
+      throw new InvalidRequestException(`Caching path ${path} of size ${needed / BigInt(replication)} bytes at replication ${replication} `
+        + `would exceed pool ${pool.poolName}'s remaining capacity of ${pool.limit - used} bytes.`);
     }
   }
 
@@ -378,10 +389,6 @@ export class HdfsCacheManager {
 
 const replayUser: HdfsNamespaceUser = { name: 'root', groups: [], isSuperuser: true, permissionsEnabled: false };
 
-function requireSuperuser(user: HdfsNamespaceUser): void {
-  if (!user.isSuperuser && user.permissionsEnabled) throw new AccessControlException(`User ${user.name} is not a superuser`);
-}
-
 function hasPoolPermission(pool: StoredPool, user: HdfsNamespaceUser, action: number): boolean {
   if (!user.permissionsEnabled || user.isSuperuser) return true;
   const shift = user.name === pool.ownerName ? 6 : user.groups.includes(pool.groupName) ? 3 : 0;
@@ -390,14 +397,20 @@ function hasPoolPermission(pool: StoredPool, user: HdfsNamespaceUser, action: nu
 
 function checkPoolPermission(pool: StoredPool, user: HdfsNamespaceUser, action: number): void {
   if (!hasPoolPermission(pool, user, action)) {
-    throw new AccessControlException(`Permission denied for user ${user.name} on cache pool ${pool.poolName}`);
+    const access = action === 2 ? 'WRITE' : 'READ';
+    throw new AccessControlException(
+      `Permission denied while accessing pool ${pool.poolName}: user ${user.name} does not have ${access} permissions.`);
   }
 }
 
 function validatePool(info: HdfsCachePoolInfo): void {
-  if (typeof info.poolName !== 'string' || info.poolName.length === 0) throw new InvalidRequestException('Invalid empty cache pool name');
+  if (typeof info.poolName !== 'string' || info.poolName.length === 0) throw new IOException('invalid empty cache pool name');
+  if (info.limit !== undefined && info.limit < 0n) throw new InvalidRequestException('Limit is negative.');
   if (info.limit !== undefined && (info.limit < 0n || info.limit > HDFS_CACHE_UNLIMITED)) {
     throw new InvalidRequestException('Invalid cache pool limit');
+  }
+  if (info.maxRelativeExpiryMs !== undefined && info.maxRelativeExpiryMs < 0n) {
+    throw new InvalidRequestException('Max relative expiry is negative.');
   }
   if (info.maxRelativeExpiryMs !== undefined
     && (info.maxRelativeExpiryMs < 0n || info.maxRelativeExpiryMs > HDFS_CACHE_MAX_RELATIVE_EXPIRY_MS)) {
@@ -415,7 +428,7 @@ function validatePool(info: HdfsCachePoolInfo): void {
 function validatePath(path: string | undefined): string {
   if (path === undefined || !path.startsWith('/') || path.includes('\0') || path.includes('//') || path.includes(':')
     || path.split('/').some((part) => part === '.' || part === '..') || (path.length > 1 && path.endsWith('/'))) {
-    throw new InvalidRequestException(`Invalid cache directive path '${path ?? ''}'`);
+    throw new InvalidRequestException(path === undefined ? 'No path specified.' : `Invalid path '${path}'.`);
   }
   return posix.normalize(path);
 }

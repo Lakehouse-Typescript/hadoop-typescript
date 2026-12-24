@@ -6,6 +6,7 @@ import {
   HadoopKerberosSaslServer, HadoopRpcUnwrappedFrames, parseHadoopRpcQop, splitHadoopKerberosPrincipal,
   type HadoopRpcKerberosServerOptions, type HadoopRpcQop,
 } from './kerberos-sasl.js';
+import { RpcInputBuffer } from './rpc-input-buffer.js';
 import { HadoopDigestRpcSecurityLayer, type HadoopRpcSecurityLayer } from './rpc-security-layer.js';
 import type { HadoopRpcProxyUserAuthorizer } from './rpc-proxy-user.js';
 import type { HadoopRpcConnectionAuthorizer } from './rpc-service-authorization.js';
@@ -91,7 +92,9 @@ interface RegisteredProtocol {
 
 interface RpcConnection {
   readonly socket: Socket;
-  incoming: Buffer;
+  readonly incoming: RpcInputBuffer;
+  /** Set once the server has decided to end the connection; nothing more may be processed or answered on it. */
+  closing: boolean;
   preambleRead: boolean;
   authProtocol: RpcAuthProtocol;
   saslCompleted: boolean;
@@ -224,7 +227,8 @@ export class HadoopRpcServer {
     socket.setNoDelay(true);
     const connection: RpcConnection = {
       socket,
-      incoming: Buffer.alloc(0),
+      incoming: new RpcInputBuffer(),
+      closing: false,
       preambleRead: false,
       authProtocol: RpcAuthProtocol.NONE,
       saslCompleted: false,
@@ -257,13 +261,12 @@ export class HadoopRpcServer {
   }
 
   private async receive(connection: RpcConnection, chunk: Buffer): Promise<void> {
+    if (connection.closing) return;
     try {
-      connection.incoming = connection.incoming.byteLength === 0
-        ? Buffer.from(chunk)
-        : Buffer.concat([connection.incoming, chunk]);
+      connection.incoming.push(chunk);
       if (!connection.preambleRead) {
-        if (connection.incoming.byteLength < connectionPreambleLength) return;
-        const preamble = connection.incoming.subarray(0, connectionPreambleLength);
+        if (connection.incoming.length < connectionPreambleLength) return;
+        const preamble = connection.incoming.read(connectionPreambleLength);
         if (preamble.toString('ascii', 0, 4) !== 'hrpc') throw new IOException('Invalid Hadoop RPC connection preamble');
         if (preamble[4] !== RPC_PROTOCOL_VERSION) {
           throw new IOException(`Unsupported Hadoop RPC protocol version: ${preamble[4]}`);
@@ -279,25 +282,22 @@ export class HadoopRpcServer {
           throw new IOException('Hadoop RPC requires authenticated SASL connections');
         }
         connection.saslCompleted = connection.authProtocol === RpcAuthProtocol.NONE;
-        connection.incoming = Buffer.from(connection.incoming.subarray(connectionPreambleLength));
         connection.preambleRead = true;
       }
 
       const maximumRequestLength = this.#options.maximumRequestLength!;
-      while (connection.incoming.byteLength >= 4) {
-        const frameLength = connection.incoming.readInt32BE(0);
+      for (let frameLength = connection.incoming.peekInt32(); frameLength !== undefined;
+        frameLength = connection.incoming.peekInt32()) {
         if (frameLength <= 0) throw new IOException(`Hadoop RPC request has invalid length: ${frameLength}`);
         if (frameLength > maximumRequestLength) {
           throw new IOException(`Hadoop RPC request length ${frameLength} exceeds limit ${maximumRequestLength}`);
         }
         const totalLength = frameLength + 4;
-        if (connection.incoming.byteLength < totalLength) break;
-        const frame = Buffer.from(connection.incoming.subarray(4, totalLength));
-        connection.incoming = Buffer.from(connection.incoming.subarray(totalLength));
-        await this.processFrame(connection, frame);
-        if (connection.socket.destroyed) return;
+        if (connection.incoming.length < totalLength) break;
+        await this.processFrame(connection, connection.incoming.read(totalLength).subarray(4));
+        if (connection.socket.destroyed || connection.closing) return;
       }
-      if (connection.incoming.byteLength > maximumRequestLength + 3) {
+      if (connection.incoming.length > maximumRequestLength + 3) {
         throw new IOException('Buffered Hadoop RPC request exceeds the configured maximum');
       }
     } catch {
@@ -318,11 +318,15 @@ export class HadoopRpcServer {
         throw new IOException('Invalid Hadoop RPC protected SASL frame');
       }
       const data = await connection.securityLayer.unwrap(message.token);
-      for (const inner of connection.unwrappedFrames!.push(data)) await this.processFrame(connection, inner, true);
+      for (const inner of connection.unwrappedFrames!.push(data)) {
+        await this.processFrame(connection, inner, true);
+        if (connection.socket.destroyed || connection.closing) return;
+      }
       return;
     }
     if (unwrapped && header.callId === SASL_CALL_ID) throw new IOException('Nested Hadoop RPC SASL frame');
     if (header.rpcOp !== RpcOperationProto.RPC_FINAL_PACKET) {
+      connection.closing = true;
       if (header.rpcOp === RpcOperationProto.RPC_CLOSE_CONNECTION) connection.socket.end();
       else connection.socket.destroy();
       return;
@@ -345,37 +349,41 @@ export class HadoopRpcServer {
       }
       try {
         const authenticated = connection.authenticatedUser;
-        const claimed = context.userInfo?.effectiveUser;
-        const real = context.userInfo?.realUser;
+        let effectiveUser = context.userInfo?.effectiveUser;
+        let realUser = context.userInfo?.realUser;
         if (authenticated !== undefined) {
-          if (claimed !== undefined && claimed.length === 0) throw new AccessControlException('Empty Hadoop RPC user');
-          if (claimed !== undefined && claimed !== authenticated) {
+          if (effectiveUser !== undefined && effectiveUser.length === 0) throw new AccessControlException('Empty Hadoop RPC user');
+          if (effectiveUser !== undefined && effectiveUser !== authenticated) {
             if (connection.authenticatedTokenIdentifier !== undefined) {
               throw new AccessControlException('Token authentication cannot impersonate another user');
             }
-            await this.authorizeProxyUser(authenticated, claimed, connection.socket.remoteAddress);
-            connection.authenticatedRealUser = authenticated;
-            connection.authenticatedUser = claimed;
+            await this.authorizeProxyUser(authenticated, effectiveUser, connection.socket.remoteAddress);
+            realUser = authenticated;
+          } else {
+            effectiveUser = authenticated;
+            realUser = connection.authenticatedRealUser;
           }
           context = {
             ...context,
-            userInfo: {
-              effectiveUser: connection.authenticatedUser!,
-              ...(connection.authenticatedRealUser === undefined ? {} : { realUser: connection.authenticatedRealUser }),
-            },
+            userInfo: { effectiveUser, ...(realUser === undefined ? {} : { realUser }) },
           };
-        } else if (real !== undefined && claimed !== undefined) {
-          await this.authorizeProxyUser(real, claimed, connection.socket.remoteAddress);
+        } else if (realUser !== undefined && effectiveUser !== undefined) {
+          await this.authorizeProxyUser(realUser, effectiveUser, connection.socket.remoteAddress);
         }
-        const effectiveUser = context.userInfo?.effectiveUser;
-        const realUser = context.userInfo?.realUser;
         const mapUser = this.#options.mapUserName;
-        connection.shortUserName = effectiveUser === undefined ? undefined : mapUser?.(effectiveUser) ?? effectiveUser;
-        connection.shortRealUserName = realUser === undefined ? undefined : mapUser?.(realUser) ?? realUser;
+        const shortUserName = effectiveUser === undefined ? undefined : mapUser?.(effectiveUser) ?? effectiveUser;
+        const shortRealUserName = realUser === undefined ? undefined : mapUser?.(realUser) ?? realUser;
         if (this.#options.authorizeConnection !== undefined
           && !await this.#options.authorizeConnection(context.protocol!, effectiveUser, realUser, connection.socket.remoteAddress)) {
           throw new AccessControlException(`User ${effectiveUser ?? 'unknown'} is not authorized for ${context.protocol}`);
         }
+        // The connection takes on an identity only after every check has accepted it.
+        if (authenticated !== undefined) {
+          connection.authenticatedUser = effectiveUser;
+          connection.authenticatedRealUser = realUser;
+        }
+        connection.shortUserName = shortUserName;
+        connection.shortRealUserName = shortRealUserName;
       } catch (error) {
         this.sendFailure(connection, header, RpcErrorCodeProto.FATAL_UNAUTHORIZED,
           'org.apache.hadoop.security.authorize.AuthorizationException',
@@ -425,7 +433,7 @@ export class HadoopRpcServer {
     const protocol = this.#protocols.get(protocolName);
     if (protocol === undefined || protocolName !== connectionContext.protocol) {
       this.sendFailure(connection, rpcHeader, RpcErrorCodeProto.ERROR_NO_SUCH_PROTOCOL,
-        'org.apache.hadoop.ipc.RpcServerException', `Unknown Hadoop RPC protocol: ${protocolName}`);
+        'org.apache.hadoop.ipc.RpcNoSuchProtocolException', `Unknown protocol: ${protocolName}`);
       return;
     }
     if (requestHeader.clientProtocolVersion !== protocol.protocolVersion) {
@@ -437,7 +445,8 @@ export class HadoopRpcServer {
     const handler = protocol.methods.get(requestHeader.methodName);
     if (handler === undefined) {
       this.sendFailure(connection, rpcHeader, RpcErrorCodeProto.ERROR_NO_SUCH_METHOD,
-        'org.apache.hadoop.ipc.RpcServerException', `Unknown method ${requestHeader.methodName} on ${protocolName}`);
+        'org.apache.hadoop.ipc.RpcNoSuchMethodException',
+        `Unknown method ${requestHeader.methodName} called on ${protocolName} protocol.`);
       return;
     }
     try {
@@ -493,7 +502,8 @@ export class HadoopRpcServer {
   }
 
   private sendFrame(connection: RpcConnection, frame: Buffer, end = false): void {
-    if (connection.socket.destroyed) return;
+    if (connection.socket.destroyed || connection.closing) return;
+    connection.closing = end;
     if (connection.securityLayer === undefined) {
       if (end) connection.socket.end(frame);
       else connection.socket.write(frame);
@@ -601,6 +611,7 @@ export class HadoopRpcServer {
       }
     } catch (error) {
       if (connection.socket.destroyed) return;
+      connection.closing = true;
       const failure = error instanceof Error ? error : new Error(String(error));
       connection.socket.write(encodeRpcResponseFrame({
         callId: requestHeader.callId,

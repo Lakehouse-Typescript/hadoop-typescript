@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { ChecksumType, DataChecksum } from '../src/common/io/index.js';
-import { HdfsDataNodeBlockWriter } from '../src/hdfs/client/data-node-writer.js';
+import { HdfsDataNodeBlockWriter, HdfsPipelineException } from '../src/hdfs/client/data-node-writer.js';
 import { HdfsStripedOutputStream } from '../src/hdfs/client/hdfs-striped-output-stream.js';
 import { HDFS_SYSTEM_ERASURE_CODING_POLICIES } from '../src/hdfs/protocol/erasure-coding-policy.js';
 
@@ -87,4 +87,27 @@ it('validates options and retries completion', async () => {
   await stream.close();
   expect(options.complete).toHaveBeenCalledTimes(2);
   await expect(stream.hflush()).rejects.toThrow(/closed/);
+});
+
+it('asks for another block group without the DataNode that could not be reached', async () => {
+  const { stream, options, writers } = fixture();
+  const connect = HdfsDataNodeBlockWriter.connect.getMockImplementation();
+  HdfsDataNodeBlockWriter.connect.mockImplementationOnce(async () => { throw new HdfsPipelineException('refused', 0); })
+    .mockImplementation(connect);
+  await stream.write(Buffer.alloc(100, 1));
+  await stream.close();
+  expect(options.addBlock.mock.calls.map(([, excluded]) => excluded.map(node => node.datanodeUuid))).toEqual([[], ['0']]);
+  expect(options.abandonBlock).toHaveBeenCalledOnce();
+  expect(writers.slice(0, 2).every(({ writer }) => writer.close.mock.calls.length === 1)).toBe(true);
+  expect(options.complete).toHaveBeenCalledWith(expect.objectContaining({ numBytes: 100n }));
+});
+
+it('gives up a block group and its lease when too few DataNodes are left', async () => {
+  const { stream, options, writers } = fixture();
+  await stream.write(Buffer.alloc(2048, 1));
+  const fail = async () => { throw new HdfsPipelineException('connection lost', 0); };
+  writers.find(({ index }) => index === 0).writer.finish.mockImplementation(fail);
+  writers.find(({ index }) => index === 2).writer.finish.mockImplementation(fail);
+  await expect(stream.close()).rejects.toThrow(/Too many DataNodes failed|finalize every data block/);
+  expect(options.releaseLease).toHaveBeenCalledOnce();
 });

@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { DataOutputBuffer, WritableUtils } from '../src/common/io/index.js';
+import { DataOutputBuffer, Text, WritableUtils } from '../src/common/io/index.js';
 import { FileSplit } from '../src/mapreduce/input/file-split.js';
 import { decodeJobSplitFiles, decodeJobSplitMetaInfo } from '../src/mapreduce/split/job-split-reader.js';
 import { encodeJobSplitFiles } from '../src/mapreduce/split/job-split-writer.js';
@@ -11,7 +11,7 @@ function metadata(entries, version = 1, count = entries.length) {
   WritableUtils.writeVInt(output, count);
   for (const { offset, length, locations = [] } of entries) {
     WritableUtils.writeVInt(output, locations.length);
-    for (const location of locations) WritableUtils.writeString(output, location);
+    for (const location of locations) Text.writeString(output, location);
     WritableUtils.writeVLong(output, offset);
     WritableUtils.writeVLong(output, length);
   }

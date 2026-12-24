@@ -137,3 +137,21 @@ it('reports failed output moves and permits a later commit attempt', () => fixtu
   await committer.commitJob(context);
   expect(await readFile(fileURLToPath(new Path(output, 'part').toString()), 'utf8')).toBe('data');
 }));
+
+it('fails an algorithm 1 job commit when the committed task output is gone', () => fixture(async ({ fs, output, context, committer }) => {
+  await committer.setupJob(context);
+  await committer.abortJob(context, 'FAILED');
+  await expect(committer.commitJob(context)).rejects.toThrow(/_temporary/);
+  expect(await fs.exists(new Path(output, '_SUCCESS'))).toBe(false);
+  await committer.setupJob(context);
+  await committer.commitJob(context);
+  expect(await fs.exists(new Path(output, '_SUCCESS'))).toBe(true);
+}, 1));
+
+it.each([1, 2])('replaces an existing success marker with algorithm %s', version => fixture(async ({ fs, output, context, committer }) => {
+  await committer.setupJob(context);
+  const old = await fs.create(new Path(output, '_SUCCESS'));
+  await old.write('old'); await old.close();
+  await committer.commitJob(context);
+  expect(await readFile(fileURLToPath(new Path(output, '_SUCCESS').toString()), 'utf8')).toBe('');
+}, version));

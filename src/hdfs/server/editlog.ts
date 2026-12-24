@@ -1,4 +1,4 @@
-import { DataInputBuffer, DataOutputBuffer, IOException, WritableUtils } from '../../common/io/index.js';
+import { DataInputBuffer, DataOutputBuffer, IOException, Text, WritableUtils } from '../../common/io/index.js';
 import { computeCrc32 } from '../../common/io/checksum.js';
 import { ProtobufReader, ProtobufWriter } from '../../common/io/protobuf.js';
 import { AclEntryScope, AclEntryType, validateAclEntries, type AclEntry } from '../../common/fs/acl.js';
@@ -30,6 +30,7 @@ const opcode = {
   renewDelegationToken: 19,
   cancelDelegationToken: 20,
   updateDelegationKey: 21,
+  reassignLease: 22,
   concatDelete: 16,
   createSnapshot: 26,
   deleteSnapshot: 27,
@@ -55,8 +56,8 @@ const opcode = {
   modifyCacheDirective: 39,
   append: 47,
   setAcl: 40,
-  setXAttr: 41,
-  removeXAttr: 42,
+  setXAttr: 43,
+  removeXAttr: 44,
   setStoragePolicy: 45,
   truncate: 46,
   setQuotaByStorageType: 48,
@@ -65,6 +66,13 @@ const opcode = {
   disableErasureCodingPolicy: 51,
   removeErasureCodingPolicy: 52,
 } as const;
+
+/**
+ * Earlier versions of this library wrote these codes for setXAttr and removeXAttr. In Hadoop they start and finalize a
+ * rolling upgrade, and such a record holds only a time.
+ */
+const oldXAttrOpcodes = new Map<number, number>([[41, opcode.setXAttr], [42, opcode.removeXAttr]]);
+const rollingUpgradePayloadLength = 8;
 
 export interface HdfsEditBlock {
   readonly blockId: bigint;
@@ -177,6 +185,12 @@ export type HdfsNamespaceEdit = (HdfsDelegationTokenEdit | HdfsCacheManagerEdit
       readonly clientMachine: string;
       readonly newBlock: boolean;
     }
+  | {
+      readonly kind: 'reassignLease';
+      readonly path: string;
+      readonly leaseHolder: string;
+      readonly newHolder: string;
+    }
   | { readonly kind: 'allocateBlockId'; readonly blockId: bigint }
   | { readonly kind: 'setGenerationStampV2'; readonly generationStamp: bigint }
   | {
@@ -287,8 +301,8 @@ export function encodeHdfsEditLogOperation(transactionId: bigint, operation: Hdf
         writeHdfsString(out, operation.path);
         out.writeLong(operation.timestamp);
         out.writeLong(operation.timestamp);
-        WritableUtils.writeString(out, operation.owner);
-        WritableUtils.writeString(out, operation.group);
+        Text.writeString(out, operation.owner);
+        Text.writeString(out, operation.group);
         out.writeShort(operation.permission);
         writeEditLogAclEntries(out, operation.aclEntries);
         out.write(encodeXAttrEditLogProto(undefined, operation.xAttrs ?? []));
@@ -491,6 +505,12 @@ export function encodeHdfsEditLogOperation(transactionId: bigint, operation: Hdf
         out.writeBoolean(operation.newBlock);
         writeRpcIds(out, operation.rpc);
       });
+    case 'reassignLease':
+      return encodeRecord(opcode.reassignLease, transactionId, (out) => {
+        writeHdfsString(out, operation.leaseHolder);
+        writeHdfsString(out, operation.path);
+        writeHdfsString(out, operation.newHolder);
+      });
     case 'allocateBlockId':
       return encodeRecord(opcode.allocateBlockId, transactionId, (out) => writeBlockId(out, operation.blockId));
     case 'setGenerationStampV2':
@@ -512,9 +532,15 @@ export function encodeHdfsEditLogOperation(transactionId: bigint, operation: Hdf
   }
 }
 
-export function readHdfsEditLog(data: Uint8Array): HdfsEditLogReadResult {
+/**
+ * Reads the records of an edit log. A log that was still being written when the NameNode stopped can end in bytes that
+ * never reached the disk. With `allowDamagedTail` such an ending counts as incomplete if no valid record follows it.
+ */
+export function readHdfsEditLog(data: Uint8Array, allowDamagedTail = false): HdfsEditLogReadResult {
   const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  if (bytes.byteLength < 8) return { records: [], validLength: 0, incompleteTail: true };
+  if (bytes.byteLength < 8 || (allowDamagedTail && bytes.every((byte) => byte === 0))) {
+    return { records: [], validLength: 0, incompleteTail: true };
+  }
   const foundLayoutVersion = bytes.readInt32BE(0);
   if (foundLayoutVersion !== layoutVersion) {
     throw new IOException(`Unsupported HDFS edit log layout version: ${foundLayoutVersion}`);
@@ -524,6 +550,7 @@ export function readHdfsEditLog(data: Uint8Array): HdfsEditLogReadResult {
 
   const records: HdfsEditLogRecord[] = [];
   let offset = 8;
+  const isDamagedTail = (): boolean => allowDamagedTail && !hasValidRecordAfter(bytes, offset);
   while (offset < bytes.byteLength) {
     if (bytes.readInt8(offset) === -1) {
       for (let index = offset; index < bytes.byteLength; index += 1) {
@@ -536,7 +563,10 @@ export function readHdfsEditLog(data: Uint8Array): HdfsEditLogReadResult {
     }
     const recordOpcode = bytes.readInt8(offset);
     const recordLength = bytes.readInt32BE(offset + 1);
-    if (recordLength < 12) throw new IOException(`Invalid HDFS edit log record length: ${recordLength}`);
+    if (recordLength < 12) {
+      if (isDamagedTail()) return { records, validLength: offset, incompleteTail: true };
+      throw new IOException(`Invalid HDFS edit log record length: ${recordLength}`);
+    }
     const recordEnd = offset + recordLength + 5;
     if (recordEnd > bytes.byteLength) {
       return { records, validLength: offset, incompleteTail: true };
@@ -545,6 +575,7 @@ export function readHdfsEditLog(data: Uint8Array): HdfsEditLogReadResult {
     // Hadoop's length excludes the opcode and checksum; CRC covers everything before the checksum.
     const actualChecksum = computeCrc32(bytes.subarray(offset, recordEnd - 4));
     if (actualChecksum !== expectedChecksum) {
+      if (isDamagedTail()) return { records, validLength: offset, incompleteTail: true };
       throw new IOException(`HDFS edit log checksum mismatch at byte ${offset}`);
     }
     const transactionId = bytes.readBigInt64BE(offset + 5);
@@ -560,6 +591,15 @@ export function readHdfsEditLog(data: Uint8Array): HdfsEditLogReadResult {
   return { records, validLength: offset, incompleteTail: false };
 }
 
+function hasValidRecordAfter(bytes: Buffer, damagedOffset: number): boolean {
+  for (let offset = damagedOffset + 1; offset + 17 <= bytes.byteLength; offset += 1) {
+    const recordEnd = offset + bytes.readInt32BE(offset + 1) + 5;
+    if (recordEnd < offset + 17 || recordEnd > bytes.byteLength) continue;
+    if (computeCrc32(bytes.subarray(offset, recordEnd - 4)) === bytes.readUInt32BE(recordEnd - 4)) return true;
+  }
+  return false;
+}
+
 export function deriveHdfsNamespaceEdits(before: HdfsEditSnapshot, after: HdfsEditSnapshot): readonly HdfsNamespaceEdit[] | undefined {
   const oldById = new Map(before.entries.map((entry) => [entry.fileId, entry]));
   const newById = new Map(after.entries.map((entry) => [entry.fileId, entry]));
@@ -571,11 +611,9 @@ export function deriveHdfsNamespaceEdits(before: HdfsEditSnapshot, after: HdfsEd
   });
   if (moved.length > 0) {
     if (added.length > 0 || removed.length > 0) return undefined;
-    const roots = moved.filter(({ oldEntry, newEntry }) => !moved.some(({ oldEntry: possibleParent, newEntry: movedParent }) => (
-      possibleParent.path !== oldEntry.path
-      && oldEntry.path.startsWith(`${possibleParent.path}/`)
-      && oldEntry.path.slice(possibleParent.path.length) === newEntry.path.slice(movedParent.path.length)
-    )));
+    const newPaths = new Map(moved.map(({ oldEntry, newEntry }) => [oldEntry.path, newEntry.path]));
+    const roots = moved.filter(({ oldEntry, newEntry }) => (
+      `${newPaths.get(pathParent(oldEntry.path))}/${oldEntry.path.slice(pathParent(oldEntry.path).length + 1)}` !== newEntry.path));
     if (roots.length !== 1) return undefined;
     const root = roots[0]!;
     const source = root.oldEntry.path;
@@ -630,7 +668,7 @@ export function deriveHdfsNamespaceEdits(before: HdfsEditSnapshot, after: HdfsEd
       const parentPath = pathParent(child.path);
       const parentModificationTime = expectedModificationTimes.get(parentPath);
       if (parentModificationTime === undefined) return undefined;
-      const childTimestamp = BigInt(child.directory ? child.accessTime : child.modificationTime);
+      const childTimestamp = BigInt(child.modificationTime);
       modifiedParentPaths.add(parentPath);
       expectedModificationTimes.set(
         parentPath,
@@ -657,7 +695,7 @@ export function deriveHdfsNamespaceEdits(before: HdfsEditSnapshot, after: HdfsEd
       kind: 'mkdir' as const,
       inodeId: BigInt(entry.fileId),
       path: entry.path,
-      timestamp: BigInt(entry.accessTime),
+      timestamp: BigInt(entry.modificationTime),
       permission: entry.permission,
       owner: entry.owner,
       group: entry.group,
@@ -708,9 +746,8 @@ export function deriveHdfsNamespaceEdits(before: HdfsEditSnapshot, after: HdfsEd
   }
 
   if (removed.length > 0) {
-    const roots = removed.filter((entry) => !removed.some((candidate) => (
-      candidate.path !== entry.path && entry.path.startsWith(`${candidate.path}/`)
-    )));
+    const removedPaths = new Set(removed.map((entry) => entry.path));
+    const roots = removed.filter((entry) => !removedPaths.has(pathParent(entry.path)));
     const parentPaths = new Set(roots.map((entry) => pathParent(entry.path)));
     const parentByPath = new Map<string, HdfsEditSnapshotEntry>();
     for (const parentPath of parentPaths) {
@@ -874,7 +911,10 @@ function writeRpcIds(output: DataOutputBuffer, rpc: HdfsRpcId | undefined): void
   output.writeInt(rpc?.callId ?? -2);
 }
 
-function readRecord(recordOpcode: number, transactionId: bigint, input: DataInputBuffer): HdfsEditLogRecord {
+function readRecord(writtenOpcode: number, transactionId: bigint, input: DataInputBuffer): HdfsEditLogRecord {
+  const recordOpcode = input.available() > rollingUpgradePayloadLength
+    ? oldXAttrOpcodes.get(writtenOpcode) ?? writtenOpcode
+    : writtenOpcode;
   if (recordOpcode === opcode.startLogSegment) return { transactionId, opcode: recordOpcode, kind: 'startLogSegment' };
   if (recordOpcode === opcode.endLogSegment) return { transactionId, opcode: recordOpcode, kind: 'endLogSegment' };
   switch (recordOpcode) {
@@ -954,6 +994,12 @@ function readRecord(recordOpcode: number, transactionId: bigint, input: DataInpu
       const timestamp = input.readLong();
       const rpc = readRpcIds(input);
       return { transactionId, opcode: recordOpcode, operation: { kind: 'delete', path, timestamp, ...(rpc === undefined ? {} : { rpc }) } };
+    }
+    case opcode.reassignLease: {
+      const leaseHolder = readHdfsString(input);
+      const path = readHdfsString(input);
+      const newHolder = readHdfsString(input);
+      return { transactionId, opcode: recordOpcode, operation: { kind: 'reassignLease', path, leaseHolder, newHolder } };
     }
     case opcode.renameOld: {
       const source = readHdfsString(input);
@@ -1359,7 +1405,7 @@ function writeEditLogAclEntries(output: DataOutputBuffer, entries: readonly AclE
       | (scopes[entry.scope] << 5)
       | (entry.name === undefined ? 0 : 0x40);
     output.writeByte(value);
-    if (entry.name !== undefined) WritableUtils.writeString(output, entry.name);
+    if (entry.name !== undefined) Text.writeString(output, entry.name);
   }
 }
 
@@ -1371,8 +1417,8 @@ function writeHdfsString(output: DataOutputBuffer, value: string): void {
 }
 
 function writePermissionStatus(output: DataOutputBuffer, owner: string, group: string, permission: number): void {
-  WritableUtils.writeString(output, owner);
-  WritableUtils.writeString(output, group);
+  Text.writeString(output, owner);
+  Text.writeString(output, group);
   output.writeShort(permission);
 }
 

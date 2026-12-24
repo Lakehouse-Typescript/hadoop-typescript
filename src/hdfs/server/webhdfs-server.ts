@@ -6,16 +6,15 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { HdfsConfiguration } from '../../common/config/index.js';
 import {
-  AccessControlException, DirectoryNotEmptyException, FileAlreadyExistsException, FileNotFoundException,
-  IllegalArgumentException, ParentNotDirectoryException, QuotaExceededException, SafeModeException,
-  UnsupportedOperationException,
+  AccessControlException, FileNotFoundException, IllegalArgumentException, UnsupportedOperationException,
 } from '../../common/fs/errors.js';
 import { formatAclEntry, parseAclSpec } from '../../common/fs/acl.js';
 import { FsAction, FsPermission } from '../../common/fs/fs-permission.js';
 import { Path } from '../../common/fs/path.js';
 import type { FSDataInputStream } from '../../common/fs/streams.js';
 import { XAttrNamespace, XAttrSetFlag, validateXAttrName, type XAttrName } from '../../common/fs/xattr.js';
-import type { HadoopRpcTokenResolver } from '../../common/ipc/index.js';
+import { RemoteRpcException, type HadoopRpcTokenResolver } from '../../common/ipc/index.js';
+import { getHadoopRpcExceptionClassName } from '../../common/ipc/rpc-exception.js';
 import type { HdfsFileSystem } from '../client/hdfs-file-system.js';
 import {
   decodeHdfsDelegationTokenUrl, encodeHdfsDelegationTokenUrl, HDFS_DELEGATION_TOKEN_KIND,
@@ -30,6 +29,7 @@ import {
   HdfsWebHdfsAuthenticator, type HdfsWebHdfsAuthenticationOptions, type HdfsWebHdfsAuthenticationPolicy,
   type HdfsWebHdfsIdentity,
 } from './webhdfs-authentication.js';
+import { acceptRawRequestLines } from './webhdfs-request-line.js';
 import {
   webHdfsContentSummary, webHdfsEcPolicy, webHdfsFileStatus, webHdfsJson, webHdfsQuota, webHdfsStoragePolicy,
 } from './webhdfs-json.js';
@@ -106,21 +106,14 @@ function sendError(response: ServerResponse, error: unknown): void {
     response.destroy(error instanceof Error ? error : undefined);
     return;
   }
-  const exception = error instanceof Error ? error.constructor.name : 'IOException';
-  const packages: Readonly<Record<string, string>> = {
-    AccessControlException: 'org.apache.hadoop.security', FileNotFoundException: 'java.io',
-    FileAlreadyExistsException: 'org.apache.hadoop.fs', DirectoryNotEmptyException: 'org.apache.hadoop.fs',
-    ParentNotDirectoryException: 'org.apache.hadoop.fs', QuotaExceededException: 'org.apache.hadoop.hdfs.protocol',
-    SafeModeException: 'org.apache.hadoop.hdfs.server.namenode', UnsupportedOperationException: 'java.lang',
-    IllegalArgumentException: 'java.lang', RangeError: 'java.lang',
-  };
-  const name = exception === 'RangeError' ? 'IllegalArgumentException'
-    : Object.hasOwn(packages, exception) ? exception : 'IOException';
-  const packageName = packages[exception] ?? 'java.io';
+  const javaClassName = error instanceof RemoteRpcException && /^(?:java|javax|org)\./.test(error.remoteClassName)
+    ? error.remoteClassName : getHadoopRpcExceptionClassName(error);
+  const name = javaClassName.slice(javaClassName.lastIndexOf('.') + 1);
   const status = name === 'AccessControlException' ? 403 : name === 'FileNotFoundException' ? 404
     : name === 'IllegalArgumentException' ? 400 : 500;
   sendJson(response, { RemoteException: {
-    exception: name, javaClassName: `${packageName}.${name}`, message: error instanceof Error ? error.message : String(error),
+    exception: name, javaClassName, message: error instanceof RemoteRpcException ? error.remoteMessage
+      : error instanceof Error ? error.message : String(error),
   } }, status);
 }
 
@@ -233,6 +226,11 @@ const methods: Readonly<Record<string, string>> = Object.freeze({
   DELETE: 'DELETE', DELETESNAPSHOT: 'DELETE',
 });
 
+/** An upload can take any time, so only TCP keep-alive ends the ones whose client is gone. Headers still have a limit. */
+const uploadServerOptions = {
+  requestTimeout: 0, headersTimeout: 60_000, keepAlive: true, keepAliveInitialDelay: 60_000,
+} as const;
+
 /** Serves the WebHDFS REST API over HTTP and HTTPS. */
 export class HdfsWebHdfsServer {
   readonly #configuration: HdfsConfiguration;
@@ -276,8 +274,11 @@ export class HdfsWebHdfsServer {
       this.#requests.add(work);
       void work.catch(() => response.destroy());
     };
-    this.#http = this.#httpAddress === undefined ? undefined : createHttpServer(listener);
-    this.#https = this.#httpsAddress === undefined ? undefined : createHttpsServer(options.tls!, listener);
+    this.#http = this.#httpAddress === undefined ? undefined : createHttpServer(uploadServerOptions, listener);
+    this.#https = this.#httpsAddress === undefined ? undefined
+      : createHttpsServer({ ...uploadServerOptions, ...options.tls }, listener);
+    if (this.#http !== undefined) acceptRawRequestLines(this.#http, 'connection');
+    if (this.#https !== undefined) acceptRawRequestLines(this.#https, 'secureConnection');
   }
 
   async listen(): Promise<void> {
@@ -399,8 +400,8 @@ export class HdfsWebHdfsServer {
           for await (const chunk of request) await output.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
           await output.close();
         } catch (error) {
-          try { await output.abort(); }
-          catch (cleanupError) { throw new AggregateError([error, cleanupError], 'WebHDFS upload cleanup failed'); }
+          // Like Hadoop, close the file with the data that arrived, so that its lease does not block a new upload.
+          await output.close().catch(() => undefined);
           throw error;
         }
         if (operation === 'CREATE') {

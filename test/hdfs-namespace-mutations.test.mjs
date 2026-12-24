@@ -25,15 +25,15 @@ async function withNamespace(run, options = {}) {
 it('validates policy changes and striped file operations', () => withNamespace(async ns => {
   await createFile(ns, '/data/file');
   await ns.createSymlink('/data/link', '/data/file', directory, root);
-  await expect(ns.setStoragePolicy('/data/link', 7, root)).rejects.toThrow(/files and directories/);
+  await expect(ns.setStoragePolicy('/data/link', 7, root)).rejects.toThrow('/data/file');
   await expect(ns.setStoragePolicy('/data/file', 99, root)).rejects.toThrow(/Unknown HDFS storage policy/);
-  await expect(ns.setErasureCodingPolicy('/data/file', 'RS-3-2-1024k', root)).rejects.toThrow(/directories/);
   await expect(ns.unsetErasureCodingPolicy('/data', root)).rejects.toThrow(/explicitly set/);
   await expect(ns.setErasureCodingPolicy('/data', 'unknown', root)).rejects.toThrow(/not enabled/);
   await expect(ns.updateErasureCodingPolicy('RS-3-2-1024k', 'remove')).rejects.toThrow(/System/);
   await expect(ns.updateErasureCodingPolicy('unknown', 'enable')).rejects.toThrow(/does not exist/);
   await ns.updateErasureCodingPolicy('RS-3-2-1024k', 'enable');
   await ns.updateErasureCodingPolicy('RS-3-2-1024k', 'enable');
+  await expect(ns.setErasureCodingPolicy('/data/file', 'RS-3-2-1024k', root)).rejects.toThrow(/director/);
   await ns.setErasureCodingPolicy('/data', 'RS-3-2-1024k', root);
   await ns.setErasureCodingPolicy('/data', 'RS-3-2-1024k', root);
   await createFile(ns, '/data/striped');
@@ -41,7 +41,7 @@ it('validates policy changes and striped file operations', () => withNamespace(a
   await ns.append('/data/striped', 'writer', root, 'localhost', true);
   await ns.complete('/data/striped', 'writer', undefined, root);
   await expect(ns.truncate('/data/striped', 0n, 'writer', 'localhost', root)).rejects.toThrow(/Striped block/);
-  await expect(ns.truncate('/data/file', -1n, 'writer', 'localhost', root)).rejects.toThrow(RangeError);
+  await expect(ns.truncate('/data/file', -1n, 'writer', 'localhost', root)).rejects.toThrow(/Invalid HDFS truncate length/);
   await expect(ns.truncate('/data/file', 1n, 'writer', 'localhost', root)).rejects.toThrow(/larger/);
   await ns.unsetErasureCodingPolicy('/data', root);
   await ns.updateErasureCodingPolicy('RS-3-2-1024k', 'disable');
@@ -53,8 +53,8 @@ it('enforces storage satisfier permissions and queue limits', () => {
     .set('dfs.storage.policy.satisfier.max.outstanding.paths', '1')
     .set('dfs.storage.policy.permissions.superuser-only', 'true');
   return withNamespace(async ns => {
-    await expect(ns.setStoragePolicy('/data', 7, user)).rejects.toThrow(/superuser/);
-    await expect(ns.getNextSPSPath(user)).rejects.toThrow(/superuser/);
+    await expect(ns.setStoragePolicy('/data', 7, user)).rejects.toThrow(/Superuser privilege is required/);
+    await expect(ns.getNextSPSPath(user)).rejects.toThrow(/Superuser privilege is required/);
     await createFile(ns, '/data/empty');
     await ns.satisfyStoragePolicy('/data/empty', root);
     expect(await ns.getNextSPSPath(root)).toBeUndefined();
@@ -83,12 +83,14 @@ it('validates file creation before replacing an existing entry', () => withNames
   await expect(create({ blockSize: 0n })).rejects.toThrow(/block size/);
   await expect(create({ clientName: '' })).rejects.toThrow(/client name/);
   await expect(ns.createFile('/data/file', file, root)).rejects.toThrow(/already exists/);
-  await expect(ns.createFile('/data', { ...file, overwrite: true }, root)).rejects.toThrow(/not a regular file/);
+  await expect(ns.createFile('/data', { ...file, overwrite: true }, root)).rejects.toThrow(/already exists as a directory/);
   expect((await ns.getEntryWithSymlinkResolution('/data/file', root)).entry.fileId).toBe(original.fileId);
   const replacement = await create({});
   expect(replacement.overwritten.fileId).toBe(original.fileId);
   expect(replacement.entry.fileId).not.toBe(original.fileId);
-  await expect(create({})).rejects.toThrow(/already being written/);
+  await expect(create({ overwrite: false })).rejects.toThrow(/already being written/);
+  const again = await create({});
+  expect(again.overwritten).toMatchObject({ fileId: replacement.entry.fileId, underConstruction: true });
   await ns.complete('/data/file', 'writer', undefined, root);
 }));
 
@@ -105,7 +107,7 @@ it('enforces attribute creation, replacement, limits, and protected names', () =
   expect((await ns.getXAttrs('/data/file', [attr('a')], root))[0].value.toString()).toBe('updated');
   await ns.removeXAttr('/data/file', attr('b'), root);
   await expect(ns.removeXAttr('/data/file', attr('b'), root)).rejects.toThrow(/No matching/);
-  await expect(ns.getXAttrs('/.reserved/raw/data/file', undefined, user)).rejects.toThrow(/reserved raw/);
+  expect(await ns.getXAttrs('/.reserved/raw/data/file', undefined, user)).toEqual([{ ...attr('a'), value: Buffer.from('updated') }]);
   await expect(ns.setXAttr('/data/file', { namespace: Namespace.TRUSTED, name: 'tag' }, defaultXAttrSetFlags, user))
     .rejects.toThrow(/permission/);
   const unreadable = { namespace: Namespace.SECURITY, name: 'hdfs.unreadable.by.superuser' };
@@ -123,7 +125,8 @@ it('preserves namespace entries when a rename is rejected', () => withNamespace(
   await ns.mkdirs('/data/target/file', directory, root);
   const rename = (from, to, overwrite = false) => ns.renameWithOptions(from, to, root, overwrite);
   expect(await ns.rename('/', '/data/elsewhere', root)).toBe(false);
-  expect(await ns.rename('/data/file', '/', root)).toBe(false);
+  expect(await ns.rename('/data/file', '/', root)).toBe(true);
+  expect(await ns.rename('/file', '/data', root)).toBe(true);
   expect(await ns.rename('/data/missing', '/data/elsewhere', root)).toBe(false);
   expect(await ns.rename('/data/file', '/data/file', root)).toBe(true);
   await expect(rename('/data/file', '/data/file')).rejects.toThrow(/are the same/);
@@ -138,7 +141,8 @@ it('preserves namespace entries when a rename is rejected', () => withNamespace(
   await ns.createSnapshot('/data/target/source', 'saved', root);
   await expect(rename('/data/source', '/data/target/source', true)).rejects.toThrow(/has snapshots/);
   await ns.createFile('/data/open', file, root);
-  await expect(rename('/data/open', '/data/closed')).rejects.toThrow(/being written/);
+  await rename('/data/open', '/data/moved');
+  await ns.complete('/data/moved', 'writer', undefined, root);
   expect((await ns.getEntryWithSymlinkResolution('/data/file', root)).entry.path).toBe('/data/file');
 }));
 
@@ -181,11 +185,9 @@ it('protects encryption zones during active re-encryption and across boundaries'
 
 it('keeps open files and encryption metadata consistent during mutations', () => withNamespace(async ns => {
   await ns.createFile('/data/open', file, root);
-  await expect(ns.delete('/data/open', false, root)).rejects.toThrow(/being written/);
-  await expect(ns.delete('/data', true, root)).rejects.toThrow(/being written/);
   await expect(ns.setPermission('/data/open', 0o600, user)).rejects.toThrow(/Permission denied/);
-  await ns.complete('/data/open', 'writer', undefined, root);
   expect((await ns.delete('/data/open', false, root)).result).toBe(true);
+  await expect(ns.complete('/data/open', 'writer', undefined, root)).rejects.toThrow(/does not exist/);
 
   await ns.mkdirs('/data/zone', directory, root);
   await ns.createEncryptionZone('/data/zone', 'key', 2, root);
@@ -193,8 +195,9 @@ it('keeps open files and encryption metadata consistent during mutations', () =>
   const info = { cipherSuite: 2, cryptoProtocolVersion: 2, keyName: 'key', ezKeyVersionName: 'key@0',
     encryptedDataEncryptionKey: Buffer.alloc(16, 1), iv: Buffer.alloc(16, 2) };
   const create = options => ns.createFile('/data/zone/file', { ...file, ...options }, root);
-  await expect(ns.createFile('/data/zone/file', { ...file, raw: true }, user)).rejects.toThrow(/superuser/);
-  await expect(create({ raw: true, encryption: { zone, info } })).rejects.toThrow(/Raw HDFS files/);
+  const raw = '/.reserved/raw/data/zone/file';
+  await expect(ns.createFile(raw, file, user)).rejects.toThrow(/Superuser/);
+  await expect(ns.createFile(raw, { ...file, encryption: { zone, info } }, root)).rejects.toThrow(/Raw HDFS files/);
   await expect(create({})).rejects.toThrow(/encryption zone changed/);
   await expect(create({ encryption: { zone, info: { ...info, keyName: 'other' } } }))
     .rejects.toThrow(/encryption zone changed/);

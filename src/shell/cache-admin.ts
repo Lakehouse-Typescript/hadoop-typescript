@@ -6,7 +6,7 @@ import {
   type HdfsCacheDirectiveInfo, type HdfsCachePoolInfo,
 } from '../hdfs/protocol/cache-directives.js';
 import { CommandContext, type ShellIO } from './command-context.js';
-import { FileSystemPool, parseOptions, requireArgs, ShellUsageError, writeOutput } from './common.js';
+import { FileSystemPool, isHelpOption, parseOptions, requireArgs, ShellUsageError, writeOutput } from './common.js';
 import { parseGenericOptions, type FsShellOptions } from './fs-shell.js';
 
 const usage: Readonly<Record<string, string>> = Object.freeze({
@@ -42,7 +42,7 @@ export class CacheAdmin {
     try {
       const args = parseGenericOptions(arguments_, configuration);
       const command = args.shift();
-      if (command === undefined || command === '-help') {
+      if (command === undefined || isHelpOption(command)) {
         const names = args.length === 0 ? Object.keys(usage) : args.map((name) => name.startsWith('-') ? name : '-' + name);
         for (const name of names) {
           if (!Object.hasOwn(usage, name)) throw new ShellUsageError('Unknown command: ' + name);

@@ -118,7 +118,8 @@ it('writes multiple striped groups and reconstructs an unavailable data cell', a
       expect(getPolicy).toHaveBeenCalled();
       getPolicy.mockResolvedValue(undefined);
       await expect(client.readRange('/ec/appended')).rejects.toThrow(/no erasure coding policy/);
-      await expect(session.seekToNewSource(0)).rejects.toThrow(/no erasure coding policy/);
+      expect(await session.seekToNewSource(0)).toBe(false);
+      await expect(client.createReadSession('/ec/appended').seekToNewSource(0)).rejects.toThrow(/no erasure coding policy/);
     } finally { await session.close(); getPolicy.mockRestore(); withoutPolicy.mockRestore(); }
     const tiny = await client.createOutputStream('/ec/tiny', { blockSize: 2048 });
     try { await tiny.write(Buffer.alloc(100, 19)); } finally { await tiny.close(); }

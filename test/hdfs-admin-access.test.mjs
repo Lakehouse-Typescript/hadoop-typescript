@@ -35,14 +35,14 @@ it('applies NameNode administration permissions and reports invalid file paths',
       HdfsDataNodeReportType.IN_MAINTENANCE]) {
       expect(await admin.getDatanodeReport(type)).toEqual([]);
     }
-    await expect(ordinary.getDatanodeReport()).rejects.toThrow(/superuser/);
-    await expect(ordinary.getDatanodeStorageReport()).rejects.toThrow(/superuser/);
-    await expect(service.getBlockKeys()).rejects.toThrow(/superuser/);
+    await expect(ordinary.getDatanodeReport()).rejects.toThrow(/Superuser privilege is required/);
+    await expect(ordinary.getDatanodeStorageReport()).rejects.toThrow(/Superuser privilege is required/);
+    await expect(service.getBlockKeys()).rejects.toThrow(/Superuser privilege is required/);
     const definition = { schema: { codecName: 'rs', dataUnits: 3, parityUnits: 2 }, cellSize: 1024 };
-    await expect(ordinary.addErasureCodingPolicies([definition])).rejects.toThrow(/superuser/);
-    await expect(ordinary.enableErasureCodingPolicy('RS-3-2-1024k')).rejects.toThrow(/superuser/);
-    await expect(ordinary.disableErasureCodingPolicy('RS-3-2-1024k')).rejects.toThrow(/superuser/);
-    await expect(ordinary.removeErasureCodingPolicy('RS-3-2-1024k')).rejects.toThrow(/superuser/);
+    await expect(ordinary.addErasureCodingPolicies([definition])).rejects.toThrow(/Superuser privilege is required/);
+    await expect(ordinary.enableErasureCodingPolicy('RS-3-2-1024k')).rejects.toThrow(/Superuser privilege is required/);
+    await expect(ordinary.disableErasureCodingPolicy('RS-3-2-1024k')).rejects.toThrow(/Superuser privilege is required/);
+    await expect(ordinary.removeErasureCodingPolicy('RS-3-2-1024k')).rejects.toThrow(/Superuser privilege is required/);
   } finally {
     await fs?.close();
     admin?.close(); ordinary?.close(); service?.close();

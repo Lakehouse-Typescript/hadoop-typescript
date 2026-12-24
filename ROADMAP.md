@@ -42,6 +42,8 @@ its compatibility reference.
 - Run filesystem shell commands through the TypeScript API and the
   `hadoop-fs` CLI, including globbing, staged copies, trash, metadata,
   quotas, checksums, ACLs, extended attributes, snapshots and storage policies.
+  Search trees with `-find`, decode compressed, SequenceFile and Avro files with
+  `-text`, and expire trash checkpoints with `-expunge`.
 - Compare HDFS snapshots through full reports and paginated listings, including
   renames and reverse comparisons. Expose the same comparisons through WebHDFS
   and the `-snapshotDiff` shell command.

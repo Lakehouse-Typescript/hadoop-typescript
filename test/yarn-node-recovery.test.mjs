@@ -1,3 +1,4 @@
+import { connectWithNMToken, signNMToken } from './helpers/yarn-nm-client.mjs';
 import { isolateYarnConfiguration } from './helpers/yarn-test-configuration.mjs';
 import { mkdtemp, readFile, rm as removeDirectory } from 'node:fs/promises';
 import { tmpdir, userInfo } from 'node:os';
@@ -6,9 +7,10 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { expect, it } from 'vitest';
 import { YarnConfiguration } from '../src/common/config/index.js';
 import { YarnClient, YarnNodeManagerServer, YarnResourceManagerServer } from '../src/yarn/index.js';
-import { YarnContainerManagementClient } from '../src/yarn/client/container-management-client.js';
 import { encodeYarnContainerLaunchContext } from '../src/yarn/protocol/container-management-protocol.js';
 import { YarnContainerState } from '../src/yarn/protocol/scheduling-protocol.js';
+
+const nmTokenMasterKey = Buffer.from('node manager token test key');
 
 it('restores a supervised container after a NodeManager restart and records a failed recovery', async () => {
   const root = await mkdtemp(join(tmpdir(), 'yarn-node-recovery-'));
@@ -19,7 +21,7 @@ it('restores a supervised container after a NodeManager restart and records a fa
   configuration.set('yarn.nodemanager.local-dirs', join(root, 'local'));
   configuration.set('yarn.resourcemanager.nodemanagers.heartbeat-interval-ms', '60000');
   const rm = new YarnResourceManagerServer({ host: '127.0.0.1', port: 0, resourceTrackerPort: 0,
-    schedulerPort: 0, adminPort: 0, webappPort: 0, configuration });
+    schedulerPort: 0, adminPort: 0, webappPort: 0, configuration, nmTokenMasterKey });
   const started = [], recovered = [];
   let failRecovery = false, failCleanup = false, cleanupCalls = 0, nm, client, containers;
   const localizer = {
@@ -61,6 +63,7 @@ it('restores a supervised container after a NodeManager restart and records a fa
     for (let i = 0; i < 100 && started.length === 0; i++) { await nm.heartbeat(); await sleep(10); }
     expect(started).toHaveLength(1);
     const id = started[0].input.containerId;
+    const nmToken = signNMToken(nmTokenMasterKey, { host: '127.0.0.1', port }, id.applicationAttemptId, userInfo().username);
     const snapshot = async () => JSON.parse(await readFile(join(root, 'state', 'containers.json'), 'utf8'));
     expect((await snapshot()).containers[0].executorRecoveryState).toBe('process-1');
 
@@ -69,8 +72,7 @@ it('restores a supervised container after a NodeManager restart and records a fa
     expect(recovered).toHaveLength(1);
     expect(recovered[0].recoveryState).toBe('process-1');
     expect(recovered[0].input.containerId).toEqual(id);
-    containers = await YarnContainerManagementClient.connect({ host: '127.0.0.1', port, configuration,
-      userInfo: { effectiveUser: userInfo().username } });
+    containers = await connectWithNMToken(nmToken, configuration);
     expect((await containers.getContainerStatuses([id])).statuses[0].state).toBe(YarnContainerState.RUNNING);
 
     containers.close(); containers = undefined;
@@ -78,16 +80,14 @@ it('restores a supervised container after a NodeManager restart and records a fa
     failRecovery = true; failCleanup = true;
     await startNode(port);
     expect(recovered).toHaveLength(2);
-    containers = await YarnContainerManagementClient.connect({ host: '127.0.0.1', port, configuration,
-      userInfo: { effectiveUser: userInfo().username } });
+    containers = await connectWithNMToken(nmToken, configuration);
     const status = (await containers.getContainerStatuses([id])).statuses[0];
     expect(status.state).toBe(YarnContainerState.COMPLETE);
     expect(status.diagnostics).toContain('process is unavailable');
     containers.close(); containers = undefined;
     await nm.close();
     await startNode(port);
-    containers = await YarnContainerManagementClient.connect({ host: '127.0.0.1', port, configuration,
-      userInfo: { effectiveUser: userInfo().username } });
+    containers = await connectWithNMToken(nmToken, configuration);
     const retried = (await containers.getContainerStatuses([id])).statuses[0];
     expect(retried.diagnostics.match(/localization cleanup failed/g)).toHaveLength(2);
     containers.close(); containers = undefined;

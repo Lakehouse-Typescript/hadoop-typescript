@@ -33,6 +33,22 @@ async function readReplica(store, id, generation, length) {
   } finally { await replica.file.close(); await replica.metadata.close(); }
 }
 
+it('shows readers only the data that the whole pipeline has acknowledged', () => withStore(async store => {
+  const writer = await store.beginWrite(block, checksum);
+  const visibleLength = () => store.getReplicaVisibleLength(block.blockPoolId, 42n, 10n);
+  expect(await visibleLength()).toBe(0n);
+  await writer.write(content.subarray(0, 700), 0n, false, false);
+  expect(await visibleLength()).toBe(0n);
+  writer.acknowledge(700n);
+  await writer.write(content.subarray(700), 700n, false, false);
+  expect(await visibleLength()).toBe(700n);
+  // The checksum on disk covers more of the last chunk than a reader may see.
+  expect((await readReplica(store, 42n, 10n, 700n)).bytes).toEqual(content.subarray(0, 700));
+  await writer.suspend();
+  expect(await visibleLength()).toBe(700n);
+  expect((await readReplica(store, 42n, 10n, 700n)).bytes).toEqual(content.subarray(0, 700));
+}));
+
 it('reads visible packets, handles retransmission, and finalizes an append', () => withStore(async store => {
   const writer = await store.beginWrite(block, checksum);
   await writer.write(content.subarray(0, 650), 0n, true);
@@ -71,7 +87,7 @@ it('suspends an append for recovery and safely repeats a truncated result', () =
   const append = await store.beginAppend(block, 11n, 750n, checksum);
   await append.write(content.subarray(750), 750n, false);
   await append.abort();
-  expect(await store.getReplicaVisibleLength(block.blockPoolId, 42n, 11n)).toBe(-1n);
+  expect(await store.getReplicaVisibleLength(block.blockPoolId, 42n, 11n)).toBe(1200n);
   await expect(store.openBlock(block.blockPoolId, 42n, 11n)).rejects.toThrow(/not finalized/);
   const recovery = await store.initReplicaRecovery(block.blockPoolId, 42n, 11n, 12n);
   expect(recovery).toMatchObject({ state: State.RUR, originalState: State.RBW, recoveryId: 12n });

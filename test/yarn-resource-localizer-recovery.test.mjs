@@ -45,6 +45,12 @@ it('checks public resource trees and reports invalid localization settings', asy
     await expect(localize([['file', { ...plain, resource: { ...plain.resource, port: 10 } }]])).rejects.toThrow(/without a host/);
     await expect(localize([['file', { ...plain, resource: { ...plain.resource, host: 'localhost', port: -1 } }]])).rejects.toThrow(/invalid port/);
     await expect(localize([['file', { ...plain, resource: { ...plain.resource, scheme: 'invalid scheme' } }]])).rejects.toThrow(/URL is invalid/);
+    for (const prefix of ['file:', 'file://']) {
+      config.set('yarn.nodemanager.local-dirs', prefix + join(root, 'uri'));
+      const empty = await localize([]);
+      expect(empty.workDirectory.startsWith(join(root, 'uri'))).toBe(true);
+      await localizer.cleanup(empty);
+    }
     config.set('yarn.nodemanager.local-dirs', 'hdfs://cluster/local');
     await expect(localize([])).rejects.toThrow(/file filesystem/);
   } finally { await rm(root, { recursive: true, force: true }); }

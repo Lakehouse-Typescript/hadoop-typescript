@@ -250,6 +250,7 @@ export class YarnJobHistory {
         const pairs = attempts.get(task.taskId);
         const first = pairs?.get(1)?.started?.timeMs ?? start;
         yield event('TASK_STARTED', 'TaskStarted', { taskid, taskType: kind, startTime: BigInt(first), splitLocations: '' });
+        let taskFinish = 0;
         for (let number = 1; number <= task.attempts; number += 1) {
           const pair = pairs?.get(number);
           const won = result?.attempt === number;
@@ -261,6 +262,7 @@ export class YarnJobHistory {
           const host = started?.host ?? ended?.host ?? 'unknown';
           const taskPort = started?.port ?? ended?.port ?? 0;
           const endTime = ended?.timeMs ?? finish;
+          if (won || result === undefined) taskFinish = Math.max(taskFinish, endTime);
           const startTime = started?.timeMs ?? Math.max(start, endTime - (won ? result?.durationMs ?? 0 : 0));
           const outcome = won ? 'SUCCEEDED' : ended?.state ?? 'KILLED';
           const prefix = isMap ? 'MAP' : 'REDUCE';
@@ -289,7 +291,7 @@ export class YarnJobHistory {
             });
           }
         }
-        const common = { taskid, taskType: kind, finishTime: BigInt(finish) };
+        const common = { taskid, taskType: kind, finishTime: BigInt(taskFinish) };
         if (task.state === 'SUCCEEDED' && result !== undefined) {
           yield event('TASK_FINISHED', 'TaskFinished', {
             ...common, status: 'SUCCEEDED', counters: historyCounters(counters),

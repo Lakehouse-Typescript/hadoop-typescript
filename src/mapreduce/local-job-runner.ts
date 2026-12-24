@@ -10,9 +10,10 @@ import {
   UnsupportedOperationException,
 } from '../common/fs/errors.js';
 import { Path } from '../common/fs/path.js';
+import { Text } from '../common/io/bytes-writable.js';
+import { DataInputBuffer } from '../common/io/data-input-buffer.js';
 import { DataOutputBuffer } from '../common/io/data-output-buffer.js';
 import { CompressionCodecFactory } from '../common/io/compression-codec-factory.js';
-import { WritableUtils } from '../common/io/writable-utils.js';
 import type { CompressionCodec } from '../common/io/compression-codec.js';
 import type { RawComparator } from '../common/io/writable-comparator.js';
 import type { Writable } from '../common/io/writable.js';
@@ -54,7 +55,6 @@ import {
   LocalShuffleWorkspace,
   compactSortedRuns,
   compressShuffleSegments,
-  createSpillFileCounter,
   decompressShuffleSegments,
   disposeSegments,
   openMergedRecords,
@@ -65,7 +65,6 @@ import type {
   LocalShuffleClasses,
   LocalShuffleRecord,
   LocalShuffleSegment,
-  SpillFileCounter,
 } from './local-shuffle.js';
 
 export const MAPREDUCE_FRAMEWORK_NAME = 'mapreduce.framework.name';
@@ -98,7 +97,7 @@ export class LocalJobRunner {
     if (numberOfReducers < 0) {
       throw new IllegalArgumentException(`Number of reduce tasks must be nonnegative: ${numberOfReducers}`);
     }
-    const splits = await inputFormat.getSplits(inputFileSystem, inputPaths);
+    const splits = sortSplitsBySize(await inputFormat.getSplits(inputFileSystem, inputPaths));
     const parent = outputPath.getParent();
     if (parent === undefined) throw new HadoopIOException(`Output path must have a parent directory: ${outputPath}`);
     if (!await outputFileSystem.mkdirs(parent)) {
@@ -133,11 +132,6 @@ export class LocalJobRunner {
       const taskOutputCommitter = outputCommitter;
       const mapperClass = job.getMapperClass();
       const combinerClass = numberOfReducers > 0 ? job.getCombinerClass() : undefined;
-      const outputClasses: LocalShuffleClasses = {
-        configuration,
-        keyClass: job.getOutputKeyClass() as WritableClass,
-        valueClass: job.getOutputValueClass() as WritableClass,
-      };
       const mapOutputClasses = numberOfReducers === 0 ? undefined : {
         configuration,
         keyClass: job.getMapOutputKeyClass() as WritableClass,
@@ -153,9 +147,7 @@ export class LocalJobRunner {
       const mapOutputCodec = mapOutputCompressionEnabled
         ? getMapOutputCompressionCodec(configuration)
         : undefined;
-      const partitioner = numberOfReducers > 0
-        ? instantiate<Partitioner>(job.getPartitionerClass())
-        : undefined;
+      const partitioner = numberOfReducers > 0 ? createPartitioner(job, numberOfReducers) : undefined;
       const mapMaxAttempts = getMaxTaskAttempts(
         configuration,
         MRJobConfig.MAP_MAX_ATTEMPTS,
@@ -196,18 +188,16 @@ export class LocalJobRunner {
               reader = taskInputFormat.createRecordReader();
               await reader.initialize(fileSystem, split);
               let mapOutputSpiller: LocalMapOutputSpiller | undefined;
-              let spillCounter: SpillFileCounter | undefined;
               if (numberOfReducers === 0) {
-                outputSpool = new LocalRecordSpool(shuffleWorkspace, outputClasses, `map-output-${splitIndex}`);
+                outputSpool = new LocalRecordSpool(shuffleWorkspace, configuration, `map-output-${splitIndex}`);
               } else {
-                spillCounter = createSpillFileCounter(configuration);
                 mapOutputSpiller = new LocalMapOutputSpiller(
                   shuffleWorkspace,
                   mapOutputClasses!,
                   partitioner!,
                   numberOfReducers,
                   sortComparator!,
-                  spillCounter,
+                  undefined,
                   (recordCount) => attemptCounters
                     .getCounter(TASK_COUNTER_GROUP, TaskCounter.SPILLED_RECORDS)
                     .increment(recordCount),
@@ -239,7 +229,6 @@ export class LocalJobRunner {
                   new Path(attemptOutputDirectory, taskFileName(configuration, 'm', splitIndex)),
                   configuration,
                   outputSpool!,
-                  outputClasses,
                 );
                 await outputSpool!.close();
                 outputSpool = undefined;
@@ -262,7 +251,6 @@ export class LocalJobRunner {
                   sortComparator!,
                   combinerGroupingComparator!,
                   configuration,
-                  spillCounter!,
                   taskAttemptID,
                   attemptCounters,
                 );
@@ -353,11 +341,7 @@ export class LocalJobRunner {
                     },
                   );
                   source = openMergedRecords(compactedRuns, mapOutputClasses!, sortComparator!);
-                  outputSpool = new LocalRecordSpool(
-                    shuffleWorkspace,
-                    outputClasses,
-                    `reduce-output-${reduceIndex}`,
-                  );
+                  outputSpool = new LocalRecordSpool(shuffleWorkspace, configuration, `reduce-output-${reduceIndex}`);
                   const reducer = instantiate<Reducer>(job.getReducerClass());
                   await reducer.run(new LocalReducerContext(
                     source,
@@ -382,7 +366,6 @@ export class LocalJobRunner {
                     new Path(attemptOutputDirectory, taskFileName(configuration, 'r', reduceIndex)),
                     configuration,
                     outputSpool,
-                    outputClasses,
                   );
                   await outputSpool.close();
                   outputSpool = undefined;
@@ -549,7 +532,7 @@ export class LocalMapperContext implements MapperContext<unknown, unknown, unkno
 
 export class LocalReducerContext implements ReducerContext<unknown, unknown, unknown, unknown> {
   #currentKey: Writable | null = null;
-  #groupKeyBytes: Buffer | undefined;
+  #currentKeyBytes: Buffer | undefined;
   #firstValueRecord: LocalShuffleRecord | undefined;
   #pendingRecord: LocalShuffleRecord | undefined;
   #valuesIterator: Iterator<unknown> | undefined;
@@ -589,16 +572,12 @@ export class LocalReducerContext implements ReducerContext<unknown, unknown, unk
     this.#drainCurrentGroup();
     const first = this.#pendingRecord ?? this.source.next();
     this.#pendingRecord = undefined;
-    if (first === undefined) {
-      this.#currentKey = null;
-      this.#groupKeyBytes = undefined;
-      return false;
-    }
+    // The last key stays current, so cleanup() can still read it.
+    if (first === undefined) return false;
     if (this.mode === 'reduce') {
       this.counters.getCounter(TASK_COUNTER_GROUP, TaskCounter.REDUCE_INPUT_GROUPS).increment();
     }
-    this.#currentKey = first.key;
-    this.#groupKeyBytes = first.serializedKey;
+    this.#readKey(first);
     this.#firstValueRecord = first;
     this.#valuesIterator = undefined;
     this.#groupComplete = false;
@@ -637,6 +616,13 @@ export class LocalReducerContext implements ReducerContext<unknown, unknown, unk
     ).increment();
   }
 
+  /** Reads every key into the same object, so a reducer's key follows the value it is reading, as in Hadoop. */
+  #readKey(record: LocalShuffleRecord): void {
+    if (this.#currentKey === null) this.#currentKey = record.key;
+    else this.#currentKey.readFields(new DataInputBuffer(record.serializedKey));
+    this.#currentKeyBytes = record.serializedKey;
+  }
+
   #drainCurrentGroup(): void {
     if (this.#groupComplete || this.#currentKey === null) return;
     this.#valuesIterator ??= this.#createValuesIterator();
@@ -656,13 +642,14 @@ export class LocalReducerContext implements ReducerContext<unknown, unknown, unk
           context.#groupComplete = true;
           return;
         }
+        const currentKeyBytes = context.#currentKeyBytes!;
         const compared = context.groupingComparator.compare(
+          currentKeyBytes,
+          0,
+          currentKeyBytes.byteLength,
           record.serializedKey,
           0,
           record.serializedKey.byteLength,
-          context.#groupKeyBytes!,
-          0,
-          context.#groupKeyBytes!.byteLength,
         );
         if (!Number.isFinite(compared)) {
           throw new HadoopIOException('Reducer grouping comparator returned a non-finite value');
@@ -672,6 +659,7 @@ export class LocalReducerContext implements ReducerContext<unknown, unknown, unk
           context.#groupComplete = true;
           return;
         }
+        context.#readKey(record);
       }
       context.#groupComplete = true;
     })();
@@ -690,7 +678,6 @@ export async function combineMapOutputSegments(
   sortComparator: RawComparator<unknown>,
   groupingComparator: RawComparator<unknown>,
   configuration: Configuration,
-  counter: SpillFileCounter,
   taskAttemptID: TaskAttemptID,
   attemptCounters: Counters,
 ): Promise<LocalShuffleSegment[]> {
@@ -700,7 +687,8 @@ export async function combineMapOutputSegments(
     partitioner,
     numberOfPartitions,
     sortComparator,
-    counter,
+    // Hadoop limits the spills of the map output buffer, not the files its combiner writes.
+    { count: 0, limit: -1 },
     (recordCount) => attemptCounters
       .getCounter(TASK_COUNTER_GROUP, TaskCounter.SPILLED_RECORDS)
       .increment(recordCount),
@@ -739,31 +727,23 @@ export async function writeSpool(
   outputPath: Path,
   configuration: Configuration,
   spool: LocalRecordSpool,
-  classes: LocalShuffleClasses,
 ): Promise<void> {
   const segment = spool.finish();
-  const source = openRecordSegment(segment, classes);
   let writer: RecordWriter | undefined;
   let failure: unknown;
   try {
     const outputFormat = instantiate<OutputFormat>(outputFormatClass);
     writer = await outputFormat.getRecordWriter(fileSystem, outputPath, configuration);
-    let record: LocalShuffleRecord | undefined;
-    while ((record = source.next()) !== undefined) await writer.write(record.key, record.value);
+    for (const { key, value } of spool.read(segment)) await writer.write(key, value);
   } catch (error) {
     failure = error;
     throw error;
   } finally {
     let cleanupFailure: unknown;
     try {
-      source.close();
-    } catch (error) {
-      cleanupFailure = error;
-    }
-    try {
       disposeSegments([segment]);
     } catch (error) {
-      cleanupFailure ??= error;
+      cleanupFailure = error;
     }
     if (writer !== undefined) {
       try {
@@ -862,9 +842,25 @@ function updateFileSystemCounters(
   }
 }
 
+/** Orders splits as Hadoop's JobSubmitter does: the largest first, and equal sizes in listing order. */
+export function sortSplitsBySize<SPLIT extends HadoopInputSplit>(splits: readonly SPLIT[]): SPLIT[] {
+  return [...splits].sort((left, right) => {
+    const leftLength = left.getLength();
+    const rightLength = right.getLength();
+    return leftLength > rightLength ? -1 : leftLength < rightLength ? 1 : 0;
+  });
+}
+
+/** Hadoop uses the configured partitioner only when there is more than one reducer. */
+export function createPartitioner(job: Job, numberOfReducers: number): Partitioner {
+  return numberOfReducers > 1
+    ? instantiate<Partitioner>(job.getPartitionerClass())
+    : { getPartition: () => 0 };
+}
+
 export function getSplitRawBytes(split: HadoopInputSplit): number {
   const output = new DataOutputBuffer();
-  WritableUtils.writeString(output, split.className);
+  Text.writeString(output, split.className);
   split.write(output);
   return output.getLength();
 }

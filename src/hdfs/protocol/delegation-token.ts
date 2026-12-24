@@ -1,5 +1,5 @@
 import {
-  DataInputBuffer, DataOutputBuffer, IOException, ProtobufReader, ProtobufWriter, WritableUtils,
+  DataInputBuffer, DataOutputBuffer, IOException, ProtobufReader, ProtobufWriter, Text, WritableUtils,
 } from '../../common/io/index.js';
 
 export const HDFS_DELEGATION_TOKEN_KIND = 'HDFS_DELEGATION_TOKEN';
@@ -32,9 +32,9 @@ const maximumKeyLength = 1024 * 1024;
 
 export function writeHdfsDelegationTokenIdentifier(out: DataOutputBuffer, id: HdfsDelegationTokenIdentifier): void {
   out.writeByte(0);
-  WritableUtils.writeString(out, id.owner);
-  WritableUtils.writeString(out, id.renewer);
-  WritableUtils.writeString(out, id.realUser);
+  Text.writeString(out, id.owner);
+  Text.writeString(out, id.renewer);
+  Text.writeString(out, id.realUser);
   WritableUtils.writeVLong(out, id.issueDate);
   WritableUtils.writeVLong(out, id.maxDate);
   WritableUtils.writeVInt(out, id.sequenceNumber);
@@ -119,8 +119,8 @@ export function encodeHdfsDelegationTokenUrl(token: HdfsDelegationToken): string
   output.write(token.identifier);
   WritableUtils.writeVInt(output, token.password.byteLength);
   output.write(token.password);
-  WritableUtils.writeString(output, token.kind);
-  WritableUtils.writeString(output, token.service);
+  Text.writeString(output, token.kind);
+  Text.writeString(output, token.service);
   return output.toBuffer().toString('base64url');
 }
 

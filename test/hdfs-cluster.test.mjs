@@ -214,7 +214,7 @@ describe('HDFS filesystem over RPC and WebHDFS', () => {
       const extra = await run(cache, ['-addDirective', '-path', '/shell-admin/new', '-pool', 'shell-pool']);
       await run(cache, ['-removeDirective', /\d+/.exec(extra)[0]]);
       await run(cache, ['-listDirectives', '-id', /\d+/.exec(extra)[0]], 1);
-      expect(errors.join('')).toContain('No cache directive');
+      expect(errors.join('')).toContain('No directive with ID');
       await run(cache, ['-removeDirectives', '-path', '/shell-admin/file']);
       await run(cache, ['-removePool', 'shell-pool']);
       expect(await run(ec, ['-listPolicies'])).toContain('RS-3-2');

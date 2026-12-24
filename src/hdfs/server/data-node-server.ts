@@ -64,6 +64,7 @@ import {
   encodeSendHeartbeatRequest,
   type HdfsDataNodeStorageReport,
   type HdfsDataNodeBlockReport,
+  type HdfsDataNodeIncrementalBlockReport,
   type HdfsDataNodeCacheCommand,
   type HdfsDataNodeBlockTransfer,
   type HdfsDataNodeTransferTarget,
@@ -98,16 +99,23 @@ import { HdfsDataNodeCache, type HdfsLockedMemoryProvider } from './data-node-ca
 const dataTransferVersion = 28;
 const writeBlockOpcode = 80;
 const readBlockOpcode = 81;
+const transferBlockOpcode = 86;
 const blockChecksumOpcode = 85;
 const blockGroupChecksumOpcode = 90;
-const pipelineSetupCreate = 6;
 const pipelineSetupAppend = 0;
+const pipelineSetupAppendRecovery = 1;
+const pipelineSetupStreamingRecovery = 3;
+const pipelineCloseRecovery = 5;
+const pipelineSetupCreate = 6;
+const transferOpenReplica = 7;
+const transferFinalizedReplica = 8;
 const statusSuccess = 0;
 const statusError = 1;
 const statusChecksumOk = 6;
 const defaultMaximumPacketSize = 16 * 1024 * 1024;
 const defaultMaximumBlockLength = 2 * 1024 * 1024 * 1024;
 const maximumRequestLength = 1024 * 1024;
+const pipelineTimeoutExtensionMs = 5_000;
 const maximumUInt64 = 0xffffffffffffffffn;
 const defaultHeartbeatIntervalMs = 3_000;
 const defaultBlockReportIntervalMs = 21_600_000;
@@ -262,6 +270,27 @@ class DataNodePipelineSetupError extends IOException {
   }
 }
 
+/** Reports a write that this DataNode stored but a later pipeline member did not confirm. */
+class DownstreamPipelineError extends IOException {
+  readonly replies: readonly number[];
+
+  constructor(message: string, replies: readonly number[] = [statusError], options?: ErrorOptions) {
+    super(message, options);
+    this.replies = replies;
+  }
+}
+
+interface ReplicaWriter {
+  readonly sockets: Set<Duplex>;
+  readonly completion: Promise<void>;
+  stopped: boolean;
+}
+
+interface ReportedReplica {
+  readonly storageUuid: string;
+  readonly generationStamp: bigint;
+}
+
 /** Serves HDFS block reads and pipelined writes over DataTransfer v28. */
 export class HdfsDataNodeServer {
   readonly #configuration: HdfsConfiguration;
@@ -278,7 +307,7 @@ export class HdfsDataNodeServer {
   readonly #storageVolumes: HdfsDataNodeStorageVolume[];
   readonly #movingBlocks = new Set<bigint>();
   readonly #mutatingBlocks = new Set<bigint>();
-  readonly #writingBlocks = new Map<bigint, { readonly socket: Duplex; readonly completion: Promise<void> }>();
+  readonly #writingBlocks = new Map<bigint, ReplicaWriter>();
   readonly #movingBlockSources = new Map<bigint, HdfsDataNodeStorageVolume>();
   readonly #localMoveCompletions = new Set<Promise<void>>();
   readonly #pendingStorageMoves = new Map<bigint, { readonly path: string; readonly move: HdfsLocalStorageMove }>();
@@ -306,8 +335,11 @@ export class HdfsDataNodeServer {
   #blockReportTimer: NodeJS.Timeout | undefined;
   #blockReportTask: Promise<void> | undefined;
   #heartbeatRunning = false;
-  #blockStoreRevision = 0;
-  #reportedBlockStoreRevision = -1;
+  /** Blocks that changed since the last report, unless the next one is a full report. */
+  readonly #changedBlocks = new Set<bigint>();
+  #fullBlockReportDue = true;
+  /** The storage and stamp that the NameNode knows for each replica. */
+  #reportedReplicas = new Map<bigint, ReportedReplica>();
   #datanodeUuid: string;
   #storageUuid: string;
   #identityInitialized = false;
@@ -615,28 +647,49 @@ export class HdfsDataNodeServer {
     return () => { this.#mutatingBlocks.delete(blockId); };
   }
 
-  private lockReplicaWrite(blockId: bigint, socket: Duplex): () => void {
+  private lockReplicaWrite(blockId: bigint, socket: Duplex): { readonly writer: ReplicaWriter; readonly unlock: () => void } {
     if (this.#movingBlocks.has(blockId) || this.#mutatingBlocks.has(blockId) || this.#writingBlocks.has(blockId)) {
       throw new IOException(`HDFS block ${blockId} is being moved or modified`);
     }
     let complete!: () => void;
     const completion = new Promise<void>((resolve) => { complete = resolve; });
-    this.#writingBlocks.set(blockId, { socket, completion });
-    return () => {
-      this.#writingBlocks.delete(blockId);
-      complete();
+    const writer: ReplicaWriter = { sockets: new Set([socket]), completion, stopped: false };
+    this.#writingBlocks.set(blockId, writer);
+    return {
+      writer,
+      unlock: () => {
+        this.#writingBlocks.delete(blockId);
+        complete();
+      },
     };
+  }
+
+  /** Takes a replica over from the pipeline that failed, whose connections may not have closed yet. */
+  private async replaceReplicaWriter(
+    blockId: bigint, socket: Duplex,
+  ): Promise<{ readonly writer: ReplicaWriter; readonly unlock: () => void }> {
+    const unlock = this.lockReplicaMutation(blockId, true);
+    try {
+      await this.stopReplicaWriter(blockId);
+    } finally {
+      unlock();
+    }
+    return this.lockReplicaWrite(blockId, socket);
+  }
+
+  private async stopReplicaWriter(blockId: bigint): Promise<void> {
+    const writer = this.#writingBlocks.get(blockId);
+    if (writer === undefined) return;
+    writer.stopped = true;
+    for (const socket of writer.sockets) socket.destroy();
+    await writer.completion;
   }
 
   private async withReplicaRecovery<T>(blockId: bigint, operation: () => Promise<T>): Promise<T> {
     const unlock = this.lockReplicaMutation(blockId, true);
     try {
       const result = await operation();
-      const writer = this.#writingBlocks.get(blockId);
-      if (writer !== undefined) {
-        writer.socket.destroy();
-        await writer.completion;
-      }
+      await this.stopReplicaWriter(blockId);
       return result;
     } finally {
       unlock();
@@ -755,7 +808,7 @@ export class HdfsDataNodeServer {
     if (pending === undefined) return;
     await this.recoverStorageMove(pending.path, pending.move);
     this.#pendingStorageMoves.delete(blockId);
-    this.#blockStoreRevision += 1;
+    this.#changedBlocks.add(blockId);
   }
 
   private async validateNamespaceIdentity(namespaceInfo: HdfsNamespaceInfo): Promise<void> {
@@ -839,7 +892,7 @@ export class HdfsDataNodeServer {
         ? false
         : await found.volume.store.deleteBlock(this.#options.blockPoolId, blockId, generationStamp);
       if (deleted) {
-        this.#blockStoreRevision += 1;
+        this.#changedBlocks.add(blockId);
         void this.sendBlockReport().catch(() => undefined);
       }
       return deleted;
@@ -927,7 +980,8 @@ export class HdfsDataNodeServer {
       );
       return found.volume.storageUuid;
     });
-    this.#blockStoreRevision += 1;
+    this.#changedBlocks.add(parsed.blockId);
+    if (parsed.newBlockId !== undefined && parsed.newBlockId !== 0n) this.#changedBlocks.add(parsed.newBlockId);
     void this.sendBlockReport().catch(() => undefined);
     return encodeUpdateReplicaUnderRecoveryResponse(storageUuid);
   }
@@ -994,11 +1048,15 @@ export class HdfsDataNodeServer {
     }
     const opcode = operationHeader[2]!;
     if (opcode === writeBlockOpcode) {
-      await this.handleWriteBlock(stream, input);
+      await this.handleWriteBlock(stream, input, socket);
       return;
     }
     if (opcode === readBlockOpcode) {
       await this.handleReadBlock(stream, input);
+      return;
+    }
+    if (opcode === transferBlockOpcode) {
+      await this.handleTransferBlock(stream, input);
       return;
     }
     if (opcode === HDFS_COPY_BLOCK_OPCODE) {
@@ -1020,7 +1078,7 @@ export class HdfsDataNodeServer {
     throw new IOException(`Unsupported HDFS DataTransfer opcode: ${opcode}`);
   }
 
-  private async handleWriteBlock(socket: Duplex, input: DataNodeSocketReader): Promise<void> {
+  private async handleWriteBlock(socket: Duplex, input: DataNodeSocketReader, connection: Socket): Promise<void> {
     let request: WriteBlockRequest;
     let session: HdfsDataNodeBlockWriteSession | undefined;
     let downstream: DataNodePipelineConnection | undefined;
@@ -1029,11 +1087,13 @@ export class HdfsDataNodeServer {
     try {
       request = decodeWriteBlockRequest(await input.readDelimitedMessage(maximumRequestLength));
       this.validateBlock(request, 'WRITE_BLOCK');
-      if (request.stage !== pipelineSetupCreate && request.stage !== pipelineSetupAppend) {
+      const recovery = request.stage === pipelineSetupAppendRecovery
+        || request.stage === pipelineSetupStreamingRecovery || request.stage === pipelineCloseRecovery;
+      const isTransfer = isReplicaTransfer(request);
+      if (!recovery && !isTransfer && request.stage !== pipelineSetupCreate && request.stage !== pipelineSetupAppend) {
         throw new IOException(`Unsupported HDFS block write stage: ${request.stage}`);
       }
-      const isDataNodeTransfer = request.clientName.length === 0;
-      if (isDataNodeTransfer ? request.pipelineSize !== 0
+      if (isTransfer ? request.pipelineSize !== 0
         : request.pipelineSize < 1 || request.targets.length >= request.pipelineSize) {
         throw new IOException(`Invalid HDFS write pipeline size ${request.pipelineSize} for ${request.targets.length} targets`);
       }
@@ -1046,23 +1106,39 @@ export class HdfsDataNodeServer {
         [request.storageType, ...request.targetStorageTypes],
         request.targetStorageIds.length === 0 ? [] : [volume.storageUuid, ...request.targetStorageIds],
       );
-      unlock = this.lockReplicaWrite(request.blockId, socket);
-      if (request.stage === pipelineSetupAppend) {
-        if (request.clientName.length === 0) throw new IOException('HDFS append requires a client name');
-        session = await volume.store.beginAppend(
-          request, request.latestGenerationStamp, request.minimumBytesReceived, request.checksum,
-        );
-      } else {
+      if (request.stage !== pipelineSetupCreate && request.clientName.length === 0) {
+        throw new IOException('HDFS append and pipeline recovery require a client name');
+      }
+      // Waiting for the rest of the pipeline must not make this connection look idle.
+      if (this.#options.socketTimeoutMs > 0) connection.setTimeout(this.getPipelineTimeoutMs(request.targets.length + 1));
+      const lock = recovery ? await this.replaceReplicaWriter(request.blockId, socket) : this.lockReplicaWrite(request.blockId, socket);
+      unlock = lock.unlock;
+      const { store } = volume;
+      if (request.stage === pipelineSetupCreate || isTransfer) {
         const generationStamp = request.latestGenerationStamp === 0n ? request.generationStamp : request.latestGenerationStamp;
         this.#cache.uncache(request.blockId);
-        session = await volume.store.beginWrite({ ...request, generationStamp }, request.checksum);
+        session = await store.beginWrite({ ...request, generationStamp }, request.checksum);
+      } else if (request.stage === pipelineSetupAppend) {
+        session = await store.beginAppend(
+          request, request.latestGenerationStamp, request.minimumBytesReceived, request.checksum,
+        );
+      } else if (request.stage === pipelineSetupAppendRecovery) {
+        session = await store.recoverAppend(
+          request, request.latestGenerationStamp, request.minimumBytesReceived, request.checksum,
+        );
+      } else if (request.stage === pipelineSetupStreamingRecovery) {
+        session = await store.recoverWrite(
+          request, request.latestGenerationStamp, request.minimumBytesReceived, request.maximumBytesReceived, request.checksum,
+        );
+      } else {
+        await store.recoverClose(request, request.latestGenerationStamp, request.minimumBytesReceived);
       }
-      if (request.targets.length > 0) downstream = await this.connectToTarget(request);
-      if (request.stage === pipelineSetupAppend) {
-        this.#blockStoreRevision += 1;
+      if (request.targets.length > 0) downstream = await this.connectToTarget(request, lock.writer);
+      if (request.stage !== pipelineSetupCreate && !isTransfer) {
+        this.#changedBlocks.add(request.blockId);
         await this.sendBlockReport().catch(() => undefined);
       }
-      if (!isDataNodeTransfer) await writeBlockOpResponse(socket, statusSuccess);
+      if (!isTransfer) await writeBlockOpResponse(socket, statusSuccess);
     } catch (error) {
       await session?.abort().catch(() => undefined);
       unlock?.();
@@ -1072,24 +1148,31 @@ export class HdfsDataNodeServer {
       socket.end();
       return;
     }
+    if (session === undefined) {
+      unlock();
+      downstream?.socket.end();
+      socket.end();
+      return;
+    }
 
-    let expectedSequenceNumber = 0n;
+    // A client numbers its packets across the whole file, so the first one here can have any sequence number.
+    let expectedSequenceNumber: bigint | undefined;
+    let transferred = false;
     try {
       while (true) {
         let packet: WritePacket | undefined;
-        let downstreamReplies: number[] = [];
         try {
           packet = await readWritePacket(input, this.#options.maximumPacketSize);
           const heartbeat = packet.sequenceNumber === -1n;
           if (heartbeat && (packet.lastPacket || packet.data.byteLength !== 0 || packet.checksums.byteLength !== 0)) {
             throw new IOException('Invalid HDFS pipeline heartbeat');
           }
-          if (!heartbeat && packet.sequenceNumber !== expectedSequenceNumber) {
+          if (!heartbeat && packet.sequenceNumber !== (expectedSequenceNumber ??= packet.sequenceNumber)) {
             throw new IOException(`Unexpected HDFS packet sequence ${packet.sequenceNumber}; expected ${expectedSequenceNumber}`);
           }
-          if (!heartbeat && (packet.offsetInBlock > session!.numBytes
-            || (packet.lastPacket && packet.offsetInBlock !== session!.numBytes))) {
-            throw new IOException(`HDFS packet starts at ${packet.offsetInBlock}; received length is ${session!.numBytes}`);
+          if (!heartbeat && (packet.sequenceNumber < 0n || packet.offsetInBlock > session.numBytes
+            || (packet.lastPacket && packet.offsetInBlock !== session.numBytes))) {
+            throw new IOException(`HDFS packet ${packet.sequenceNumber} starts at ${packet.offsetInBlock}; received length is ${session.numBytes}`);
           }
           if (packet.checksums.byteLength !== request.checksum.getChecksumSizeForData(packet.data.byteLength)) {
             throw new IOException('HDFS packet checksum length does not match its data');
@@ -1099,54 +1182,40 @@ export class HdfsDataNodeServer {
           if (packet.lastPacket && (packet.data.byteLength !== 0 || packet.checksums.byteLength !== 0)) {
             throw new IOException('Final HDFS packet must not contain data or checksums');
           }
-          if (!packet.lastPacket && !heartbeat) {
-            const wasEmpty = session!.numBytes === 0n;
-            await session!.write(packet.data, packet.offsetInBlock, packet.syncBlock);
-            if (wasEmpty && session!.numBytes > 0n) {
-              this.#blockStoreRevision += 1;
+          const stored = !packet.lastPacket && !heartbeat;
+          if (stored) {
+            const wasEmpty = session.numBytes === 0n;
+            await session.write(packet.data, packet.offsetInBlock, packet.syncBlock, downstream === undefined);
+            if (wasEmpty && session.numBytes > 0n) {
+              this.#changedBlocks.add(request.blockId);
               await this.sendBlockReport().catch(() => undefined);
             }
           }
-          if (downstream !== undefined) {
-            await writeDataNodeSocket(downstream.socket, encodeWritePacket(packet));
-            if (request.clientName.length !== 0) {
-              const ack = decodePipelineAck(await downstream.input.readDelimitedMessage(maximumRequestLength));
-              if (ack.sequenceNumber !== packet.sequenceNumber) {
-                throw new IOException(`Downstream HDFS pipeline acknowledged sequence ${ack.sequenceNumber}; expected ${packet.sequenceNumber}`);
-              }
-              if (ack.replies.length !== request.targets.length) {
-                throw new IOException(`Downstream HDFS pipeline returned ${ack.replies.length} replies for ${request.targets.length} DataNodes`);
-              }
-              downstreamReplies = ack.replies;
-              if (downstreamReplies.some((status) => status !== statusSuccess)) {
-                throw new IOException('A downstream DataNode rejected an HDFS write packet');
-              }
-            }
-          }
+          const downstreamReplies = downstream === undefined ? []
+            : await this.forwardWritePacket(request, downstream, packet);
+          if (stored) session.acknowledge(packet.offsetInBlock + BigInt(packet.data.byteLength));
           if (packet.lastPacket) {
-            if (downstream?.transferResponse !== undefined) {
-              const response = await finishDataNodeTransfer(downstream.socket, downstream.transferResponse);
-              if (response !== undefined) {
-                const result = decodeBlockOpResponse(response);
-                if (result.status !== statusSuccess) throw new IOException(result.message || 'Downstream HDFS transfer failed');
-              }
-            }
-            await session!.finish();
-            this.#blockStoreRevision += 1;
+            // The client that asked for this copy adds this DataNode to its pipeline and goes on writing.
+            if (request.stage === transferOpenReplica) await session.suspend();
+            else await session.finish();
+            transferred = true;
+            this.#changedBlocks.add(request.blockId);
             await this.sendBlockReport().catch(() => undefined);
           }
-          if (request.clientName.length !== 0) {
+          if (!isReplicaTransfer(request)) {
             await writePipelineAck(socket, packet.sequenceNumber, [statusSuccess, ...downstreamReplies]);
+          } else if (packet.lastPacket && request.clientName.length !== 0) {
+            await writeBlockOpResponse(socket, statusSuccess);
           }
-          if (!heartbeat) expectedSequenceNumber += 1n;
+          if (!heartbeat) expectedSequenceNumber = packet.sequenceNumber + 1n;
           if (packet.lastPacket) break;
         } catch (error) {
-          if (request.clientName.length === 0) {
+          if (isReplicaTransfer(request)) {
             await writeBlockOpResponse(socket, statusError, asErrorMessage(error)).catch(() => undefined);
           } else {
-            const replies = [statusError, ...downstreamReplies];
-            while (replies.length < request.targets.length + 1) replies.push(statusError);
-            await writePipelineAck(socket, packet?.sequenceNumber ?? expectedSequenceNumber, replies)
+            // The client drops the last DataNode that reports an error, so DataNodes past the failed one stay out of the reply.
+            const replies = error instanceof DownstreamPipelineError ? [statusSuccess, ...error.replies] : [statusError];
+            await writePipelineAck(socket, packet?.sequenceNumber ?? expectedSequenceNumber ?? 0n, replies)
               .catch(() => undefined);
           }
           socket.end();
@@ -1157,23 +1226,61 @@ export class HdfsDataNodeServer {
       socket.end();
     } finally {
       downstream?.socket.end();
-      if (session !== undefined && !session.isFinalized()) {
-        if (request.clientName.length === 0) {
+      if (!session.isFinalized() && !transferred) {
+        if (isReplicaTransfer(request)) {
           await session.abort().catch(() => undefined);
-          await volume?.store.deleteBlock(
+          await volume.store.deleteBlock(
             request.blockPoolId, request.blockId, request.generationStamp, HdfsDataNodeReplicaState.RBW,
           ).catch(() => undefined);
-          this.#blockStoreRevision += 1;
+          this.#changedBlocks.add(request.blockId);
           await this.sendBlockReport().catch(() => undefined);
         } else {
           await session.suspend().catch(() => undefined);
         }
       }
-      unlock?.();
+      unlock();
     }
   }
 
-  private async connectToTarget(request: WriteBlockRequest): Promise<DataNodePipelineConnection> {
+  private async forwardWritePacket(
+    request: WriteBlockRequest, downstream: DataNodePipelineConnection, packet: WritePacket,
+  ): Promise<readonly number[]> {
+    if (isReplicaTransfer(request)) {
+      await writeDataNodeSocket(downstream.socket, encodeWritePacket(packet));
+      if (!packet.lastPacket || downstream.transferResponse === undefined) return [];
+      await confirmDataNodeTransfer(downstream.socket, downstream.transferResponse, request.clientName);
+      return [];
+    }
+    let ack: ReturnType<typeof decodePipelineAck>;
+    try {
+      await writeDataNodeSocket(downstream.socket, encodeWritePacket(packet));
+      ack = decodePipelineAck(await downstream.input.readDelimitedMessage(maximumRequestLength));
+    } catch (error) {
+      throw new DownstreamPipelineError('The downstream DataNode closed the HDFS write pipeline', undefined, { cause: error });
+    }
+    if (ack.replies.some((status) => status !== statusSuccess)) {
+      throw new DownstreamPipelineError('A downstream DataNode rejected an HDFS write packet', ack.replies);
+    }
+    if (ack.sequenceNumber !== packet.sequenceNumber) {
+      throw new DownstreamPipelineError(
+        `Downstream HDFS pipeline acknowledged sequence ${ack.sequenceNumber}; expected ${packet.sequenceNumber}`,
+      );
+    }
+    if (ack.replies.length !== request.targets.length) {
+      throw new DownstreamPipelineError(
+        `Downstream HDFS pipeline returned ${ack.replies.length} replies for ${request.targets.length} DataNodes`,
+      );
+    }
+    return ack.replies;
+  }
+
+  /** Gives DataNodes nearer the client more time, so that the one next to a stalled DataNode reports it. */
+  private getPipelineTimeoutMs(downstreamCount: number): number {
+    const timeoutMs = this.#options.socketTimeoutMs;
+    return timeoutMs === 0 ? 0 : timeoutMs + downstreamCount * Math.min(timeoutMs, pipelineTimeoutExtensionMs);
+  }
+
+  private async connectToTarget(request: WriteBlockRequest, writer?: ReplicaWriter): Promise<DataNodePipelineConnection> {
     const target = request.targets[0]!;
     if (target.ipAddress.length === 0 || !Number.isInteger(target.xferPort) || target.xferPort < 1 || target.xferPort > 0xffff) {
       throw new DataNodePipelineSetupError(
@@ -1181,13 +1288,15 @@ export class HdfsDataNodeServer {
         `${target.ipAddress}:${target.xferPort}`,
       );
     }
+    if (writer?.stopped) throw new IOException(`Another writer took over HDFS block ${request.blockId}`);
     const socket = createConnection({ host: target.ipAddress, port: target.xferPort });
+    writer?.sockets.add(socket);
     socket.setNoDelay(true);
     socket.on('error', () => socket.destroy());
     this.#connections.add(socket);
     socket.on('close', () => this.#connections.delete(socket));
     if (this.#options.socketTimeoutMs > 0) {
-      socket.setTimeout(this.#options.socketTimeoutMs, () => socket.destroy());
+      socket.setTimeout(this.getPipelineTimeoutMs(request.targets.length), () => socket.destroy());
     }
     try {
       await connectDataNodeSocket(socket, this.#options.socketTimeoutMs);
@@ -1197,7 +1306,7 @@ export class HdfsDataNodeServer {
       operationHeader.writeUInt16BE(dataTransferVersion, 0);
       operationHeader[2] = writeBlockOpcode;
       await writeDataNodeSocket(stream, Buffer.concat([operationHeader, encodeForwardedWriteBlockRequest(request, this.getInfo())]));
-      if (request.clientName.length !== 0) {
+      if (!isReplicaTransfer(request)) {
         const response = decodeBlockOpResponse(await input.readDelimitedMessage(maximumRequestLength));
         if (response.status !== statusSuccess) {
           throw new DataNodePipelineSetupError(
@@ -1206,7 +1315,7 @@ export class HdfsDataNodeServer {
           );
         }
       }
-      const transferResponse = request.clientName.length === 0
+      const transferResponse = isReplicaTransfer(request)
         ? readDataNodeTransferResponse(input, maximumRequestLength) : undefined;
       return { socket: stream, input, transferResponse };
     } catch (error) {
@@ -1218,6 +1327,38 @@ export class HdfsDataNodeServer {
         { cause: error },
       );
     }
+  }
+
+  private async handleTransferBlock(socket: Duplex, input: DataNodeSocketReader): Promise<void> {
+    try {
+      const { targets, ...request } = decodeTransferBlockRequest(await input.readDelimitedMessage(maximumRequestLength));
+      this.validateBlock(request, 'COPY_BLOCK');
+      await this.validateToken(
+        request.token, 'COPY_BLOCK', request,
+        targets.map((target) => target.storageType), targets.map((target) => target.storageUuid),
+      );
+      const found = await this.findStorageVolumeForBlock(request.blockPoolId, request.blockId);
+      if (found === undefined) throw new IOException(`HDFS block ${request.blockId} is not stored on this DataNode`);
+      const { store } = found.volume;
+      const length = await store.getReplicaVisibleLength(request.blockPoolId, request.blockId, request.generationStamp);
+      if (length === undefined || length < 0n) {
+        throw new IOException(`HDFS block ${request.blockId} cannot be copied from this DataNode`);
+      }
+      const { generationStamp, state } = found.block;
+      this.#xmitsInProgress += 1;
+      try {
+        await this.transferBlockInternal({ blockId: request.blockId, generationStamp, numBytes: length }, targets, {
+          clientName: request.clientName,
+          stage: state === HdfsDataNodeReplicaState.FINALIZED ? transferFinalizedReplica : transferOpenReplica,
+        });
+      } finally {
+        this.#xmitsInProgress -= 1;
+      }
+      await writeBlockOpResponse(socket, statusSuccess);
+    } catch (error) {
+      await writeBlockOpResponse(socket, statusError, asErrorMessage(error)).catch(() => undefined);
+    }
+    socket.end();
   }
 
   private async handleCopyBlock(socket: Duplex, input: DataNodeSocketReader): Promise<void> {
@@ -1361,7 +1502,7 @@ export class HdfsDataNodeServer {
         session = undefined;
         await this.notifyBlockReceived(target, request, request.deleteHint ?? source.datanodeUuid).catch(() => undefined);
       }
-      this.#blockStoreRevision += 1;
+      this.#changedBlocks.add(request.blockId);
     } catch (error) {
       await session?.abort().catch(() => undefined);
       await writeBlockOpResponse(socket, statusError, asErrorMessage(error)).catch(() => undefined);
@@ -1692,6 +1833,7 @@ export class HdfsDataNodeServer {
     if (this.#blockReportTimer !== undefined) clearTimeout(this.#blockReportTimer);
     this.#blockReportTimer = setTimeout(() => {
       this.#blockReportTimer = undefined;
+      this.#fullBlockReportDue = true;
       void this.sendBlockReport().catch(() => undefined).finally(() => this.scheduleBlockReport());
     }, this.#options.blockReportIntervalMs);
     this.#blockReportTimer.unref();
@@ -1719,21 +1861,24 @@ export class HdfsDataNodeServer {
           encodeRegisterDatanodeRequest(this.getInfo(), this.getNamespaceInfo()),
         );
         this.updateBlockTokenKeys(decodeRegisterDatanodeRequest(registration.payload).blockKeys);
-        this.#blockStoreRevision += 1;
-        this.#reportedBlockStoreRevision = -1;
+        this.#fullBlockReportDue = true;
         this.#lastCacheReportAt = -Infinity;
         this.#cacheReportDue = true;
         await this.sendBlockReport();
         return;
       }
-      let invalidationReceived = false;
       for (const invalidation of commands.invalidations) {
         if (invalidation.blockPoolId !== this.#options.blockPoolId) continue;
-        if (invalidation.blocks.length > 0) invalidationReceived = true;
         for (const block of invalidation.blocks) {
           if (this.#movingBlocks.has(block.blockId) || this.#mutatingBlocks.has(block.blockId)
             || this.#writingBlocks.has(block.blockId)) continue;
           await this.deleteStoredBlock(block.blockId, block.generationStamp);
+          // Without an answer, the NameNode repeats its command for a replica that is already gone.
+          this.#changedBlocks.add(block.blockId);
+          if (!this.#reportedReplicas.has(block.blockId)) {
+            const { storageUuid } = this.getStorageVolume();
+            this.#reportedReplicas.set(block.blockId, { storageUuid, generationStamp: block.generationStamp });
+          }
         }
       }
       for (const transfer of commands.transfers) this.scheduleBlockTransfers(transfer);
@@ -1744,8 +1889,7 @@ export class HdfsDataNodeServer {
           if (!this.#closed) console.warn(`HDFS DataNode reconstruction failed for block group ${reconstruction.blockId}`, error);
         });
       }
-      if (invalidationReceived) this.#blockStoreRevision += 1;
-      if (this.#reportedBlockStoreRevision !== this.#blockStoreRevision) await this.sendBlockReport();
+      if (this.hasUnreportedBlocks()) await this.sendBlockReport();
       const now = performance.now();
       if (this.#cache.capacity > 0n && (this.#cacheReportDue || now - this.#lastCacheReportAt >= this.#cacheReportIntervalMs)) {
         this.#cacheReportDue = false;
@@ -1800,7 +1944,7 @@ export class HdfsDataNodeServer {
         encodeRegisterDatanodeRequest(this.getInfo(), namespaceInfo),
       );
       this.updateBlockTokenKeys(decodeRegisterDatanodeRequest(registration.payload).blockKeys);
-      this.#reportedBlockStoreRevision = -1;
+      this.#fullBlockReportDue = true;
       this.#nameNodeRpc = rpc;
       return rpc;
     } catch (error) {
@@ -1809,47 +1953,101 @@ export class HdfsDataNodeServer {
     }
   }
 
+  private hasUnreportedBlocks(): boolean {
+    return this.#fullBlockReportDue || this.#changedBlocks.size > 0;
+  }
+
+  /** Tells the NameNode which replicas changed, or everything after registering and once per report interval. */
   private async sendBlockReport(): Promise<void> {
     if (this.#closed || this.#options.nameNode === undefined) return;
     if (this.#blockReportTask !== undefined) {
       await this.#blockReportTask;
-      if (this.#reportedBlockStoreRevision !== this.#blockStoreRevision) return this.sendBlockReport();
+      if (this.hasUnreportedBlocks()) return this.sendBlockReport();
       return;
     }
-    const task = this.sendFullBlockReport();
+    const task = this.sendUnreportedBlocks();
     this.#blockReportTask = task;
     try {
       await task;
     } finally {
       if (this.#blockReportTask === task) this.#blockReportTask = undefined;
     }
-    if (this.#reportedBlockStoreRevision !== this.#blockStoreRevision) return this.sendBlockReport();
+    if (this.hasUnreportedBlocks()) return this.sendBlockReport();
   }
 
-  private async sendFullBlockReport(): Promise<void> {
-    await Promise.all([...this.#localMoveCompletions]);
+  private async sendUnreportedBlocks(): Promise<void> {
+    if (this.#fullBlockReportDue) await Promise.all([...this.#localMoveCompletions]);
     for (const blockId of [...this.#pendingStorageMoves.keys()]) {
+      if (this.#movingBlocks.has(blockId) && !this.#fullBlockReportDue) continue;
       await this.resolvePendingStorageMove(blockId);
       this.#movingBlockSources.delete(blockId);
       this.#movingBlocks.delete(blockId);
     }
-    const revision = this.#blockStoreRevision;
+    // This may register again, and then a full report is due.
     const rpc = await this.getNameNodeRpc();
-    for (const volume of this.#storageVolumes) {
-      const blocks = await volume.store.listBlocks(this.#options.blockPoolId);
+    const full = this.#fullBlockReportDue;
+    const changed = [...this.#changedBlocks];
+    this.#fullBlockReportDue = false;
+    this.#changedBlocks.clear();
+    try {
+      if (full) await this.sendFullBlockReport(rpc);
+      else await this.sendIncrementalBlockReport(rpc, changed);
+    } catch (error) {
+      this.#fullBlockReportDue = true;
+      throw error;
+    }
+  }
+
+  private async sendFullBlockReport(rpc: HadoopRpcClient): Promise<void> {
+    const reported = new Map<bigint, ReportedReplica>();
+    for (const { store, storageUuid, storageType } of this.#storageVolumes) {
+      const blocks = await store.listBlocks(this.#options.blockPoolId);
       await rpc.callProtobuf(
         createDataNodeProtocolMethodHeader('blockReport'),
         encodeBlockReportRequest(
-          this.getInfo(),
-          this.#options.blockPoolId,
-          volume.storageUuid,
-          blocks,
-          this.getNamespaceInfo(),
-          volume.storageType,
+          this.getInfo(), this.#options.blockPoolId, storageUuid, blocks, this.getNamespaceInfo(), storageType,
         ),
       );
+      for (const { blockId, generationStamp } of blocks) reported.set(blockId, { storageUuid, generationStamp });
     }
-    if (revision === this.#blockStoreRevision) this.#reportedBlockStoreRevision = revision;
+    this.#reportedReplicas = reported;
+  }
+
+  private async sendIncrementalBlockReport(rpc: HadoopRpcClient, blockIds: readonly bigint[]): Promise<void> {
+    type StorageReport = HdfsDataNodeIncrementalBlockReport['reports'][number];
+    const reports = new Map<string, StorageReport & { readonly blocks: StorageReport['blocks'][number][] }>();
+    const add = (storageUuid: string, change: StorageReport['blocks'][number]): void => {
+      let report = reports.get(storageUuid);
+      if (report === undefined) {
+        report = { storageUuid, storageType: this.getStorageVolume(storageUuid).storageType, blocks: [] };
+        reports.set(storageUuid, report);
+      }
+      report.blocks.push(change);
+    };
+    for (const blockId of blockIds) {
+      const previous = this.#reportedReplicas.get(blockId);
+      const found = await this.findStorageVolumeForBlock(this.#options.blockPoolId, blockId);
+      if (previous !== undefined && previous.storageUuid !== found?.volume.storageUuid) {
+        add(previous.storageUuid, {
+          block: { blockId, generationStamp: previous.generationStamp, numBytes: 0n },
+          status: HdfsReceivedDeletedBlockStatus.DELETED,
+        });
+        this.#reportedReplicas.delete(blockId);
+      }
+      if (found === undefined) continue;
+      const { generationStamp, numBytes, state } = found.block;
+      if (state !== HdfsDataNodeReplicaState.FINALIZED && state !== HdfsDataNodeReplicaState.RBW) continue;
+      add(found.volume.storageUuid, {
+        block: { blockId, generationStamp, numBytes },
+        status: state === HdfsDataNodeReplicaState.FINALIZED
+          ? HdfsReceivedDeletedBlockStatus.RECEIVED : HdfsReceivedDeletedBlockStatus.RECEIVING,
+      });
+      this.#reportedReplicas.set(blockId, { storageUuid: found.volume.storageUuid, generationStamp });
+    }
+    if (reports.size === 0) return;
+    await rpc.callProtobuf(createDataNodeProtocolMethodHeader('blockReceivedAndDeleted'), encodeBlockReceivedAndDeletedRequest(
+      this.getInfo(), this.getNamespaceInfo(), this.#options.blockPoolId, [...reports.values()],
+    ));
   }
 
   private scheduleBlockTransfers(transfer: HdfsDataNodeBlockTransfer): void {
@@ -2076,7 +2274,8 @@ export class HdfsDataNodeServer {
             );
             return found.volume.storageUuid;
           });
-          this.#blockStoreRevision += 1;
+          this.#changedBlocks.add(recovery.blockId);
+          if (recovery.truncateBlock !== undefined) this.#changedBlocks.add(recovery.truncateBlock.blockId);
           void this.sendBlockReport().catch(() => undefined);
         } else {
           const rpc = await HadoopRpcClient.connect({
@@ -2145,11 +2344,14 @@ export class HdfsDataNodeServer {
   private async transferBlockInternal(
     block: HdfsDataNodeBlockReport,
     targets: readonly HdfsDataNodeTransferTarget[],
+    { clientName, stage } = { clientName: '', stage: pipelineSetupCreate },
   ): Promise<void> {
     if (targets.length === 0) throw new IOException('HDFS block transfer requires a target');
     const found = await this.findStorageVolumeForBlock(this.#options.blockPoolId, block.blockId);
     if (found === undefined) throw new IOException(`HDFS block ${block.blockId} is not stored on this DataNode`);
-    const stored = await found.volume.store.openBlock(this.#options.blockPoolId, block.blockId, block.generationStamp);
+    const stored = await found.volume.store.openBlock(
+      this.#options.blockPoolId, block.blockId, block.generationStamp, clientName.length === 0 ? undefined : block.numBytes,
+    );
     let connection: DataNodePipelineConnection | undefined;
     let completed = false;
     try {
@@ -2165,8 +2367,8 @@ export class HdfsDataNodeServer {
           block.blockId, HdfsBlockAccessMode.WRITE, undefined,
           targets.map((target) => target.storageType), targets.map((target) => target.storageUuid),
         ),
-        clientName: '',
-        stage: pipelineSetupCreate,
+        clientName,
+        stage,
         pipelineSize: 0,
         targets: targets.map((target) => target.info),
         checksum: stored.checksum,
@@ -2197,6 +2399,9 @@ export class HdfsDataNodeServer {
           : stored.numBytes - offset);
         const data = await readFileRange(stored.file, dataLength, offset);
         const checksums = await readBlockChecksums(stored.metadata, stored.checksum, offset, dataLength);
+        if (stored.visibleLastChecksum !== undefined && offset + BigInt(dataLength) === stored.numBytes) {
+          stored.visibleLastChecksum.copy(checksums, checksums.length - 4);
+        }
         stored.checksum.verifyChunkedSums(data, checksums, offset);
         await writeDataNodeSocket(connection.socket, encodeBlockPacket(
           offset,
@@ -2214,11 +2419,7 @@ export class HdfsDataNodeServer {
         Buffer.alloc(0),
       ));
       if (connection.transferResponse === undefined) throw new IOException('HDFS transfer response reader is unavailable');
-      const response = await finishDataNodeTransfer(connection.socket, connection.transferResponse);
-      if (response !== undefined) {
-        const result = decodeBlockOpResponse(response);
-        if (result.status !== statusSuccess) throw new IOException(result.message || 'Downstream HDFS transfer failed');
-      }
+      await confirmDataNodeTransfer(connection.socket, connection.transferResponse, clientName);
       completed = true;
     } finally {
       if (connection !== undefined) {
@@ -2247,6 +2448,50 @@ function validateNameNodeConnection(
     throw new RangeError(`Invalid DataNode heartbeat interval: ${heartbeatIntervalMs}`);
   }
   return { ...options, heartbeatIntervalMs };
+}
+
+function isReplicaTransfer(request: Pick<WriteBlockRequest, 'clientName' | 'stage'>): boolean {
+  return request.clientName.length === 0 || request.stage === transferOpenReplica || request.stage === transferFinalizedReplica;
+}
+
+async function confirmDataNodeTransfer(
+  socket: Duplex, transferResponse: Promise<Buffer | undefined>, clientName: string,
+): Promise<void> {
+  // DataNodes only confirm copies made for a client, and need the connection to stay open for that.
+  const response = clientName.length === 0 ? await finishDataNodeTransfer(socket, transferResponse) : await transferResponse;
+  if (response === undefined) {
+    if (clientName.length !== 0) throw new IOException('The target DataNode did not confirm the HDFS transfer');
+    return;
+  }
+  const result = decodeBlockOpResponse(response);
+  if (result.status !== statusSuccess) throw new IOException(result.message || 'Downstream HDFS transfer failed');
+  socket.end();
+}
+
+function decodeTransferBlockRequest(
+  data: Uint8Array,
+): ExtendedBlockRequest & { readonly targets: readonly HdfsDataNodeTransferTarget[] } {
+  const reader = new ProtobufReader(data);
+  let header: ExtendedBlockRequest | undefined;
+  const nodes: HdfsDataNodeInfo[] = [];
+  const storageTypes: number[] = [];
+  const storageIds: string[] = [];
+  for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
+    if (field.fieldNumber === 1) header = decodeClientOperationHeader(reader.readMessage(field));
+    else if (field.fieldNumber === 2) nodes.push(decodeDatanodeInfo(reader.readMessage(field)));
+    else if (field.fieldNumber === 3) storageTypes.push(reader.readEnum(field));
+    else if (field.fieldNumber === 4) storageIds.push(reader.readString(field));
+    else reader.skipField(field);
+  }
+  if (header === undefined || header.clientName.length === 0 || nodes.length === 0 || storageIds.length !== nodes.length) {
+    throw new IOException('OpTransferBlockProto is missing required fields');
+  }
+  return {
+    ...header,
+    targets: nodes.map((info, index) => ({
+      info, storageUuid: storageIds[index]!, storageType: storageTypes[index] ?? HdfsStorageType.DISK,
+    })),
+  };
 }
 
 function decodeWriteBlockRequest(data: Uint8Array): WriteBlockRequest {

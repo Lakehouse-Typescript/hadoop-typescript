@@ -14,6 +14,7 @@ import {
   HdfsNameNodeFailoverClient, type HdfsNameNodeRpcEndpoint,
 } from '../client/name-node-failover-client.js';
 import { CLIENT_NAMENODE_PROTOCOL_NAME, CLIENT_NAMENODE_PROTOCOL_VERSION } from '../client/name-node-client.js';
+import { compareHdfsNames } from '../protocol/name-order.js';
 import { decodeGetContentSummaryResponse, encodeContentSummaryProto } from '../protocol/content-summary.js';
 import { decodeGetQuotaUsageResponse, encodeQuotaUsageProto } from '../protocol/quota-usage.js';
 import { encodeHaServiceStatus } from '../protocol/ha-service-protocol.js';
@@ -1090,34 +1091,34 @@ export class HdfsFederationRouter {
       if (name.includes(47) || name.equals(Buffer.from('.')) || name.equals(Buffer.from('..'))) {
         throw new IOException('Invalid listing entry name');
       }
-      if (last !== undefined && Buffer.compare(name, last) <= 0) throw new IOException('Unordered router listing');
+      if (last !== undefined && compareHdfsNames(name, last) <= 0) throw new IOException('Unordered router listing');
       last = name;
       if (name.length === 0) {
         if ((node?.size ?? 0) > 0 || route === undefined) continue;
         const translated = this.#rewriteStatus(status, route, logical, false);
         return new ProtobufWriter().writeMessage(1, new ProtobufWriter().writeBytes(1, translated).writeUInt32(2, 0)).toBuffer();
       }
-      if (route === undefined || Buffer.compare(name, start) <= 0) continue;
+      if (route === undefined || compareHdfsNames(name, start) <= 0) continue;
       const childName = routerTextFromBytes(name);
       if (node?.has(childName)) continue;
       const child = childPath(logical, childName);
       entries.set(name.toString('hex'), { name, status: this.#rewriteStatus(status, route, child, false) });
     }
     if (remoteRemaining > 0 && last === undefined) throw new IOException('Incomplete router listing has no cursor');
-    if (remoteRemaining > 0 && last !== undefined && Buffer.compare(last, start) <= 0) {
+    if (remoteRemaining > 0 && last !== undefined && compareHdfsNames(last, start) <= 0) {
       throw new IOException('Router listing cursor did not advance');
     }
     let deferred = 0;
     for (const name of node ?? []) {
       const bytes = Buffer.from(name);
-      if (Buffer.compare(bytes, start) <= 0) continue;
-      if (remoteRemaining > 0 && last !== undefined && Buffer.compare(bytes, last) > 0) {
+      if (compareHdfsNames(bytes, start) <= 0) continue;
+      if (remoteRemaining > 0 && last !== undefined && compareHdfsNames(bytes, last) > 0) {
         deferred += 1;
         continue;
       }
       entries.set(bytes.toString('hex'), { name: bytes, status: this.#virtualStatus(childPath(logical, name)) });
     }
-    const sorted = [...entries.values()].sort((left, right) => Buffer.compare(left.name, right.name));
+    const sorted = [...entries.values()].sort((left, right) => compareHdfsNames(left.name, right.name));
     const result = new ProtobufWriter();
     for (const entry of sorted.slice(0, this.#maximumListing)) result.writeBytes(1, entry.status);
     result.writeUInt32(2, Math.min(0xffffffff, remoteRemaining + deferred + Math.max(0, sorted.length - this.#maximumListing)));
@@ -1277,7 +1278,12 @@ export class HdfsFederationRouter {
       if (service === undefined) throw new IOException('Unknown nameservice: ' + id);
       return service;
     });
-    await Promise.all(services.map((service) => this.#invoke(service, 'renewLease', client.raw, context)));
+    const results = await Promise.allSettled(services.map((service) => (
+      this.#invoke(service, 'renewLease', client.raw, context)
+    )));
+    // One unavailable nameservice must not stop writers on the others.
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure !== undefined && results.every((result) => result.status === 'rejected')) throw failure.reason;
     return Buffer.alloc(0);
   }
 

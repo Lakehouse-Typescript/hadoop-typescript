@@ -37,6 +37,10 @@ it('dispatches submission, status, kill, history and task commands', async () =>
   vi.mocked(runYarnMapReduceTask).mockResolvedValue(undefined);
   vi.mocked(runYarnMapReduceApplication).mockResolvedValue({ finalStatus: YarnFinalApplicationStatus.SUCCEEDED, diagnostics: '' });
   try {
+    for (const option of ['-help', '--help', '-h']) {
+      await runYarnMapReduceCli([option]);
+      expect(output.pop()).toMatch(/^Usage: hadoop-mapreduce submit/);
+    }
     await runYarnMapReduceCli(['status', 'application_123_0001']);
     expect(JSON.parse(output.pop())).toMatchObject({ applicationId: 'application_123_0001', state: 'FINISHED', finalStatus: 'SUCCEEDED' });
     await runYarnMapReduceCli(['kill', 'application_123_0001']);

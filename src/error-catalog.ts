@@ -22,6 +22,7 @@ export {
 export {
   HadoopKerberosHttpAuthenticationException,
 } from './common/security/kerberos-http.js';
+export { HdfsPipelineException } from './hdfs/client/data-node-writer.js';
 export { HdfsKmsUnavailableException } from './hdfs/kms-client.js';
 export {
   HdfsInvalidTransferKeyException,

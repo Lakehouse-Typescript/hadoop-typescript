@@ -4,12 +4,15 @@ import { Path } from '../common/fs/path.js';
 import { DataInputBuffer, DataOutputBuffer } from '../common/io/index.js';
 import type { HadoopRpcToken } from '../common/ipc/index.js';
 import {
-  YarnApplicationMasterTaskRunner, type YarnApplicationTaskDefinition, type YarnApplicationTaskStatus,
+  YarnApplicationMasterTaskRunner, type YarnApplicationMasterTaskRunResult, type YarnApplicationTaskDefinition,
+  type YarnApplicationTaskStatus,
 } from '../yarn/application-master-task-runner.js';
+import { YarnClient } from '../yarn/client/yarn-client.js';
 import {
-  YarnFinalApplicationStatus, type YarnApplicationAttemptId,
+  YarnApplicationState, YarnFinalApplicationStatus, type YarnApplicationAttemptId,
 } from '../yarn/protocol/application-client-protocol.js';
 import { selectYarnCredentialTokens } from '../yarn/protocol/amrm-token.js';
+import type { OutputCommitterJobState } from './classes.js';
 import { Counters, JobCounter, JOB_COUNTER_GROUP } from './counters.js';
 import { YarnJobHistory } from './history/yarn-job-history.js';
 import { JobID, TaskAttemptID, TaskID, TaskType } from './ids.js';
@@ -135,6 +138,7 @@ export async function runYarnMapReduceApplication(
     await output.committer.setupJob(output.jobContext);
   }
 
+  let completion: AbortSignal | undefined;
   let winnersWritten: Promise<void> | undefined;
   const winners = new Array<YarnMapWinner | undefined>(manifest.mapCount);
   const statuses = new Map<string, YarnApplicationTaskStatus>();
@@ -169,6 +173,26 @@ export async function runYarnMapReduceApplication(
   const tasks: YarnApplicationTaskDefinition[] = [];
   for (let index = 0; index < manifest.mapCount; index += 1) tasks.push(makeTask('m', index));
   for (let index = 0; index < manifest.reduceCount; index += 1) tasks.push(makeTask('r', index));
+
+  /** Returns how the job ended, or undefined when another application attempt may continue it. */
+  const getEndedJobState = async (result: YarnApplicationMasterTaskRunResult): Promise<OutputCommitterJobState | undefined> => {
+    const cancelled = signal?.aborted === true;
+    const completionFailed = completion !== undefined && !completion.aborted;
+    if (!cancelled && (completionFailed || result.tasks.some((task) => task.state === 'FAILED'))) return 'FAILED';
+    const clientConfiguration = configuration.clone();
+    clientConfiguration.setInt('yarn.resourcemanager.connect.max-wait.ms', 10_000);
+    const client = await YarnClient.connect({ configuration: clientConfiguration });
+    try {
+      const report = await client.getApplicationReport(applicationId);
+      if (report.state === YarnApplicationState.KILLED) return 'KILLED';
+      const current = report.state === YarnApplicationState.RUNNING
+        && report.currentApplicationAttemptId?.attemptId === applicationAttempt;
+      if (!current) return undefined;
+      return result.finalStatus === YarnFinalApplicationStatus.KILLED ? 'KILLED' : 'FAILED';
+    } finally {
+      client.close();
+    }
+  };
 
   const runner = new YarnApplicationMasterTaskRunner({
     ...runnerOptions, initialTaskStatuses, statusUpdateConcurrency: 32,
@@ -205,7 +229,14 @@ export async function runYarnMapReduceApplication(
         if (kind === 'm') winners[index] = { applicationAttempt: result.applicationAttempt, attempt: result.attempt };
       }
     },
+    onTasksStopped: async (result) => {
+      // A commit that has started may already have published output.
+      if (await recovery.jobCommitStarted()) return;
+      const state = await getEndedJobState(result);
+      if (state !== undefined) await output.committer.abortJob(output.jobContext, state);
+    },
     onTasksComplete: async (completionSignal) => {
+      completion = completionSignal;
       const checkCancelled = (): void => {
         signal?.throwIfAborted();
         completionSignal.throwIfAborted();

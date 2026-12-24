@@ -128,6 +128,68 @@ describe('Hadoop configuration', () => {
     expect(conf.getLongBytes('negative-bytes', 0n)).toBe(-(1n << 63n));
   });
 
+  it('reads durations with unit suffixes and default units', () => {
+    const conf = new Configuration({ loadDefaults: false });
+    for (const [value, milliseconds] of [
+      ['5', 5000n], ['5s', 5000n], ['5S', 5000n], ['250ms', 250n], ['1500us', 1n], ['5ns', 0n],
+      ['2m', 120_000n], ['1h', 3_600_000n], ['1d', 86_400_000n], ['-1s', -1000n], [' 3s ', 3000n],
+    ]) {
+      expect(conf.set('time', value).getTimeDuration('time', 7n, 's', 'ms')).toBe(milliseconds);
+    }
+    expect(conf.set('time', '90s').getTimeDuration('time', 7n, 'm')).toBe(1n);
+    expect(conf.set('time', '9223372036854775807d').getTimeDuration('time', 7n, 'ms')).toBe((1n << 63n) - 1n);
+    expect(conf.getTimeDuration('absent', 2n, 's', 'ms')).toBe(2000n);
+    expect(conf.getTimeDuration('absent', '3m', 'ms', 's')).toBe(180n);
+    for (const invalid of ['', 's', '1.5s', '5min', '7 s', '9223372036854775808']) {
+      expect(() => conf.set('time', invalid).getTimeDuration('time', 7n, 's')).toThrow(ConfigurationError);
+    }
+  });
+
+  it('formats floating-point values as Java does', () => {
+    const conf = new Configuration({ loadDefaults: false });
+    for (const [value, text] of [
+      [0.1, '0.1'], [1, '1.0'], [100, '100.0'], [0.001, '0.001'], [1.5e-5, '1.5E-5'], [9_999_999, '9999999.0'],
+      [1e7, '1.0E7'], [1e10, '1.0E10'], [-0, '-0.0'], [0, '0.0'], [-2.5, '-2.5'],
+      [NaN, 'NaN'], [Infinity, 'Infinity'], [-Infinity, '-Infinity'],
+    ]) {
+      expect(conf.setFloat('value', value).get('value')).toBe(text);
+      expect(conf.setDouble('value', value).get('value')).toBe(text);
+    }
+    expect(conf.setFloat('value', 123456.789).get('value')).toBe('123456.79');
+    expect(conf.setDouble('value', 123456.789).get('value')).toBe('123456.789');
+    expect(conf.setFloat('value', 1.4e-45).get('value')).toBe('1.4E-45');
+    expect(conf.setDouble('value', 5e-324).get('value')).toBe('4.9E-324');
+    expect(conf.setFloat('value', 0.95).getFloat('value', 0)).toBe(Math.fround(0.95));
+  });
+
+  it('applies deprecated names to their current settings', () => {
+    const conf = new Configuration({ loadDefaults: false });
+    conf.addResourceXml(xml(property('fs.default.name', 'hdfs://old:1') + property('mapred.reduce.tasks', '4', '<final>true</final>')));
+    conf.addResourceXml(xml(property('mapreduce.job.reduces', '9')));
+    expect(conf.get('fs.defaultFS')).toBe('hdfs://old:1');
+    expect(conf.get('fs.default.name')).toBe('hdfs://old:1');
+    expect(conf.getInt('mapreduce.job.reduces', 0)).toBe(4);
+    conf.set('dfs.block.size', '1m').set('reference', '${dfs.block.size}');
+    expect(conf.getLongBytes('dfs.blocksize', 0n)).toBe(1n << 20n);
+    expect(conf.get('reference')).toBe('1m');
+    expect(conf.getPropertySources('dfs.blocksize')).toEqual(['because dfs.block.size is deprecated']);
+    expect([...conf.toMap().keys()]).not.toContain('dfs.block.size');
+    expect(conf.clone().get('dfs.block.size')).toBe('1m');
+    conf.set('dfs.blocksize', '2m');
+    expect(conf.get('dfs.block.size')).toBe('2m');
+    expect(conf.unset('dfs.block.size').has('dfs.blocksize')).toBe(false);
+    // The caller identity stays separate from the job submitter setting.
+    conf.set('mapreduce.job.user.name', 'submitter');
+    expect(conf.get('user.name')).toBeUndefined();
+  });
+
+  it('expands nested variable names from the inside out', () => {
+    const conf = new Configuration({ loadDefaults: false });
+    conf.set('zone', 'east').set('path.east', '/data/east').set('path', '${path.${zone}}').set('spaced', '${ zone }');
+    expect(conf.get('path')).toBe('/data/east');
+    expect(conf.get('spaced')).toBe('${ zone }');
+  });
+
   it('resolves local XIncludes and fallbacks and reports malformed XML', () => {
     const dir = directory();
     mkdirSync(join(dir, 'nested'));

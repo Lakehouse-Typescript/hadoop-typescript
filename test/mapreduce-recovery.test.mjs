@@ -3,9 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { YarnConfiguration } from '../src/common/config/index.js';
-import { FileSystem, Path } from '../src/common/fs/index.js';
+import { FileNotFoundException, FileSystem, Path } from '../src/common/fs/index.js';
 import { YarnJobRecovery, restoreTaskStatus, writeAtomicJobArtifact, markPublication,
   publicationMatches, removePublicationMarker } from '../src/mapreduce/yarn-job-recovery.js';
 import { taskAttemptDirectory, uploadSegment, downloadSegment } from '../src/mapreduce/yarn-job-artifacts.js';
@@ -41,11 +41,12 @@ it('recovers task checkpoints and publishes shuffle segments atomically', async 
     await writeAtomicJobArtifact(fs, artifact, Buffer.from('same'));
     await expect(writeAtomicJobArtifact(fs, artifact, Buffer.from('different'))).rejects.toThrow(/Conflicting/);
     const output = new Path(directory, 'output'); await fs.mkdirs(output);
-    expect(await publicationMatches(fs, output, directory)).toBe(false);
-    await markPublication(fs, output, directory);
-    expect(await publicationMatches(fs, output, directory)).toBe(true);
-    await removePublicationMarker(fs, output, directory);
-    expect(await publicationMatches(fs, output, directory)).toBe(false);
+    const staging = new Path(directory, 'staging');
+    expect(await publicationMatches(fs, output, staging)).toBe(false);
+    await markPublication(fs, output, staging);
+    expect(await publicationMatches(fs, output, staging)).toBe(true);
+    await removePublicationMarker(fs, output, staging);
+    expect(await publicationMatches(fs, output, staging)).toBe(false);
     const source = join(root, 'source'), copy = join(root, 'copy');
     await writeFile(source, '0123456789');
     const segment = new Path(directory, 'segment');
@@ -89,4 +90,33 @@ it('selects a slow map using published progress and discards stale selections', 
     speculator.close();
     expect(speculator.select([task])).toEqual([]);
   } finally { await reporter.close(); speculator.close(); await fs.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('lets the master and the client remove the publication marker at the same time', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'mr-marker-'));
+  const directory = new Path(root), fs = FileSystem.get(directory, new YarnConfiguration());
+  const output = new Path(directory, 'output'), staging = new Path(directory, 'staging');
+  try {
+    await fs.mkdirs(output);
+    const create = vi.spyOn(fs, 'create');
+    await markPublication(fs, output, staging);
+    // A temporary file left by a crash must not end up in the published output.
+    expect(create.mock.calls.map(([path]) => path.getParent().getName())).toEqual(['staging.tasks']);
+
+    const { open, delete: remove } = fs;
+    for (const [name, original] of [['open', open], ['delete', remove]]) {
+      const marker = vi.spyOn(fs, name).mockImplementationOnce(async function (path, ...args) {
+        await remove.call(fs, path);
+        return original === open ? open.call(fs, path, ...args) : Promise.reject(new FileNotFoundException(path.toString()));
+      });
+      await removePublicationMarker(fs, output, staging);
+      expect(marker).toHaveBeenCalled();
+      marker.mockRestore();
+      expect(await publicationMatches(fs, output, staging)).toBe(false);
+      await markPublication(fs, output, staging);
+    }
+    const denied = vi.spyOn(fs, 'delete').mockRejectedValue(new Error('Permission denied'));
+    await expect(removePublicationMarker(fs, output, staging)).rejects.toThrow('Permission denied');
+    denied.mockRestore();
+  } finally { vi.restoreAllMocks(); await fs.close(); await rm(root, { recursive: true, force: true }); }
 });

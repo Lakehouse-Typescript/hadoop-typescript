@@ -32,9 +32,9 @@ it.each(['invalid JSON', 'invalid schema'])('recovers from a committed image and
     await writeFile(snapshotPath, damage === 'invalid JSON' ? '{' : JSON.stringify({ formatVersion: 1 }));
     const restored = new HdfsNamespace(root);
     await restored.initialize();
-    expect((await restored.get('/data/renamed', user)).permission).toBe(0o644);
-    expect((await restored.get('/data/.snapshot/before/file', user)).permission).toBe(0o644);
-    expect(await restored.get('/data/file', user)).toBeUndefined();
+    expect((await restored.getStatus('/data/renamed', user, true)).permission).toBe(0o644);
+    expect((await restored.getStatus('/data/.snapshot/before/file', user, true)).permission).toBe(0o644);
+    expect(await restored.getStatus('/data/file', user, true)).toBeUndefined();
     expect(JSON.parse(await readFile(snapshotPath, 'utf8')).entries.some(e => e.path === '/data/renamed')).toBe(true);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
@@ -61,7 +61,7 @@ it('recovers a newer JSON checkpoint when the image marker was not committed', a
     await cp(backup, images, { recursive: true });
     const restored = new HdfsNamespace(state);
     await restored.initialize();
-    expect((await restored.get('/data/new', user)).directory).toBe(true);
+    expect((await restored.getStatus('/data/new', user, true)).directory).toBe(true);
     expect((await restored.getSnapshotListing('/data', user)).map(s => s.name).sort()).toEqual(['after', 'before']);
     expect(BigInt((await readFile(join(images, 'CURRENT'), 'utf8')).trim())).toBe(newerTransaction);
   } finally { await rm(root, { recursive: true, force: true }); }

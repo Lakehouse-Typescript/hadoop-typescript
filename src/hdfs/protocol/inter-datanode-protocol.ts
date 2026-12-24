@@ -4,7 +4,7 @@ import { decodeLocatedBlock, type HdfsLocatedBlock } from './block-locations.js'
 import type { HdfsDataNodeInfo } from './block-locations.js';
 
 export const INTER_DATANODE_PROTOCOL_NAME = 'org.apache.hadoop.hdfs.server.protocol.InterDatanodeProtocol';
-export const INTER_DATANODE_PROTOCOL_VERSION = 6n;
+export const INTER_DATANODE_PROTOCOL_VERSION = 1n;
 
 export interface HdfsRecoveringBlock {
   readonly blockPoolId: string;
@@ -75,10 +75,7 @@ export function encodeRecoveringBlockProto(block: HdfsRecoveringBlock): Buffer {
     .writeUInt64(1, block.newGenerationStamp)
     .writeMessage(2, locatedBlock);
   if (block.truncateBlock !== undefined) {
-    recoveringBlock.writeMessage(3, new ProtobufWriter()
-      .writeUInt64(1, block.truncateBlock.blockId)
-      .writeUInt64(2, block.truncateBlock.numBytes)
-      .writeUInt64(3, block.truncateBlock.generationStamp));
+    recoveringBlock.writeMessage(3, encodeBlockProto(block.truncateBlock));
   }
   return recoveringBlock.toBuffer();
 }
@@ -133,10 +130,7 @@ export function encodeInitReplicaRecoveryResponse(
     }
     response
       .writeEnum(2, result.state)
-      .writeMessage(3, new ProtobufWriter()
-        .writeUInt64(1, result.block.blockId)
-        .writeUInt64(2, result.block.numBytes)
-        .writeUInt64(3, result.block.generationStamp));
+      .writeMessage(3, encodeBlockProto(result.block));
   }
   return response.toBuffer();
 }
@@ -218,18 +212,26 @@ export function decodeUpdateReplicaUnderRecoveryResponse(data: Uint8Array): stri
   return storageUuid;
 }
 
+function encodeBlockProto(block: NonNullable<HdfsReplicaRecoveryResult['block']>): Buffer {
+  return new ProtobufWriter()
+    .writeUInt64(1, block.blockId)
+    .writeUInt64(2, block.generationStamp)
+    .writeUInt64(3, block.numBytes)
+    .toBuffer();
+}
+
 function decodeBlockProto(reader: ProtobufReader): NonNullable<HdfsReplicaRecoveryResult['block']> {
   let blockId: bigint | undefined;
-  let numBytes: bigint | undefined;
   let generationStamp: bigint | undefined;
+  let numBytes = 0n;
   let field: ReturnType<ProtobufReader['nextField']>;
   while ((field = reader.nextField()) !== null) {
     if (field.fieldNumber === 1) blockId = reader.readUInt64(field);
-    else if (field.fieldNumber === 2) numBytes = reader.readUInt64(field);
-    else if (field.fieldNumber === 3) generationStamp = reader.readUInt64(field);
+    else if (field.fieldNumber === 2) generationStamp = reader.readUInt64(field);
+    else if (field.fieldNumber === 3) numBytes = reader.readUInt64(field);
     else reader.skipField(field);
   }
-  if (blockId === undefined || numBytes === undefined || generationStamp === undefined) {
+  if (blockId === undefined || generationStamp === undefined) {
     throw new IOException('BlockProto is missing a required field');
   }
   return { blockId, numBytes, generationStamp };

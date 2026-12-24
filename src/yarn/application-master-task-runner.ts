@@ -145,6 +145,8 @@ export interface YarnApplicationMasterTaskRunnerOptions {
   readonly onTaskStatus?: (status: YarnApplicationTaskStatus) => void | Promise<void>;
   readonly onProgress?: (progress: YarnApplicationMasterTaskProgress) => void | Promise<void>;
   readonly onTasksComplete?: (signal: AbortSignal) => void | Promise<void>;
+  /** Called once before the application master unregisters when the run did not succeed. */
+  readonly onTasksStopped?: (result: YarnApplicationMasterTaskRunResult) => void | Promise<void>;
 }
 
 export interface YarnApplicationMasterTaskRunResult {
@@ -195,6 +197,7 @@ export class YarnApplicationMasterTaskRunner {
   readonly #onTaskStatus: YarnApplicationMasterTaskRunnerOptions['onTaskStatus'];
   readonly #onProgress: YarnApplicationMasterTaskRunnerOptions['onProgress'];
   readonly #onTasksComplete: YarnApplicationMasterTaskRunnerOptions['onTasksComplete'];
+  readonly #onTasksStopped: YarnApplicationMasterTaskRunnerOptions['onTasksStopped'];
   #started = false;
 
   constructor(options: YarnApplicationMasterTaskRunnerOptions) {
@@ -225,6 +228,7 @@ export class YarnApplicationMasterTaskRunner {
     this.#onTaskStatus = options.onTaskStatus;
     this.#onProgress = options.onProgress;
     this.#onTasksComplete = options.onTasksComplete;
+    this.#onTasksStopped = options.onTasksStopped;
     this.validateOptions();
   }
 
@@ -315,6 +319,9 @@ export class YarnApplicationMasterTaskRunner {
     let resyncDeadline: number | undefined;
     let finalStatus = YarnFinalApplicationStatus.FAILED;
     let diagnostics = '';
+    const currentResult = (): YarnApplicationMasterTaskRunResult => ({
+      finalStatus, diagnostics, tasks: [...taskStatuses.values()].map(toTaskStatus),
+    });
 
     const getClient = async (deadline: number): Promise<YarnApplicationMasterClient> => {
       client ??= await this.connectToResourceManager(amrmToken, deadline);
@@ -628,7 +635,8 @@ export class YarnApplicationMasterTaskRunner {
           .map(([key, task]) => task.activeAttempts.get(key)?.containerId)
           .filter((containerId): containerId is YarnContainerId => containerId !== undefined),
       ];
-      if (finalStatus !== YarnFinalApplicationStatus.SUCCEEDED) {
+      const stopped = finalStatus !== YarnFinalApplicationStatus.SUCCEEDED;
+      if (stopped) {
         for (const task of this.markUnfinishedTasksKilled(taskStatuses, runningTasks)) {
           try {
             await this.notifyTaskStatus(task, [...task.activeAttempts.values()].map((attempt) => ({
@@ -639,8 +647,8 @@ export class YarnApplicationMasterTaskRunner {
           }
         }
       }
+      let activeClient: YarnApplicationMasterClient | undefined;
       if (registered) {
-        let activeClient: YarnApplicationMasterClient | undefined;
         try {
           activeClient = await getClient(performance.now() + this.#resourceManagerConnectMaxWaitMs);
         } catch (error) {
@@ -669,23 +677,26 @@ export class YarnApplicationMasterTaskRunner {
             if (isResourceManagerConnectionError(error)) closeClient();
           }
         }
-        if (activeClient !== undefined) {
-          try {
-            await finish();
-          } catch (error) {
-            diagnostics = appendDiagnostic(diagnostics, `Could not unregister ApplicationMaster: ${errorMessage(error)}`);
-            if (finalStatus === YarnFinalApplicationStatus.SUCCEEDED) finalStatus = YarnFinalApplicationStatus.FAILED;
-          }
+      }
+      if (stopped) {
+        try {
+          await this.#onTasksStopped?.(currentResult());
+        } catch (error) {
+          diagnostics = appendDiagnostic(diagnostics, `Could not clean up after the stopped tasks: ${errorMessage(error)}`);
+        }
+      }
+      if (activeClient !== undefined) {
+        try {
+          await finish();
+        } catch (error) {
+          diagnostics = appendDiagnostic(diagnostics, `Could not unregister ApplicationMaster: ${errorMessage(error)}`);
+          if (finalStatus === YarnFinalApplicationStatus.SUCCEEDED) finalStatus = YarnFinalApplicationStatus.FAILED;
         }
       }
       closeClient();
     }
 
-    return {
-      finalStatus,
-      diagnostics,
-      tasks: [...taskStatuses.values()].map(toTaskStatus),
-    };
+    return currentResult();
   }
 
   private validateOptions(): void {
@@ -969,6 +980,7 @@ export class YarnApplicationMasterTaskRunner {
       client = await YarnContainerManagementClient.connect({
         host: nodeId.host,
         port: nodeId.port,
+        configuration: this.#configuration,
         token: nodeToken,
       });
       response = await client.startContainers(requests.map((request) => ({
@@ -1007,7 +1019,9 @@ export class YarnApplicationMasterTaskRunner {
     let client: YarnContainerManagementClient | undefined;
     let statusError: string | undefined;
     try {
-      client = await YarnContainerManagementClient.connect({ host: nodeId.host, port: nodeId.port, token: nodeToken });
+      client = await YarnContainerManagementClient.connect({
+        host: nodeId.host, port: nodeId.port, configuration: this.#configuration, token: nodeToken,
+      });
       const response = await client.getContainerStatuses(launches.map(({ assignment }) => assignment.container.id));
       for (const status of response.statuses) statuses.set(containerKey(status.containerId), status);
     } catch (error) {

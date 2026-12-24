@@ -2,7 +2,7 @@ import { IOException } from '../../common/io/index.js';
 import { ProtobufReader, ProtobufWriter, type ProtobufFieldTag } from '../../common/io/protobuf.js';
 import { validateXAttr, validateXAttrName, XAttrNamespace, type XAttr, type XAttrName } from '../../common/fs/xattr.js';
 
-const namespaceToProto: Readonly<Record<XAttrNamespace, number>> = {
+export const xAttrNamespaceToProto: Readonly<Record<XAttrNamespace, number>> = {
   [XAttrNamespace.USER]: 0,
   [XAttrNamespace.TRUSTED]: 1,
   [XAttrNamespace.SECURITY]: 2,
@@ -10,7 +10,7 @@ const namespaceToProto: Readonly<Record<XAttrNamespace, number>> = {
   [XAttrNamespace.RAW]: 4,
 };
 
-const protoToNamespace = [
+export const protoToXAttrNamespace = [
   XAttrNamespace.USER,
   XAttrNamespace.TRUSTED,
   XAttrNamespace.SECURITY,
@@ -21,7 +21,7 @@ const protoToNamespace = [
 export function encodeXAttrProto(xAttr: XAttrName | XAttr): Buffer {
   const name = validateXAttrName(xAttr);
   const message = new ProtobufWriter()
-    .writeEnum(1, namespaceToProto[name.namespace])
+    .writeEnum(1, xAttrNamespaceToProto[name.namespace])
     .writeString(2, name.name);
   if ('value' in xAttr && xAttr.value !== undefined) message.writeBytes(3, Buffer.from(xAttr.value));
   return message.toBuffer();
@@ -41,7 +41,7 @@ export function decodeXAttrProtoReader(reader: ProtobufReader): XAttr {
     else if (field.fieldNumber === 3) value = Buffer.from(reader.readBytes(field));
     else reader.skipField(field);
   }
-  const namespace = namespaceValue === undefined ? undefined : protoToNamespace[namespaceValue];
+  const namespace = namespaceValue === undefined ? undefined : protoToXAttrNamespace[namespaceValue];
   if (namespace === undefined || name === undefined) throw new IOException('XAttrProto is missing a valid namespace or name');
   try {
     return validateXAttr({ namespace, name, ...(value === undefined ? {} : { value }) });

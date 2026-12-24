@@ -11,4 +11,5 @@ export type {
   ConfigurationLayer,
   ConfigurationOptions,
   ConfigurationResource,
+  ConfigurationTimeUnit,
 } from './types.js';

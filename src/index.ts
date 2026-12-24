@@ -11,6 +11,7 @@ export type {
   ConfigurationLayer,
   ConfigurationOptions,
   ConfigurationResource,
+  ConfigurationTimeUnit,
 } from './common/config/index.js';
 export * from './common/security/index.js';
 export * from './common/fs/index.js';

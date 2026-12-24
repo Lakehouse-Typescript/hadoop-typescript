@@ -68,7 +68,7 @@ it('validates conflicting mount definitions and reports replicated trash roots',
       .set('fs.viewfs.trash.force-inside-mount-point', 'true');
     const fs = FileSystem.get('viewfs:///', config);
     try {
-      expect((await fs.getTrashRoot(path('/rep/file'))).toString()).toBe('viewfs:///rep/.Trash/user03');
+      expect((await fs.getTrashRoot(path('/rep/file'))).toString()).toBe('viewfs:/rep/.Trash/user03');
       expect((await fs.getTrashRoots(true)).map(status => status.getPath().getName())).toContain('user03');
       await expect(fs.getAllErasureCodingPolicies()).rejects.toThrow(UnsupportedOperationException);
     } finally { await fs.close(); }

@@ -9,8 +9,9 @@ import {
   type ShellLocation, type ShellPath,
 } from './common.js';
 import { CommandContext, displayPath, walk } from './command-context.js';
-import { copyInput, copyPath, copyStdin, statusOrUndefined, writeDestination, type CopyOptions } from './copy.js';
-import { moveToTrash } from './trash.js';
+import { copyInput, copyPath, copyStdin, requireParent, statusOrUndefined, writeDestination, type CopyOptions } from './copy.js';
+import { expungeTrash, moveToTrash } from './trash.js';
+import { readCommands } from './read-commands.js';
 import { adminCommands } from './admin-commands.js';
 
 export interface ShellCommand {
@@ -175,6 +176,16 @@ const remove: ShellCommand = {
   },
 };
 
+const expunge: ShellCommand = {
+  usage: '[-immediate] [-fs path]',
+  description: 'Delete expired trash checkpoints and checkpoint the current trash.',
+  async run(context, args) {
+    const { flags, values, args: paths } = parseOptions(args, ['immediate'], ['fs']);
+    requireArgs(paths, 0, 0);
+    await expungeTrash(context.pool, context.pool.location(values.get('fs') ?? '/').fs, flags.has('immediate'));
+  },
+};
+
 const rmdir: ShellCommand = {
   usage: '[-p] [--ignore-fail-on-non-empty] path ...',
   description: 'Remove empty directories.',
@@ -217,6 +228,7 @@ const copy: ShellCommand = {
       const status = await statusOrUndefined(destination);
       const target = status?.isDirectory()
         ? { fs: destination.fs, path: childPath(destination.path, '-') } : destination;
+      if (status === undefined) await requireParent(destination);
       await copyStdin(context.io.stdin, target, options);
       return;
     }
@@ -232,6 +244,7 @@ const copy: ShellCommand = {
     if ((sources.length > 1 || entries.length > 1) && !targetStatus?.isDirectory()) {
       throw new HadoopIOException('Destination must be an existing directory: ' + destination.path);
     }
+    if (targetStatus === undefined && entries.length > 0) await requireParent(destination);
     for (const { entry, original } of entries) {
       const target = targetStatus?.isDirectory()
         ? { fs: destination.fs, path: childPath(destination.path, entry.path.getName()) } : destination;
@@ -465,12 +478,18 @@ const setReplication: ShellCommand = {
     if (!/^\d+$/.test(paths[0]!) || !Number.isInteger(replication) || replication < 1 || replication > 32767) {
       throw new ShellUsageError('Replication must be between 1 and 32767');
     }
-    await context.forPaths(paths.slice(1), async ({ fs, path, status }) => {
+    await context.forPaths(paths.slice(1), async ({ fs, path, status }, original) => {
       const pending: Path[] = [];
       const root = status.isSymlink() ? await fs.getFileStatus(path) : status;
       await walk(fs, path, root, true, async (current, info) => {
-        if (!info.isFile() || info.isErasureCoded()) return;
+        if (!info.isFile()) return;
+        const name = displayPath(current, original);
+        if (info.isErasureCoded()) {
+          await context.print('Did not set replication for: ' + name + ", because it's an erasure coded file.\n");
+          return;
+        }
         if (!await fs.setReplication(current, replication)) throw new HadoopIOException('Could not set replication: ' + current);
+        await context.print('Replication ' + replication + ' set: ' + name + '\n');
         if (flags.has('w') && info.getLen() > 0n) pending.push(current);
       });
       for (const file of pending) {
@@ -507,7 +526,7 @@ const diskUsage: ShellCommand = {
         rows.push([formatBytes(length, flags.has('h')), formatBytes(space, flags.has('h')), displayPath(current, original)]);
       }
     });
-    await printTable(context, rows, new Set([0, 1]));
+    await printTable(context, rows, new Set(), '  ');
   },
 };
 
@@ -539,7 +558,9 @@ const filesystemUsage: ShellCommand = {
   },
 };
 
-async function printTable(context: CommandContext, rows: readonly string[][], right: ReadonlySet<number>): Promise<void> {
+async function printTable(
+  context: CommandContext, rows: readonly string[][], right: ReadonlySet<number>, separator = ' ',
+): Promise<void> {
   if (rows.length === 0) return;
   const widths: number[] = [];
   for (const row of rows) {
@@ -548,7 +569,7 @@ async function printTable(context: CommandContext, rows: readonly string[][], ri
   for (const row of rows) {
     const last = row.length - 1;
     await context.print(row.map((cell, column) => column === last ? cell
-      : right.has(column) ? cell.padStart(widths[column]!) : cell.padEnd(widths[column]!)).join(' ') + '\n');
+      : right.has(column) ? cell.padStart(widths[column]!) : cell.padEnd(widths[column]!)).join(separator) + '\n');
   }
 }
 
@@ -805,11 +826,17 @@ const truncate: ShellCommand = {
       throw new ShellUsageError('Length must be a nonnegative signed 64-bit integer');
     }
     const length = BigInt(paths[0]!);
-    await context.forPaths(paths.slice(1), async ({ fs, path }) => {
+    await context.forPaths(paths.slice(1), async ({ fs, path }, original) => {
       const status = await fs.getFileStatus(path);
       if (!status.isFile()) throw new HadoopIOException('Not a file');
       const complete = await fs.truncate(path, length);
-      if (!complete && flags.has('w')) {
+      const name = displayPath(path, original);
+      if (!complete && !flags.has('w')) {
+        await context.print('Truncating ' + name + ' to length: ' + length
+          + '. Wait for block recovery to complete before further updating this file.\n');
+        return;
+      }
+      if (!complete) {
         const resolved = context.pool.location(await fs.resolvePath(path));
         if (!(resolved.fs instanceof HdfsFileSystem)) {
           throw new HadoopIOException('This filesystem does not expose block recovery status');
@@ -819,6 +846,7 @@ const truncate: ShellCommand = {
           await delay(1000, undefined, context.signal === undefined ? {} : { signal: context.signal });
         }
       }
+      await context.print('Truncated ' + name + ' to length: ' + length + '\n');
     });
   },
 };
@@ -840,11 +868,11 @@ const concat: ShellCommand = {
 };
 
 export const commands: ReadonlyMap<string, ShellCommand> = new Map([
-  ...adminCommands,
+  ...adminCommands, ...readCommands,
   ['-ls', list], ['-lsr', { ...list, usage: '[path ...]', run: (context, args) => list.run(context, ['-R', ...args]) }],
   ['-cat', cat], ['-mkdir', mkdir], ['-rm', remove], ['-rmr', {
     ...remove, usage: '[path ...]', run: (context, args) => remove.run(context, ['-r', ...args]),
-  }], ['-rmdir', rmdir], ['-cp', copy], ['-put', copy], ['-get', copy],
+  }], ['-rmdir', rmdir], ['-expunge', expunge], ['-cp', copy], ['-put', copy], ['-get', copy],
   ['-copyFromLocal', copy], ['-copyToLocal', copy], ['-moveFromLocal', copy], ['-mv', move],
   ['-stat', stat], ['-test', test], ['-touch', touch], ['-touchz', touch],
   ['-chmod', metadata], ['-chown', metadata], ['-chgrp', metadata], ['-setrep', setReplication],

@@ -115,3 +115,27 @@ it('reports invalid counter streams and accepts counters with default display na
   WritableUtils.writeVInt(output, 999);
   expect(() => new Counters().readFields(new DataInputBuffer(output.toBuffer()))).toThrow(/filesystem counter ordinal/);
 });
+
+it('exchanges filesystem counters with Hadoop and reads the earlier format', () => {
+  // Written by org.apache.hadoop.mapreduce.Counters 3.5.0.
+  const java = Buffer.from('010201020000000446494c45010402000000044844465301006400000100070106637573746f6d06637573746f6d'
+    + '0104726f77730003', 'hex');
+  // Earlier versions of this package wrote a one-byte scheme length.
+  const earlier = Buffer.from(java.toString('hex').replaceAll('00000004', '04'), 'hex');
+  expect(earlier.byteLength).toBe(java.byteLength - 6);
+  for (const bytes of [java, earlier]) {
+    const counters = new Counters();
+    const input = new DataInputBuffer(bytes);
+    counters.readFields(input);
+    expect(input.available()).toBe(0);
+    expect(counters.countCounters()).toBe(4);
+    expect(counters.getFileSystemCounter('hdfs', FileSystemCounter.BYTES_READ).getValue()).toBe(100n);
+    expect(counters.getFileSystemCounter('file', FileSystemCounter.WRITE_OPS).getValue()).toBe(2n);
+    expect(counters.getCounter(TASK_COUNTER_GROUP, TaskCounter.MAP_INPUT_RECORDS).getValue()).toBe(7n);
+    expect(counters.getCounter('custom', 'rows').getValue()).toBe(3n);
+    expect(serialize(counters)).toEqual(java);
+  }
+  const negative = Buffer.from(java);
+  negative[4] = 0xff;
+  expect(() => new Counters().readFields(new DataInputBuffer(negative))).toThrow(/scheme length/);
+});

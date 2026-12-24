@@ -33,25 +33,25 @@ it('resolves inode paths after renames and generates snapshot names', async () =
     await ns.mkdirs('/data/sub', directory, rootUser);
     await ns.mkdirs('/other', directory, rootUser);
     await makeFile(ns, '/data/sub/file');
-    const dirId = (await ns.get('/data/sub', rootUser)).fileId;
-    const fileId = (await ns.get('/data/sub/file', rootUser)).fileId;
+    const dirId = (await ns.getStatus('/data/sub', rootUser, true)).fileId;
+    const fileId = (await ns.getStatus('/data/sub/file', rootUser, true)).fileId;
     const inode = id => `/.reserved/.inodes/${id}`;
-    expect((await ns.get(`${inode(dirId)}/file`, rootUser)).fileId).toBe(fileId);
+    expect((await ns.getStatus(`${inode(dirId)}/file`, rootUser, true)).fileId).toBe(fileId);
     await ns.rename('/data/sub', '/data/renamed', rootUser);
-    expect((await ns.get(inode(fileId), rootUser)).path).toBe('/data/renamed/file');
+    expect((await ns.getStatus(inode(fileId), rootUser, true)).path).toBe('/data/renamed/file');
     await ns.setPermission(`${inode(dirId)}/file`, 0o600, rootUser);
-    expect((await ns.get('/data/renamed/file', rootUser)).permission).toBe(0o600);
-    await expect(ns.get(inode('invalid'), rootUser)).rejects.toThrow(/Invalid inode path/);
-    await expect(ns.get(inode('9223372036854775808'), rootUser)).rejects.toThrow(/Invalid inode path/);
+    expect((await ns.getStatus('/data/renamed/file', rootUser, true)).permission).toBe(0o600);
+    await expect(ns.getStatus(inode('invalid'), rootUser, true)).rejects.toThrow(/Invalid inode path/);
+    await expect(ns.getStatus(inode('9223372036854775808'), rootUser, true)).rejects.toThrow(/Invalid inode path/);
 
     await ns.allowSnapshot('/data', rootUser);
     await ns.allowSnapshot('/other', rootUser);
     const snapshot = await ns.createSnapshot('/data', undefined, rootUser);
     expect(snapshot).toMatch(/^\/data\/\.snapshot\/s\d{8}-\d{6}\.\d{3}$/);
-    expect((await ns.get(`${snapshot}/renamed/file`, rootUser)).fileId).toBe(fileId);
+    expect((await ns.getStatus(`${snapshot}/renamed/file`, rootUser, true)).fileId).toBe(fileId);
     await ns.delete('/data/renamed/file', false, rootUser);
-    await expect(ns.get(inode(fileId), rootUser)).rejects.toThrow(/does not exist/);
-    expect((await ns.get(`${snapshot}/renamed/file`, rootUser)).fileId).toBe(fileId);
+    await expect(ns.getStatus(inode(fileId), rootUser, true)).rejects.toThrow(/does not exist/);
+    expect((await ns.getStatus(`${snapshot}/renamed/file`, rootUser, true)).fileId).toBe(fileId);
   });
 });
 
@@ -93,7 +93,7 @@ it('lists and resolves snapshot paths independently of subsequent live changes',
     await ns.renameSnapshot('/data', 'a-first', 'b-renamed', rootUser);
     await ns.deleteSnapshot('/data', 'z-last', rootUser);
     expect(names(await list('/data/.snapshot'))).toEqual(['b-renamed']);
-    await expect(ns.disallowSnapshot('/data', rootUser)).rejects.toThrow(/has snapshots/);
+    await expect(ns.disallowSnapshot('/data', rootUser)).rejects.toThrow(/has snapshot\(s\)/);
     await ns.deleteSnapshot('/data', 'b-renamed', rootUser);
     await ns.disallowSnapshot('/data', rootUser);
   });
@@ -108,12 +108,13 @@ it('applies ownership, replication and traversal rules to live paths and links',
       .toEqual({ path: '/data/link', target: '/data/sub', remainingPath: 'file' });
     expect((await ns.getEntryWithSymlinkResolution('/data/link', rootUser, true)).entry.symlink).toBe('/data/sub');
     expect(await ns.getLinkTarget('/data/link', rootUser)).toBe('/data/sub');
-    expect(await ns.setReplication('/data/link/file', 2, rootUser, 1, 5)).toEqual({
-      result: false, symlink: { path: '/data/link', target: '/data/sub', remainingPath: 'file' },
+    expect(await ns.getLinkTarget('/data/link/file', rootUser)).toBe('/data/sub/file');
+    await expect(ns.setReplication('/data/link/file', 2, rootUser, 1, 5)).rejects.toMatchObject({
+      name: 'org.apache.hadoop.hdfs.protocol.UnresolvedPathException', message: '/data/sub/file',
     });
-    expect(await ns.setReplication('/data/sub/file', 2, rootUser, 1, 5)).toEqual({ result: true });
-    expect(await ns.setReplication('/data/missing', 2, rootUser, 1, 5)).toEqual({ result: false });
-    expect(await ns.setReplication('/data/sub', 2, rootUser, 1, 5)).toEqual({ result: false });
+    expect(await ns.setReplication('/data/sub/file', 2, rootUser, 1, 5)).toBe(true);
+    expect(await ns.setReplication('/data/missing', 2, rootUser, 1, 5)).toBe(false);
+    expect(await ns.setReplication('/data/sub', 2, rootUser, 1, 5)).toBe(false);
     await expect(ns.setReplication('/data/sub/file', 0, rootUser, 1, 5)).rejects.toThrow(/minimum/);
     await expect(ns.setReplication('/data/sub/file', 6, rootUser, 1, 5)).rejects.toThrow(/maximum/);
     await expect(ns.setReplication('/data/sub/file', 1, rootUser, 3, 2)).rejects.toThrow(/limits/);

@@ -46,8 +46,9 @@ export function parseAclEntry(specification: string, includePermission = true): 
     scope = AclEntryScope.DEFAULT;
     parts.shift();
   }
-  const expectedLength = includePermission ? 3 : 2;
-  if (parts.length !== expectedLength) {
+  // Java ignores empty trailing parts, and its WebHDFS client sends "user:alice:" to remove an entry.
+  while (parts.at(-1) === '') parts.pop();
+  if (includePermission ? parts.length !== 3 : parts.length !== 1 && parts.length !== 2) {
     throw new IllegalArgumentException(`Invalid ACL entry: ${specification}`);
   }
   const typeValue = parts[0]?.toUpperCase();
@@ -173,7 +174,8 @@ export function modifyAclEntries(existing: readonly AclEntry[], specification: r
 export function removeAclEntries(existing: readonly AclEntry[], specification: readonly AclEntry[]): AclEntry[] {
   const incoming = validateAclEntries(specification, false, false);
   const removedKeys = new Set(incoming.map(aclEntryKey));
-  return completeAcl(existing.filter((entry) => !removedKeys.has(aclEntryKey(entry))), incoming, removedKeys);
+  const removed = existing.filter((entry) => removedKeys.has(aclEntryKey(entry)));
+  return completeAcl(existing.filter((entry) => !removedKeys.has(aclEntryKey(entry))), removed);
 }
 
 export function removeDefaultAclEntries(existing: readonly AclEntry[]): AclEntry[] {
@@ -208,39 +210,36 @@ export function aclPermissionsToMode(entries: readonly AclEntry[], existingMode:
     | other.permission;
 }
 
-function completeAcl(entries: readonly AclEntry[], changedEntries: readonly AclEntry[], removedKeys = new Set<string>()): AclEntry[] {
-  let result = entries.map((entry) => ({ ...entry }));
-  const defaults = result.filter((entry) => entry.scope === AclEntryScope.DEFAULT);
-  if (defaults.length > 0) {
+/** Adds missing default entries and recalculates masks the way NameNode ACL edits do. */
+function completeAcl(entries: readonly AclEntry[], changedEntries: readonly AclEntry[]): AclEntry[] {
+  const result = entries.filter((entry) => entry.type !== AclEntryType.MASK).map((entry) => ({ ...entry }));
+  if (result.some((entry) => entry.scope === AclEntryScope.DEFAULT)) {
     for (const type of [AclEntryType.USER, AclEntryType.GROUP, AclEntryType.OTHER]) {
-      if (defaults.some((entry) => entry.type === type && entry.name === undefined)) continue;
+      if (result.some((entry) => entry.scope === AclEntryScope.DEFAULT && entry.type === type && entry.name === undefined)) continue;
       const access = result.find((entry) => entry.scope === AclEntryScope.ACCESS && entry.type === type && entry.name === undefined);
       if (access?.permission !== undefined) result.push({ scope: AclEntryScope.DEFAULT, type, permission: access.permission });
     }
   }
-  const changedScopes = new Set(changedEntries.map((entry) => entry.scope));
-  const suppliedMasks = new Set(changedEntries
-    .filter((entry) => entry.type === AclEntryType.MASK)
-    .map((entry) => entry.scope));
   for (const scope of [AclEntryScope.ACCESS, AclEntryScope.DEFAULT]) {
     const scoped = result.filter((entry) => entry.scope === scope);
     if (scoped.length === 0) continue;
-    const named = scoped.some((entry) => entry.name !== undefined);
-    const group = scoped.find((entry) => entry.type === AclEntryType.GROUP && entry.name === undefined);
-    const maskIndex = result.findIndex((entry) => entry.scope === scope && entry.type === AclEntryType.MASK);
-    const maskRemoved = removedKeys.has(aclEntryKey({ scope, type: AclEntryType.MASK }));
-    if (named && maskRemoved) throw new IllegalArgumentException('Invalid ACL: mask is required and cannot be deleted');
-    if (suppliedMasks.has(scope)) continue;
-    if (named || (maskIndex >= 0 && changedScopes.has(scope))) {
-      if (group?.permission === undefined) throw new IllegalArgumentException('Invalid ACL: group entry is required to calculate a mask');
-      const union = scoped.reduce((permissions, entry) => (
+    const mask = entries.find((entry) => entry.scope === scope && entry.type === AclEntryType.MASK);
+    const changes = changedEntries.filter((entry) => entry.scope === scope);
+    const maskChanged = changes.some((entry) => entry.type === AclEntryType.MASK);
+    const maskNeeded = scoped.some((entry) => entry.name !== undefined);
+    if (mask === undefined && maskNeeded && maskChanged) {
+      throw new IllegalArgumentException('Invalid ACL: mask is required and cannot be deleted');
+    }
+    if (mask !== undefined && (maskChanged || changes.length === 0)) {
+      // An untouched scope keeps its mask, which may be narrower than its entries.
+      result.push({ ...mask });
+    } else if (maskNeeded || mask !== undefined) {
+      const permission = scoped.reduce((permissions, entry) => (
         entry.type === AclEntryType.GROUP || entry.name !== undefined
           ? permissions | (entry.permission ?? 0)
           : permissions
       ), 0);
-      const replacement: AclEntry = { scope, type: AclEntryType.MASK, permission: union };
-      if (maskIndex >= 0) result[maskIndex] = replacement;
-      else result.push(replacement);
+      result.push({ scope, type: AclEntryType.MASK, permission });
     }
   }
   return validateAclEntries(result);

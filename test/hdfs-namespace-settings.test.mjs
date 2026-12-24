@@ -31,7 +31,7 @@ it('enforces snapshot and encryption zone rules and updates the storage satisfie
     await ns.initialize();
     await ns.mkdirs('/data/child', directory, root);
     await ns.mkdirs('/zone', directory, root);
-    await expect(ns.createSnapshot('/data', 'before', root)).rejects.toThrow(/not snapshottable/);
+    await expect(ns.createSnapshot('/data', 'before', root)).rejects.toThrow(/not a snapshottable directory/);
     await ns.allowSnapshot('/data', root);
     await expect(ns.allowSnapshot('/data/child', root)).rejects.toThrow(/Nested/);
     await expect(ns.createSnapshot('/data', 'before', user)).rejects.toThrow(/Permission denied/);

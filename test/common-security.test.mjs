@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { HdfsConfiguration } from '../src/common/config/index.js';
-import { ProtobufWriter } from '../src/common/io/index.js';
+import { ProtobufWriter, encodeDelimitedMessage } from '../src/common/io/index.js';
 import { createHadoopUserNameMapper } from '../src/common/security/kerberos-name.js';
 import { decodeHadoopCredentials, encodeHadoopCredentials, getHadoopCredentials, withHadoopCredentials,
   HADOOP_TOKEN_FILE_LOCATION_ENV } from '../src/common/security/credentials.js';
@@ -49,8 +49,8 @@ it('loads writable and protobuf credentials and selects tokens for logical and R
     .writeString(3, 'HDFS_DELEGATION_TOKEN').writeString(4, 'ha-hdfs:cluster').toBuffer();
   const entry = new ProtobufWriter().writeMessage(2, protoToken).writeString(1, 'logical').toBuffer();
   const secret = new ProtobufWriter().writeString(1, 'key').writeBytes(3, Buffer.from('value')).toBuffer();
-  const proto = Buffer.concat([Buffer.from('HDTS\x01', 'binary'), new ProtobufWriter().writeMessage(1, entry)
-    .writeMessage(2, secret).writeUInt32(99, 1).toBuffer()]);
+  const message = new ProtobufWriter().writeMessage(1, entry).writeMessage(2, secret).writeUInt32(99, 1).toBuffer();
+  const proto = Buffer.concat([Buffer.from('HDTS\x01', 'binary'), encodeDelimitedMessage(message)]);
   expect(decodeHadoopCredentials(proto).tokens.get('logical')).toEqual(tokens.get('logical'));
   expect(decodeHadoopCredentials(proto).secretKeys.get('key').toString()).toBe('value');
   for (const invalid of [Buffer.alloc(0), Buffer.from('HDTS\x02', 'binary'), bytes.subarray(0, 6),

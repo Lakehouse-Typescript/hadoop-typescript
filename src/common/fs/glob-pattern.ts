@@ -90,6 +90,53 @@ export class GlobPattern {
   }
 }
 
+/** Expands brace groups that contain a path separator, such as `{a/b,c}/d`. */
+export function expandGlobPattern(pattern: string): string[] {
+  const group = findGroupWithSeparator(pattern);
+  if (group === undefined) return [pattern];
+  const prefix = pattern.slice(0, group.start);
+  const suffix = pattern.slice(group.end + 1);
+  return group.alternatives.flatMap((alternative) => expandGlobPattern(prefix + alternative + suffix));
+}
+
+interface GlobGroup {
+  readonly start: number;
+  readonly end: number;
+  readonly alternatives: readonly string[];
+}
+
+function findGroupWithSeparator(pattern: string): GlobGroup | undefined {
+  let depth = 0;
+  let start = 0;
+  let alternativeStart = 0;
+  let alternatives: string[] = [];
+  let hasSeparator = false;
+  for (let index = 0; index < pattern.length; index += 1) {
+    const character = pattern[index];
+    if (character === '\\') index += 1;
+    else if (character === '{') {
+      if (depth === 0) {
+        start = index;
+        alternativeStart = index + 1;
+        alternatives = [];
+        hasSeparator = false;
+      }
+      depth += 1;
+    } else if (depth === 0) continue;
+    else if (character === '/') hasSeparator = true;
+    else if (character === ',' && depth === 1) {
+      alternatives.push(pattern.slice(alternativeStart, index));
+      alternativeStart = index + 1;
+    } else if (character === '}') {
+      depth -= 1;
+      if (depth > 0) continue;
+      alternatives.push(pattern.slice(alternativeStart, index));
+      if (hasSeparator) return { start, end: index, alternatives };
+    }
+  }
+  return undefined;
+}
+
 export function unescapeGlobPattern(pattern: string): string {
   let value = '';
   for (let index = 0; index < pattern.length; index += 1) {

@@ -35,7 +35,7 @@ it('preserves snapshots when renaming, deleting or changing their root is reject
   await expect(ns.renameSnapshot('/data', 'first', 'bad/name', root)).rejects.toThrow(/Invalid snapshot name/);
   await expect(ns.deleteSnapshot('/data', 'first', user03)).rejects.toThrow(/Permission denied/);
   await expect(ns.delete('/data', true, root)).rejects.toThrow(/has snapshots/);
-  await expect(ns.disallowSnapshot('/data', root)).rejects.toThrow(/has snapshots/);
+  await expect(ns.disallowSnapshot('/data', root)).rejects.toThrow(/has snapshot\(s\)/);
   await expect(ns.mkdirs('/data/.snapshot/first/new', directory, root)).rejects.toThrow(/read-only/);
   await ns.renameSnapshot('/data', 'first', 'third', root);
   expect((await ns.getSnapshotListing('/data', root)).map(snapshot => snapshot.name).sort()).toEqual(['second', 'third']);
@@ -60,9 +60,9 @@ it('reports rejected custom erasure policies without registering them', async ()
     const [tooLarge, unsupported, badXor, valid] = await ns.addErasureCodingPolicies([
       policy('rs', 4096), policy('unknown'), policy('xor'), policy('rs', 1024),
     ]);
-    expect(tooLarge).toMatchObject({ succeed: false, errorMessage: expect.stringMatching(/cell size exceeds/) });
-    expect(unsupported).toMatchObject({ succeed: false, errorMessage: expect.stringMatching(/Unsupported/) });
-    expect(badXor).toMatchObject({ succeed: false, errorMessage: expect.stringMatching(/Unsupported/) });
+    expect(tooLarge).toMatchObject({ succeed: false, errorMessage: expect.stringMatching(/should not exceed maximum/) });
+    expect(unsupported).toMatchObject({ succeed: false, errorMessage: expect.stringMatching(/unknown is not supported/) });
+    expect(badXor).toMatchObject({ succeed: false, errorMessage: expect.stringMatching(/exactly one parity unit/) });
     expect(valid.succeed).toBe(true);
     expect((await ns.addErasureCodingPolicies([policy()]))[0].policy.id).toBe(valid.policy.id);
     await ns.updateErasureCodingPolicy(valid.policy.name, 'remove');

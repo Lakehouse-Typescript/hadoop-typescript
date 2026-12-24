@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { YarnConfiguration } from '../../common/config/index.js';
 import { IOException } from '../../common/io/index.js';
 import {
-  HadoopRpcServer, isHadoopRpcSecurityEnabled, getHadoopRpcKerberosServerOptions,
+  HadoopRpcServer, getHadoopRpcKerberosServerOptions,
   createHadoopRpcSecurityPolicy, parseHadoopRpcQop,
   type HadoopRpcKerberosServerOptions,
   type HadoopRpcServerOptions,
@@ -70,6 +70,12 @@ import {
 const defaultNodeManagerAddress = '0.0.0.0:0';
 const defaultNodeManagerWebAddress = '0.0.0.0:8042';
 const defaultHeartbeatIntervalMs = 1000n;
+const defaultStoppedContainerTrackingMs = 600_000n;
+const defaultSigkillDelayMs = 250n;
+const defaultProcessKillWaitMs = 5_000n;
+const containerShutdownSlopMs = 1_000n;
+const invalidExitStatus = -1000;
+const failedLaunchExitStatus = -1;
 
 export interface YarnContainerExecutorInput {
   readonly containerId: YarnContainerId;
@@ -147,6 +153,15 @@ interface ManagedContainer {
   launchContext: Buffer | undefined;
   launchContextSpec: YarnContainerLaunchContext | undefined;
   executorRecoveryState: string | undefined;
+  readonly tokenExpiry: bigint | undefined;
+  stopOperation: Promise<void> | undefined;
+  /** Set once the ResourceManager has processed the completion; the container is forgotten after this time. */
+  trackedUntil: bigint | undefined;
+}
+
+interface PendingContainerCleanup {
+  readonly containerId: YarnContainerId;
+  readonly trackedUntil: bigint;
 }
 
 /** NodeManager ResourceTracker and ContainerManagementProtocol services. */
@@ -174,13 +189,17 @@ export class YarnNodeManagerServer {
   readonly #containerManagementOperations = new Set<Promise<unknown>>();
   readonly #resourceCleanupOperations = new Set<Promise<void>>();
   readonly #stateStoreOperations = new Set<Promise<void>>();
-  readonly #pendingContainersToCleanup = new Map<string, YarnContainerId>();
+  readonly #pendingContainersToCleanup = new Map<string, PendingContainerCleanup>();
+  readonly #containerStopOperations = new Set<Promise<void>>();
+  readonly #stoppedContainerTrackingMs: bigint;
+  readonly #containerShutdownWaitMs: number;
   #resourceTracker: YarnResourceTrackerClient | undefined;
   #nodeId: YarnNodeId | undefined;
   #rmIdentifier: bigint | undefined;
   #containerTokenMasterKey: YarnMasterKey | undefined;
   #nmTokenMasterKey: YarnMasterKey | undefined;
   #responseId = 0;
+  #unansweredHeartbeat: { readonly responseId: number; readonly completed: readonly ManagedContainer[] } | undefined;
   #heartbeatIntervalMs: bigint;
   #heartbeatTimer: NodeJS.Timeout | undefined;
   #heartbeatInFlight: Promise<YarnNodeHeartbeatResponse> | undefined;
@@ -269,21 +288,33 @@ export class YarnNodeManagerServer {
       this.#configuration.getLong('yarn.resourcemanager.nodemanagers.heartbeat-interval-ms', defaultHeartbeatIntervalMs),
       defaultHeartbeatIntervalMs,
     );
+    this.#stoppedContainerTrackingMs = positiveLong(
+      this.#configuration.getLong(
+        'yarn.nodemanager.duration-to-track-stopped-containers', defaultStoppedContainerTrackingMs,
+      ),
+      defaultStoppedContainerTrackingMs,
+    );
+    const shutdownWait = this.#configuration.getLong(
+      'yarn.nodemanager.sleep-delay-before-sigkill.ms', defaultSigkillDelayMs,
+    ) + this.#configuration.getLong('yarn.nodemanager.process-kill-wait.ms', defaultProcessKillWaitMs)
+      + containerShutdownSlopMs;
+    this.#containerShutdownWaitMs = Number(
+      shutdownWait > 2_147_483_647n ? 2_147_483_647n : shutdownWait > 0n ? shutdownWait : containerShutdownSlopMs,
+    );
     const kerberos = options.kerberos ?? getHadoopRpcKerberosServerOptions(
       this.#configuration, 'yarn.nodemanager.principal', 'yarn.nodemanager.keytab', this.#nodeHost,
     );
+    // Hadoop's NodeManager accepts only NMTokens on this port, even when the cluster uses simple authentication.
     const rpcOptions: HadoopRpcServerOptions = {
-      requireSaslAuthentication: isHadoopRpcSecurityEnabled(this.#configuration),
+      requireSaslAuthentication: true,
       protection: parseHadoopRpcQop(this.#configuration.getTrimmed('hadoop.rpc.protection', 'authentication')),
       ...createHadoopRpcSecurityPolicy(this.#configuration, kerberos),
-      ...(kerberos === undefined ? {} : { kerberos }),
       host: options.host ?? nodeAddress.host,
       port: options.port ?? nodeAddress.port,
       ...(options.maximumRequestLength === undefined
         ? {}
         : { maximumRequestLength: options.maximumRequestLength }),
       tokenResolver: (identifier) => options.tokenResolver?.(identifier)
-        ?? this.resolveContainerTokenCredentials(identifier)
         ?? resolveYarnNMTokenCredentials(identifier, this.#nmTokenMasterKey, this.#nodeId),
     };
     this.#rpc = new HadoopRpcServer(rpcOptions);
@@ -379,11 +410,8 @@ export class YarnNodeManagerServer {
       this.#resourceTracker = undefined;
     }
     await this.#heartbeatInFlight?.catch(() => undefined);
-    await Promise.allSettled([...this.#containers.values()].map(async (container) => {
-      if (!this.#supervisedRecovery && container.state !== YarnContainerState.COMPLETE) {
-        await this.stopContainer(container, 'NodeManager stopped');
-      }
-    }));
+    if (!this.#supervisedRecovery) await this.stopAllContainers('NodeManager stopped');
+    await Promise.allSettled([...this.#containerStopOperations]);
     await Promise.allSettled([...this.#resourceCleanupOperations]);
     await Promise.allSettled([...this.#stateStoreOperations]);
     await this.#stateStore?.close();
@@ -399,6 +427,8 @@ export class YarnNodeManagerServer {
     const nodeAttributes = await this.#nodeAttributesReporter.forRegistration();
     const health = this.#healthCheck();
     const utilization = await this.readResourceUtilization();
+    const containers = this.unacknowledgedContainers();
+    const completed = containers.filter((container) => container.state === YarnContainerState.COMPLETE);
     const response = await resourceTracker.registerNodeManager({
       nodeId,
       httpPort: this.#httpPort,
@@ -411,8 +441,7 @@ export class YarnNodeManagerServer {
         healthy: health.healthy,
         ...(health.healthReport === undefined ? {} : { healthReport: health.healthReport }),
         lastHealthReportTime: timestamp(this.#clock()),
-        containersStatuses: [...this.#containers.values()]
-          .map((container) => encodeContainerStatus(this.toStatus(container))),
+        containersStatuses: containers.map((container) => encodeContainerStatus(this.toStatus(container))),
         ...utilization,
       },
       ...(this.#nodeLabelsProvider === undefined ? {} : { nodeLabels: this.#nodeLabels }),
@@ -429,6 +458,7 @@ export class YarnNodeManagerServer {
     this.#containerTokenMasterKey = response.containerTokenMasterKey;
     this.#nmTokenMasterKey = response.nmTokenMasterKey;
     this.#responseId = 0;
+    this.#unansweredHeartbeat = undefined;
     this.#registered = true;
     if (this.#nodeLabelsProvider !== undefined) {
       this.#nodeLabelsLastSentAt = this.#clock();
@@ -438,7 +468,8 @@ export class YarnNodeManagerServer {
     if (nodeAttributes !== undefined) {
       this.#nodeAttributesReporter.markSent(nodeAttributes, this.#clock(), response.areNodeAttributesAcceptedByRM, response.diagnosticsMessage);
     }
-    await this.acknowledgeCompletedStateRecords();
+    this.acknowledgeCompletedContainers(completed);
+    await this.releaseAcknowledgedContainers();
     this.#lastHeartbeatError = this.#nodeAttributesReporter.error ?? this.#resourceUtilizationProviderError;
   }
 
@@ -457,13 +488,21 @@ export class YarnNodeManagerServer {
         || BigInt(Math.max(0, now - this.#nodeLabelsLastSentAt)) >= this.#nodeLabelsResyncIntervalMs);
     const health = this.#healthCheck();
     const utilization = await this.readResourceUtilization();
+    const containers = this.unacknowledgedContainers();
+    const responseId = this.#responseId;
+    // The ResourceManager answers a repeated response ID without reading its statuses, so a
+    // retry acknowledges only the completions that the first request carried.
+    const completed = this.#unansweredHeartbeat?.responseId === responseId
+      ? this.#unansweredHeartbeat.completed
+      : containers.filter((container) => container.state === YarnContainerState.COMPLETE);
+    this.#unansweredHeartbeat = { responseId, completed };
     const response = await resourceTracker.nodeHeartbeat({
       nodeId,
-      responseId: this.#responseId,
+      responseId,
       healthy: health.healthy,
       ...(health.healthReport === undefined ? {} : { healthReport: health.healthReport }),
       lastHealthReportTime: timestamp(now),
-      containersStatuses: [...this.#containers.values()].map((container) => encodeContainerStatus(this.toStatus(container))),
+      containersStatuses: containers.map((container) => encodeContainerStatus(this.toStatus(container))),
       ...utilization,
       ...(this.#containerTokenMasterKey === undefined
         ? {}
@@ -486,6 +525,7 @@ export class YarnNodeManagerServer {
     if (response.action === YarnNodeAction.SHUTDOWN) {
       this.#registered = false;
       this.#rmShuttingDown = true;
+      this.trackContainerStop(this.stopAllContainers('ResourceManager requested NodeManager shutdown'));
       throw new IOException(response.diagnosticsMessage ?? 'ResourceManager requested NodeManager shutdown');
     }
     if (response.responseId === undefined) throw new IOException('NodeHeartbeatResponseProto is missing response_id');
@@ -494,8 +534,10 @@ export class YarnNodeManagerServer {
     }
     this.#nodeAttributesReporter.acknowledgeHeartbeat();
     if (response.resource !== undefined) this.#resource = validateResource(response.resource, 'ResourceManager node resource');
-    const cleanupError = await this.processContainerCleanupRequests(response.containersToCleanup ?? []);
+    this.#lastHeartbeatError = undefined;
+    this.processContainerCleanupRequests(response.containersToCleanup ?? []);
     this.#responseId = response.responseId;
+    this.#unansweredHeartbeat = undefined;
     if (response.containerTokenMasterKey !== undefined) {
       this.#containerTokenMasterKey = response.containerTokenMasterKey;
     }
@@ -505,8 +547,9 @@ export class YarnNodeManagerServer {
     if (response.nextHeartbeatIntervalMs !== undefined && response.nextHeartbeatIntervalMs > 0n) {
       this.#heartbeatIntervalMs = response.nextHeartbeatIntervalMs;
     }
-    await this.acknowledgeCompletedStateRecords();
-    this.#lastHeartbeatError = cleanupError ?? this.#nodeLabelsProviderError ?? this.#nodeAttributesReporter.error
+    this.acknowledgeCompletedContainers(completed);
+    await this.releaseAcknowledgedContainers();
+    this.#lastHeartbeatError ??= this.#nodeLabelsProviderError ?? this.#nodeAttributesReporter.error
       ?? this.#resourceUtilizationProviderError;
     return response;
   }
@@ -609,6 +652,9 @@ export class YarnNodeManagerServer {
       launchContext,
       launchContextSpec: decodeYarnContainerLaunchContext(launchContext),
       executorRecoveryState: record.executorRecoveryState,
+      tokenExpiry: undefined,
+      stopOperation: undefined,
+      trackedUntil: undefined,
     };
   }
 
@@ -678,14 +724,39 @@ export class YarnNodeManagerServer {
     }
   }
 
-  private async acknowledgeCompletedStateRecords(): Promise<void> {
+  /** Containers whose current state the ResourceManager still needs to hear about. */
+  private unacknowledgedContainers(): ManagedContainer[] {
+    return [...this.#containers.values()].filter((container) => container.trackedUntil === undefined);
+  }
+
+  private acknowledgeCompletedContainers(containers: readonly ManagedContainer[]): void {
+    for (const container of containers) container.trackedUntil ??= this.stoppedContainerDeadline(container.tokenExpiry);
+  }
+
+  /** Completed containers stay known until their container token expires, so that nobody can start them again. */
+  private stoppedContainerDeadline(tokenExpiry = 0n): bigint {
+    const deadline = timestamp(this.#clock()) + this.#stoppedContainerTrackingMs;
+    return deadline > tokenExpiry ? deadline : tokenExpiry;
+  }
+
+  private async releaseAcknowledgedContainers(): Promise<void> {
+    const now = timestamp(this.#clock());
+    const keys: string[] = [];
+    for (const [key, container] of this.#containers) {
+      if (container.trackedUntil === undefined) continue;
+      // A failed cleanup keeps its record, because the next NodeManager start tries it again.
+      if (container.localizedResources === undefined && container.launchContext !== undefined) {
+        container.launchContext = undefined;
+        container.launchContextSpec = undefined;
+        keys.push(key);
+      }
+      if (container.trackedUntil <= now) this.#containers.delete(key);
+    }
+    for (const [key, cleanup] of this.#pendingContainersToCleanup) {
+      if (cleanup.trackedUntil <= now && !this.#containers.has(key)) this.#pendingContainersToCleanup.delete(key);
+    }
     const stateStore = this.#stateStore;
-    if (stateStore === undefined) return;
-    const keys = [...this.#containers.entries()]
-      .filter(([, container]) => container.state === YarnContainerState.COMPLETE
-        && container.localizedResources === undefined)
-      .map(([key]) => key);
-    if (keys.length === 0) return;
+    if (stateStore === undefined || keys.length === 0) return;
     const operation = stateStore.removeContainers === undefined
       ? Promise.all(keys.map((key) => stateStore.removeContainer(key))).then(() => undefined)
       : stateStore.removeContainers(keys);
@@ -748,26 +819,30 @@ export class YarnNodeManagerServer {
     this.#nodeLabelsFetchedAt = this.#clock();
   }
 
-  private async processContainerCleanupRequests(containerIds: readonly YarnContainerId[]): Promise<Error | undefined> {
+  private processContainerCleanupRequests(containerIds: readonly YarnContainerId[]): void {
     for (const containerId of containerIds) {
-      this.#pendingContainersToCleanup.set(containerIdKey(containerId), containerId);
+      this.#pendingContainersToCleanup.set(containerIdKey(containerId), {
+        containerId, trackedUntil: this.stoppedContainerDeadline(),
+      });
     }
-    let firstError: Error | undefined;
-    for (const [key, containerId] of this.#pendingContainersToCleanup) {
+    for (const key of this.#pendingContainersToCleanup.keys()) {
       const container = this.#containers.get(key);
       if (container === undefined) continue;
       if (container.state === YarnContainerState.COMPLETE) {
         this.#pendingContainersToCleanup.delete(key);
         continue;
       }
-      try {
-        await this.stopContainer(container, 'ResourceManager requested container cleanup');
-        this.#pendingContainersToCleanup.delete(key);
-      } catch (error) {
-        firstError ??= asError(error);
-      }
+      if (container.stopOperation !== undefined) continue;
+      this.trackContainerStop(this.stopContainer(container, 'ResourceManager requested container cleanup')
+        .then(() => { this.#pendingContainersToCleanup.delete(key); }));
     }
-    return firstError;
+  }
+
+  /** Lets a stop finish in the background; close() waits for it. */
+  private trackContainerStop(stop: Promise<void>): void {
+    const operation = stop.catch((error: unknown) => { this.#lastHeartbeatError = asError(error); });
+    this.#containerStopOperations.add(operation);
+    void operation.then(() => this.#containerStopOperations.delete(operation));
   }
 
   private scheduleHeartbeat(delayMs: bigint): void {
@@ -796,7 +871,9 @@ export class YarnNodeManagerServer {
   private async reconnectAndRegister(): Promise<void> {
     if (this.#closed || this.#rmShuttingDown) return;
     if (!this.#configuration.getBoolean('yarn.resourcemanager.work-preserving-recovery.enabled', false)) {
-      await this.stopAllContainers('NodeManager reconnected to the ResourceManager');
+      const stops = this.stopAllContainers('NodeManager reconnected to the ResourceManager');
+      this.trackContainerStop(stops);
+      await settledWithin(stops, this.#containerShutdownWaitMs);
     }
     this.#registered = false;
     this.#resourceTracker?.close();
@@ -819,6 +896,7 @@ export class YarnNodeManagerServer {
           && applicationIdKey(authenticatedApplicationId) !== applicationIdKey(identifier.containerId.applicationAttemptId.applicationId)) {
           throw new IOException('NMToken is for another application');
         }
+        if (this.#rmShuttingDown) throw new IOException('NodeManager is shutting down');
         this.verifyContainerToken(request.containerToken, identifier);
         const key = containerIdKey(identifier.containerId);
         const existing = this.#containers.get(key);
@@ -828,7 +906,6 @@ export class YarnNodeManagerServer {
           continue;
         }
         if (this.#pendingContainersToCleanup.has(key)) {
-          this.#pendingContainersToCleanup.delete(key);
           failedRequests.push(failure(identifier.containerId, 'Container was scheduled for cleanup by the ResourceManager'));
           continue;
         }
@@ -838,12 +915,15 @@ export class YarnNodeManagerServer {
           resource: identifier.resource,
           state: YarnContainerState.NEW,
           diagnostics: '',
-          exitStatus: -1000,
+          exitStatus: invalidExitStatus,
           execution: undefined,
           localizedResources: undefined,
           launchContext: undefined,
           launchContextSpec: undefined,
           executorRecoveryState: undefined,
+          tokenExpiry: identifier.expiryTimeStamp,
+          stopOperation: undefined,
+          trackedUntil: undefined,
         };
         this.#containers.set(key, container);
         let execution: YarnContainerExecution | undefined;
@@ -876,6 +956,7 @@ export class YarnNodeManagerServer {
             ...(this.#supervisedRecovery ? { preserveProcessOnNodeManagerExit: true } : {}),
             ...(this.#stateStore === undefined ? {} : {
               onProcessStarted: async (recoveryState: string): Promise<void> => {
+                if (this.isContainerComplete(container)) return;
                 container.state = YarnContainerState.RUNNING;
                 container.executorRecoveryState = recoveryState;
                 await this.persistContainerState(container);
@@ -896,9 +977,15 @@ export class YarnNodeManagerServer {
           this.watchContainerExecution(container, execution);
         } catch (error) {
           if (execution !== undefined) await Promise.resolve(execution.stop()).catch(() => undefined);
-          this.#containers.delete(key);
-          await this.#stateStore?.removeContainer(key).catch(() => undefined);
-          await this.cleanupLocalizedResources(container);
+          if (this.isContainerComplete(container)) await this.cleanupLocalizedResources(container);
+          else {
+            // The container stays in the map so that the next heartbeat tells the ResourceManager about it.
+            this.completeContainer(
+              container,
+              container.localizedResources === undefined ? invalidExitStatus : failedLaunchExitStatus,
+              errorMessage(error),
+            );
+          }
           failedRequests.push(failure(identifier.containerId, errorMessage(error), errorClass(error)));
         }
       } catch (error) {
@@ -977,26 +1064,6 @@ export class YarnNodeManagerServer {
     }
   }
 
-  private resolveContainerTokenCredentials(identifierBytes: Buffer): { readonly password: Buffer; readonly effectiveUser: string } | undefined {
-    const masterKey = this.#containerTokenMasterKey;
-    const nodeId = this.#nodeId;
-    const rmIdentifier = this.#rmIdentifier;
-    if (masterKey === undefined || nodeId === undefined || rmIdentifier === undefined) return undefined;
-    try {
-      const identifier = decodeContainerTokenIdentifier(identifierBytes);
-      if (identifier.nodeAddress !== nodeIdKey(nodeId)
-        || identifier.rmIdentifier !== rmIdentifier
-        || identifier.masterKeyId !== masterKey.keyId
-        || identifier.expiryTimeStamp <= timestamp(this.#clock())) return undefined;
-      return {
-        password: createHmac('sha1', masterKey.bytes).update(identifierBytes).digest(),
-        effectiveUser: identifier.appSubmitter,
-      };
-    } catch {
-      return undefined;
-    }
-  }
-
   private toStatus(container: ManagedContainer): YarnContainerStatus {
     return {
       containerId: container.containerId,
@@ -1021,8 +1088,17 @@ export class YarnNodeManagerServer {
     this.queueLocalizedResourceCleanup(container);
   }
 
-  private async stopContainer(container: ManagedContainer, diagnostics: string): Promise<void> {
-    if (container.state === YarnContainerState.COMPLETE) return;
+  private stopContainer(container: ManagedContainer, diagnostics: string): Promise<void> {
+    if (container.state === YarnContainerState.COMPLETE) return Promise.resolve();
+    if (container.stopOperation !== undefined) return container.stopOperation;
+    const operation = this.stopContainerExecution(container, diagnostics);
+    container.stopOperation = operation;
+    const clear = (): void => { container.stopOperation = undefined; };
+    void operation.then(clear, clear);
+    return operation;
+  }
+
+  private async stopContainerExecution(container: ManagedContainer, diagnostics: string): Promise<void> {
     await container.execution?.stop();
     this.completeContainer(container, -100, diagnostics);
   }
@@ -1112,6 +1188,16 @@ function normalizeProviderNodeLabels(labels: readonly YarnNodeLabel[]): YarnNode
     }
     return { name, exclusive: label.exclusive };
   });
+}
+
+async function settledWithin(operation: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<void>((resolveTimeout) => { timer = setTimeout(resolveTimeout, timeoutMs); });
+  try {
+    await Promise.race([operation.catch(() => undefined), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function timestamp(value: number): bigint {

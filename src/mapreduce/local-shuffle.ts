@@ -15,6 +15,7 @@ import { Transform } from 'node:stream';
 import type { TransformCallback } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+import { deserialize, serialize } from 'node:v8';
 import { Configuration } from '../common/config/configuration.js';
 import { FileSystemStatistics } from '../common/fs/file-system-statistics.js';
 import { HadoopIOException, IllegalArgumentException } from '../common/fs/errors.js';
@@ -48,6 +49,16 @@ export interface LocalShuffleSegment {
   readonly offset: number;
   readonly length: number;
   readonly mapTaskNumber?: number;
+}
+
+interface SerializedRecord {
+  readonly serializedKey: Buffer;
+  readonly serializedValue: Buffer;
+}
+
+interface LocalOutputRecord {
+  readonly key: unknown;
+  readonly value: unknown;
 }
 
 export interface LocalRecordSource {
@@ -220,15 +231,24 @@ export class LocalMapOutputSpiller {
   }
 }
 
+const nullOutputTag = 0;
+const primitiveOutputTag = 1;
+const firstWritableOutputTag = 2;
+
+/**
+ * Holds task output until an output format writes it. Hadoop hands keys and values to the format
+ * without checking their classes, so each one is stored with its own type.
+ */
 export class LocalRecordSpool {
   readonly #file: ShuffleFile;
   readonly #descriptor: number;
   readonly #writer: IFileSegmentWriter;
+  readonly #writableClasses: WritableClass[] = [];
   #finished = false;
 
   constructor(
     workspace: LocalShuffleWorkspace,
-    private readonly classes: LocalShuffleClasses,
+    private readonly configuration: Configuration,
     prefix: string,
   ) {
     this.#file = workspace.createFile(prefix);
@@ -238,10 +258,7 @@ export class LocalRecordSpool {
 
   write(key: unknown, value: unknown): void {
     if (this.#finished) throw new HadoopIOException('Task output was written after its spool was finished');
-    this.#writer.write(
-      serializeWritable(key, this.classes.keyClass, 'task output key'),
-      serializeWritable(value, this.classes.valueClass, 'task output value'),
-    );
+    this.#writer.write(this.#encode(key, 'key'), this.#encode(value, 'value'));
   }
 
   finish(): LocalShuffleSegment {
@@ -256,10 +273,50 @@ export class LocalRecordSpool {
     }
   }
 
+  /** Reads the finished segment back as the objects that were written. */
+  *read(segment: LocalShuffleSegment): Generator<LocalOutputRecord, void, undefined> {
+    const reader = new IFileSegmentReader(segment);
+    try {
+      let record: SerializedRecord | undefined;
+      while ((record = reader.next()) !== undefined) {
+        yield { key: this.#decode(record.serializedKey), value: this.#decode(record.serializedValue) };
+      }
+    } finally {
+      reader.close();
+    }
+  }
+
   close(): void {
     if (this.#finished) return;
     this.#finished = true;
     closeSync(this.#descriptor);
+  }
+
+  #encode(value: unknown, description: string): Buffer {
+    const output = new DataOutputBuffer();
+    if (value === null || value === undefined) {
+      WritableUtils.writeVInt(output, nullOutputTag);
+    } else if (isWritable(value)) {
+      const valueClass = value.constructor as WritableClass;
+      let index = this.#writableClasses.indexOf(valueClass);
+      if (index < 0) index = this.#writableClasses.push(valueClass) - 1;
+      WritableUtils.writeVInt(output, firstWritableOutputTag + index);
+      value.write(output);
+    } else if (['string', 'number', 'bigint', 'boolean'].includes(typeof value)) {
+      WritableUtils.writeVInt(output, primitiveOutputTag);
+      output.write(serialize(value));
+    } else {
+      throw new HadoopIOException(`Task output ${description} must be a Writable, a primitive value or null`);
+    }
+    return output.toBuffer();
+  }
+
+  #decode(bytes: Buffer): unknown {
+    const tag = WritableUtils.readVInt(new DataInputBuffer(bytes));
+    if (tag === nullOutputTag) return null;
+    const payload = bytes.subarray(WritableUtils.getVIntSize(tag));
+    if (tag === primitiveOutputTag) return deserialize(payload);
+    return deserializeWritable(payload, this.#writableClasses[tag - firstWritableOutputTag]!, this.configuration);
   }
 }
 
@@ -433,7 +490,7 @@ class LocalRecordCursor implements LocalRecordSource {
     readonly index: number;
     readonly reader: IFileSegmentReader;
     readonly length: number;
-    current: LocalShuffleRecord | undefined;
+    current: SerializedRecord | undefined;
   }[];
   #closed = false;
 
@@ -444,7 +501,7 @@ class LocalRecordCursor implements LocalRecordSource {
   ) {
     this.#streams = segments.map((segment, index) => ({
       index,
-      reader: new IFileSegmentReader(segment, classes),
+      reader: new IFileSegmentReader(segment),
       length: segment.length,
       current: undefined,
     }));
@@ -456,7 +513,7 @@ class LocalRecordCursor implements LocalRecordSource {
       let first: {
         readonly index: number;
         readonly reader: IFileSegmentReader;
-        current: LocalShuffleRecord | undefined;
+        current: SerializedRecord | undefined;
       } | undefined;
       for (const stream of this.#streams) {
         stream.current ??= stream.reader.next();
@@ -471,7 +528,7 @@ class LocalRecordCursor implements LocalRecordSource {
       if (first === undefined) return undefined;
       const result = first.current!;
       first.current = undefined;
-      return result;
+      return decodeRecord(result, this.classes);
     } catch (error) {
       this.close();
       throw error;
@@ -559,16 +616,13 @@ class IFileSegmentReader {
   #verified = false;
   #closed = false;
 
-  constructor(
-    private readonly segment: LocalShuffleSegment,
-    private readonly classes: LocalShuffleClasses,
-  ) {
+  constructor(private readonly segment: LocalShuffleSegment) {
     this.#descriptor = openSync(segment.file.path, 'r');
     this.#position = segment.offset;
     this.#end = segment.offset + segment.length;
   }
 
-  next(): LocalShuffleRecord | undefined {
+  next(): SerializedRecord | undefined {
     if (this.#verified) return undefined;
     const keyLength = this.#readVInt();
     if (keyLength === -1) {
@@ -582,12 +636,7 @@ class IFileSegmentReader {
     if (valueLength < 0) throw new HadoopIOException(`Invalid IFile value length: ${valueLength}`);
     const serializedKey = this.#readChecksummed(keyLength);
     const serializedValue = this.#readChecksummed(valueLength);
-    return {
-      key: deserializeWritable(serializedKey, this.classes.keyClass, this.classes.configuration),
-      value: deserializeWritable(serializedValue, this.classes.valueClass, this.classes.configuration),
-      serializedKey,
-      serializedValue,
-    };
+    return { serializedKey, serializedValue };
   }
 
   close(): void {
@@ -660,17 +709,19 @@ function compareSerializedKeys(
   return compared;
 }
 
+function isWritable(value: unknown): value is Writable {
+  return typeof value === 'object' && value !== null
+    && typeof (value as Partial<Writable>).write === 'function'
+    && typeof (value as Partial<Writable>).readFields === 'function';
+}
+
 function serializeWritable(value: unknown, valueClass: WritableClass, description: string): Buffer {
-  if (typeof value !== 'object' || value === null
-    || typeof (value as Partial<Writable>).write !== 'function'
-    || typeof (value as Partial<Writable>).readFields !== 'function') {
-    throw new HadoopIOException(`${description} must implement Writable`);
-  }
+  if (!isWritable(value)) throw new HadoopIOException(`${description} must implement Writable`);
   if (!(value instanceof valueClass)) {
     throw new HadoopIOException(`${description} must be an instance of ${valueClass.name}`);
   }
   const output = new DataOutputBuffer();
-  (value as Writable).write(output);
+  value.write(output);
   return output.toBuffer();
 }
 
@@ -679,9 +730,18 @@ function deserializeWritable(bytes: Uint8Array, valueClass: WritableClass, confi
   const input = new DataInputBuffer(bytes);
   writable.readFields(input);
   if (input.available() !== 0) {
-    throw new HadoopIOException(`${valueClass.name} left ${input.available()} unread bytes in a map output record`);
+    throw new HadoopIOException(`${valueClass.name} left ${input.available()} unread bytes in a record`);
   }
   return writable;
+}
+
+function decodeRecord(record: SerializedRecord, classes: LocalShuffleClasses): LocalShuffleRecord {
+  return {
+    ...record,
+    // Reducers read most keys into an existing object and never ask for a new one.
+    get key() { return deserializeWritable(record.serializedKey, classes.keyClass, classes.configuration); },
+    value: deserializeWritable(record.serializedValue, classes.valueClass, classes.configuration),
+  };
 }
 
 export function createSpillFileCounter(configuration: Configuration): SpillFileCounter {
@@ -694,14 +754,15 @@ class SingleSegmentCursor implements LocalRecordSource {
   readonly #reader: IFileSegmentReader;
   #closed = false;
 
-  constructor(segment: LocalShuffleSegment, classes: LocalShuffleClasses) {
-    this.#reader = new IFileSegmentReader(segment, classes);
+  constructor(segment: LocalShuffleSegment, private readonly classes: LocalShuffleClasses) {
+    this.#reader = new IFileSegmentReader(segment);
   }
 
   next(): LocalShuffleRecord | undefined {
     if (this.#closed) return undefined;
     try {
-      return this.#reader.next();
+      const record = this.#reader.next();
+      return record === undefined ? undefined : decodeRecord(record, this.classes);
     } catch (error) {
       this.close();
       throw error;

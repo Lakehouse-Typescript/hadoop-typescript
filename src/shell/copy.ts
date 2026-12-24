@@ -140,6 +140,14 @@ export async function statusOrUndefined(location: ShellLocation): Promise<FileSt
   }
 }
 
+/** Refuses a destination whose parent directory does not exist. */
+export async function requireParent(destination: ShellLocation): Promise<void> {
+  const parent = destination.path.getParent();
+  if (parent === undefined) return;
+  const status = await statusOrUndefined({ fs: destination.fs, path: parent });
+  if (!status?.isDirectory()) throw new FileNotFoundException('No such file or directory: ' + destination.path);
+}
+
 async function resolveProspective(location: ShellLocation): Promise<Path> {
   try {
     return await location.fs.resolvePath(location.path);

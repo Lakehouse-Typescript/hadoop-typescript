@@ -96,7 +96,9 @@ function decodeWritableCredentials(bytes: Buffer): HadoopCredentialStorage {
 
 function decodeProtobufCredentials(bytes: Buffer): HadoopCredentialStorage {
   const state: HadoopCredentialStorage = { tokens: new Map(), secretKeys: new Map() };
-  const reader = new ProtobufReader(bytes.subarray(credentialsMagic.byteLength + 1));
+  const storage = new ProtobufReader(bytes.subarray(credentialsMagic.byteLength + 1));
+  const reader = storage.readDelimitedMessage();
+  if (!storage.isAtEnd) throw new IOException('Hadoop credential storage contains trailing bytes');
   for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
     if (field.fieldNumber === 1) {
       const entry = decodeCredentialEntry(reader.readBytes(field));

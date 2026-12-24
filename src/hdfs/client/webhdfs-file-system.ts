@@ -153,8 +153,8 @@ export class WebHdfsFileSystem extends FileSystem {
     this.#endpoints = endpointConfiguration.endpoints;
     this.#isHa = endpointConfiguration.isHa;
     this.#effectiveUser = hdfsConfiguration.get('user.name', currentUserName()).split(/[\/@]/, 1)[0]!;
-    this.#connectTimeoutMs = parseDuration(hdfsConfiguration.get('dfs.webhdfs.socket.connect-timeout'), 60_000);
-    this.#readTimeoutMs = parseDuration(hdfsConfiguration.get('dfs.webhdfs.socket.read-timeout'), 60_000);
+    this.#connectTimeoutMs = getTimeoutMs(hdfsConfiguration, 'dfs.webhdfs.socket.connect-timeout');
+    this.#readTimeoutMs = getTimeoutMs(hdfsConfiguration, 'dfs.webhdfs.socket.read-timeout');
     this.#retryEnabled = this.#isHa || hdfsConfiguration.getBoolean('dfs.http.client.retry.policy.enabled', false);
     this.#maximumFailovers = hdfsConfiguration.getInt('dfs.http.client.failover.max.attempts', 15);
     this.#maximumRetries = hdfsConfiguration.getInt('dfs.http.client.retry.max.attempts', 10);
@@ -439,7 +439,10 @@ export class WebHdfsFileSystem extends FileSystem {
           encryptionMode = mode;
           fileEncryptionInfo ??= readRange.fileEncryptionInfo;
           if (fileEncryptionInfo !== undefined) {
-            dataEncryptionKeyPromise ??= this.#decryptDataEncryptionKey(fileEncryptionInfo);
+            dataEncryptionKeyPromise ??= this.#decryptDataEncryptionKey(fileEncryptionInfo).catch((error: unknown) => {
+              dataEncryptionKeyPromise = undefined;
+              throw error;
+            });
             range = transformHdfsCtrRange(range, rangeStart, fileEncryptionInfo, await dataEncryptionKeyPromise);
           }
           cacheStart = rangeStart;
@@ -1040,7 +1043,10 @@ export class WebHdfsFileSystem extends FileSystem {
   }
 
   async #getKeyProviderUri(): Promise<string> {
-    this.#keyProviderUriPromise ??= this.#discoverKeyProviderUri();
+    this.#keyProviderUriPromise ??= this.#discoverKeyProviderUri().catch((error: unknown) => {
+      this.#keyProviderUriPromise = undefined;
+      throw error;
+    });
     const keyProviderUri = await this.#keyProviderUriPromise;
     if (keyProviderUri === undefined) {
       throw new IOException('Encrypted WebHDFS files require hadoop.security.key.provider.path or a NameNode KMS URI');
@@ -1343,7 +1349,6 @@ class WebHdfsOutputBackend implements FSDataOutputBackend {
     effectiveUser?: string,
   ) {
     this.#timeoutMs = timeoutMs;
-    this.#armTimeout();
     const body = Readable.toWeb(this.#stream) as ReadableStream<Uint8Array>;
     this.#response = fetchWebHdfs(url, {
       method,
@@ -1386,8 +1391,11 @@ class WebHdfsOutputBackend implements FSDataOutputBackend {
       throw new RangeError('Invalid WebHDFS write buffer range');
     }
     if (count === 0) return;
-    this.#armTimeout();
-    if (!this.#stream.write(Buffer.from(bytes.subarray(offset, offset + count)))) await once(this.#stream, 'drain');
+    if (!this.#stream.write(Buffer.from(bytes.subarray(offset, offset + count)))) {
+      // The limit is for a stalled server. The caller may take any time between two writes.
+      this.#armTimeout();
+      try { await once(this.#stream, 'drain'); } finally { this.#clearTimeout(); }
+    }
     this.throwIfFailed();
     this.#position += BigInt(count);
   }
@@ -1864,6 +1872,9 @@ async function decodeWebHdfsError(response: Response): Promise<HadoopIOException
     case 'DirectoryNotEmptyException':
     case 'PathIsNotEmptyDirectoryException': return new DirectoryNotEmptyException(message);
     case 'ParentNotDirectoryException': return new ParentNotDirectoryException(message);
+    case 'NSQuotaExceededException':
+    case 'DSQuotaExceededException':
+    case 'QuotaByStorageTypeExceededException':
     case 'QuotaExceededException': return new QuotaExceededException(message);
     case 'SafeModeException': return new SafeModeException(message);
     case 'UnsupportedOperationException': return new UnsupportedOperationException(message);
@@ -2097,21 +2108,12 @@ function fsActionToString(action: FsAction): string {
   return `${(value & FsAction.READ) === 0 ? '-' : 'r'}${(value & FsAction.WRITE) === 0 ? '-' : 'w'}${(value & FsAction.EXECUTE) === 0 ? '-' : 'x'}`;
 }
 
-function parseDuration(value: string | undefined, defaultValue: number): number {
-  if (value === undefined || value.length === 0) return defaultValue;
-  const match = /^\s*(\d+)\s*(ns|us|ms|s|m|h|d)?\s*$/i.exec(value);
-  if (match === null) throw new RangeError(`Invalid WebHDFS timeout: ${value}`);
-  const amount = Number(match[1]);
-  const unit = match[2]?.toLowerCase() ?? 'ms';
-  const multiplier = unit === 'ns' ? 1e-6
-    : unit === 'us' ? 1e-3
-      : unit === 'ms' ? 1
-        : unit === 's' ? 1_000
-          : unit === 'm' ? 60_000
-            : unit === 'h' ? 3_600_000 : 86_400_000;
-  const milliseconds = Math.ceil(amount * multiplier);
-  if (!Number.isSafeInteger(milliseconds)) throw new RangeError(`WebHDFS timeout is outside the safe integer range: ${value}`);
-  return milliseconds;
+function getTimeoutMs(configuration: Configuration, name: string): number {
+  const timeoutMs = Number(configuration.getTimeDuration(name, 60_000n, 'ms'));
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0) {
+    throw new RangeError(`Invalid WebHDFS timeout ${name}: ${configuration.get(name)}`);
+  }
+  return timeoutMs;
 }
 
 function validateRetrySettings(settings: Readonly<Record<string, number>>): void {

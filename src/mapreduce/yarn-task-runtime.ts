@@ -6,7 +6,7 @@ import { Path } from '../common/fs/path.js';
 import { DataOutputBuffer } from '../common/io/index.js';
 import type { WritableClass } from '../common/io/writable-factories.js';
 import { MapReduceClassRegistry } from './class-registry.js';
-import type { InputFormat, Mapper, OutputFormat, Partitioner, RecordReader, Reducer } from './classes.js';
+import type { InputFormat, Mapper, OutputFormat, RecordReader, Reducer } from './classes.js';
 import { FileSplit } from './input/file-split.js';
 import { Counters, TaskCounter, TASK_COUNTER_GROUP } from './counters.js';
 import { Job } from './job.js';
@@ -16,12 +16,12 @@ import { FileOutputCommitter, FILE_OUTPUT_COMMITTER_APPLICATION_ATTEMPT_ID } fro
 import { MRJobConfig } from './job-config.js';
 import {
   LocalJobCommitContext, LocalTaskAttemptContext, LocalMapperContext, LocalReducerContext,
-  combineMapOutputSegments, getMapOutputCompressionCodec, getSplitRawBytes, instantiate,
+  combineMapOutputSegments, createPartitioner, getMapOutputCompressionCodec, getSplitRawBytes, instantiate,
   taskFileName, withFileSystemCounters, writeSpool,
 } from './local-job-runner.js';
 import {
   LocalMapOutputSpiller, LocalRecordSpool, LocalShuffleWorkspace, compactSortedRuns,
-  compressShuffleSegments, createSpillFileCounter, decompressShuffleSegments, openMergedRecords,
+  compressShuffleSegments, decompressShuffleSegments, openMergedRecords,
   type LocalShuffleClasses, type LocalShuffleSegment,
 } from './local-shuffle.js';
 import {
@@ -119,20 +119,16 @@ async function runMap(
   const split = await readJobSplit(artifactFs, directory, index, manifest.mapCount, job.getClassRegistry(), configuration);
   const inputFormat = instantiate<InputFormat>(job.getInputFormatClass(), [{ configuration }]);
   const reader: RecordReader = inputFormat.createRecordReader();
-  const outputClasses: LocalShuffleClasses = {
-    configuration, keyClass: job.getOutputKeyClass() as WritableClass, valueClass: job.getOutputValueClass() as WritableClass,
-  };
   const mapClasses: LocalShuffleClasses = {
     configuration, keyClass: job.getMapOutputKeyClass() as WritableClass, valueClass: job.getMapOutputValueClass() as WritableClass,
   };
-  const partitioner = manifest.reduceCount > 0 ? instantiate<Partitioner>(job.getPartitionerClass()) : undefined;
+  const partitioner = manifest.reduceCount > 0 ? createPartitioner(job, manifest.reduceCount) : undefined;
   const sortComparator = manifest.reduceCount > 0 ? job.getSortComparator() : undefined;
-  const spillCounter = createSpillFileCounter(configuration);
   const spiller = partitioner === undefined ? undefined : new LocalMapOutputSpiller(
-    workspace, mapClasses, partitioner, manifest.reduceCount, sortComparator!, spillCounter,
+    workspace, mapClasses, partitioner, manifest.reduceCount, sortComparator!, undefined,
     (count) => counters.getCounter(TASK_COUNTER_GROUP, TaskCounter.SPILLED_RECORDS).increment(count),
   );
-  const spool = manifest.reduceCount === 0 ? new LocalRecordSpool(workspace, outputClasses, 'map-output') : undefined;
+  const spool = manifest.reduceCount === 0 ? new LocalRecordSpool(workspace, configuration, 'map-output') : undefined;
   counters.getCounter(TASK_COUNTER_GROUP, TaskCounter.SPLIT_RAW_BYTES).setValue(getSplitRawBytes(split));
   try {
     try {
@@ -159,7 +155,7 @@ async function runMap(
     try {
       progress?.setProgress(0.95);
       await writeSpool(job.getOutputFormatClass(), outputFs, new Path(workPath, taskFileName(configuration, 'm', index)),
-        configuration, spool, outputClasses);
+        configuration, spool);
     } finally {
       spool.close();
     }
@@ -170,7 +166,7 @@ async function runMap(
   if (combiner !== undefined && segments.length > 0) {
     segments = await combineMapOutputSegments(combiner, segments, workspace, mapClasses, partitioner!,
       manifest.reduceCount, sortComparator!, job.getCombinerKeyGroupingComparator(), configuration,
-      spillCounter, attemptId, counters);
+      attemptId, counters);
   }
   const partitions = new Map<number, LocalShuffleSegment[]>();
   for (const segment of segments) {
@@ -258,17 +254,14 @@ async function runReduce(
     });
   const source = openMergedRecords(segments, classes, job.getSortComparator());
   progress?.setProvider(() => 0.33 + 0.62 * source.getProgress());
-  const outputClasses: LocalShuffleClasses = {
-    configuration, keyClass: job.getOutputKeyClass() as WritableClass, valueClass: job.getOutputValueClass() as WritableClass,
-  };
-  const spool = new LocalRecordSpool(workspace, outputClasses, 'reduce-output');
+  const spool = new LocalRecordSpool(workspace, configuration, 'reduce-output');
   try {
     const reducer = instantiate<Reducer>(job.getReducerClass());
     await reducer.run(new LocalReducerContext(source, configuration, attemptId, counters, 'reduce',
       job.getGroupingComparator(), (key, value) => spool.write(key, value)));
     progress?.setProgress(0.95);
     await writeSpool(job.getOutputFormatClass(), outputFs, new Path(workPath, taskFileName(configuration, 'r', index)),
-      configuration, spool, outputClasses);
+      configuration, spool);
   } finally {
     try {
       source.close();

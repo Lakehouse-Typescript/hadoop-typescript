@@ -15,6 +15,8 @@ import { XAttrNamespace, validateXAttr, type XAttr } from '../../common/fs/xattr
 import { ProtobufReader, ProtobufWriter, type ProtobufFieldTag, ProtobufWireType } from '../../common/io/protobuf.js';
 import type { HdfsNamespaceEntry } from './namespace.js';
 import { HdfsStorageType } from '../protocol/block-locations.js';
+import { compareHdfsNames } from '../protocol/name-order.js';
+import { protoToXAttrNamespace, xAttrNamespaceToProto } from '../protocol/xattr.js';
 import { HDFS_STORAGE_POLICY_XATTR_NAME, getHdfsBlockStoragePolicy } from '../protocol/storage-policy.js';
 import {
   decodeHdfsErasureCodingPolicyXAttrValue,
@@ -37,6 +39,8 @@ const initialStripedBlockId = 0x8000_0000_0000_0000n;
 const maximumStringSerial = 0x00ff_ffff;
 const maximumUInt64 = 0xffff_ffff_ffff_ffffn;
 const unlimitedQuota = maximumUInt64;
+/** Snapshot.CURRENT_STATE_ID in Hadoop. */
+export const currentStateSnapshotId = 0x7fff_fffe;
 
 export interface HdfsFsImageMetadata {
   readonly namespaceId: number;
@@ -142,7 +146,7 @@ interface ParsedFsImageDirectoryDiff {
   readonly snapshotCopy?: Omit<ParsedFsImageInode, 'id' | 'type' | 'name' | 'replication' | 'blockSize' | 'blocks'>;
   readonly createdNames: readonly Buffer[];
   readonly deletedInodeIds: readonly bigint[];
-  readonly deletedReferences: readonly { readonly inodeId: bigint; readonly name: Buffer }[];
+  readonly deletedReferences: readonly { readonly inodeId: bigint; readonly name?: Buffer }[];
 }
 
 interface ParsedFsImageReference {
@@ -248,7 +252,7 @@ export function serializeHdfsFsImage(
     .flatMap((entry) => {
       const children = childrenByParent.get(entry.fileId) ?? [];
       if (children.length === 0) return [];
-      children.sort((left, right) => Buffer.compare(nameOf(left.path), nameOf(right.path)));
+      children.sort((left, right) => compareHdfsNames(nameOf(left.path), nameOf(right.path)));
       const packedChildren = Buffer.concat(children
         .filter((child) => !serializedHistory.dstReferenceByFileId.has(child.fileId))
         .map((child) => encodeVarint(child.fileId)));
@@ -369,11 +373,7 @@ export function parseHdfsFsImage(
     throw new IOException(`Unsupported HDFS FSImage compression codec: ${parsedSummary.codec}`);
   }
 
-  const sectionParts = new Map<string, Buffer[]>();
-  const orderedSnapshotDiffParts: Buffer[] = [];
-  const orderedInodeParts: Buffer[] = [];
-  const orderedDirectoryParts: Buffer[] = [];
-  const orderedReferenceParts: Buffer[] = [];
+  const sections = new Map<string, Buffer>();
   for (const section of [...parsedSummary.sections].sort((left, right) => compareBigInt(left.offset, right.offset))) {
     const offset = toSafeNumber(section.offset, 'section offset');
     const length = toSafeNumber(section.length, 'section length');
@@ -381,29 +381,16 @@ export function parseHdfsFsImage(
     if (offset < fsImageMagic.byteLength || end > summaryOffset || !Number.isSafeInteger(end)) {
       throw new IOException(`HDFS FSImage section is outside the image: ${section.name}`);
     }
+    // For parallel loading, Java also lists parts of a section under this suffix. The section itself covers them all.
+    if (section.name.endsWith('_SUB')) continue;
+    if (sections.has(section.name)) throw new IOException(`HDFS FSImage has duplicate section ${section.name}`);
     const storedData = Buffer.from(image.subarray(offset, end));
-    const data = compressionCodec === undefined
-      ? storedData
-      : decompressFsImageSection(compressionCodec, section.name, storedData);
-    if (section.name === 'SNAPSHOT_DIFF' || section.name === 'SNAPSHOT_DIFF_SUB') orderedSnapshotDiffParts.push(data);
-    if (section.name === 'INODE' || section.name === 'INODE_SUB') orderedInodeParts.push(data);
-    if (section.name === 'INODE_DIR' || section.name === 'INODE_DIR_SUB') orderedDirectoryParts.push(data);
-    if (section.name === 'INODE_REFERENCE' || section.name === 'INODE_REFERENCE_SUB') orderedReferenceParts.push(data);
-    const parts = sectionParts.get(section.name) ?? [];
-    parts.push(data);
-    sectionParts.set(section.name, parts);
-  }
-  const sections = new Map<string, Buffer>();
-  for (const [name, parts] of sectionParts) {
-    if (parts.length > 1 && !name.endsWith('_SUB')) {
-      throw new IOException(`HDFS FSImage has duplicate section ${name}`);
-    }
-    sections.set(name, Buffer.concat(parts));
+    sections.set(section.name, compressionCodec === undefined
+      ? storedData : decompressFsImageSection(compressionCodec, section.name, storedData));
   }
   const supportedSections = new Set([
     'NS_INFO', 'ERASURE_CODING', 'INODE', 'INODE_DIR', 'FILES_UNDERCONSTRUCTION', 'SNAPSHOT',
-    'INODE_SUB', 'INODE_DIR_SUB', 'INODE_REFERENCE_SUB', 'SNAPSHOT_DIFF', 'SNAPSHOT_DIFF_SUB',
-    'INODE_REFERENCE', 'SECRET_MANAGER', 'CACHE_MANAGER', 'STRING_TABLE',
+    'SNAPSHOT_DIFF', 'INODE_REFERENCE', 'SECRET_MANAGER', 'CACHE_MANAGER', 'STRING_TABLE',
   ]);
   for (const name of sections.keys()) {
     if (!supportedSections.has(name)) throw new IOException(`HDFS FSImage section ${name} is not supported`);
@@ -415,16 +402,16 @@ export function parseHdfsFsImage(
 
   const nameSystem = parseNameSystemSection(requireSection(sections, 'NS_INFO'));
   const stringTable = parseStringTable(requireSection(sections, 'STRING_TABLE'));
-  const inodeSection = parseINodeSection(Buffer.concat(orderedInodeParts));
+  const inodeSection = parseINodeSection(requireSection(sections, 'INODE'));
   const metadata = { ...nameSystem, lastInodeId: inodeSection.lastInodeId };
-  const references = parseINodeReferenceSection(Buffer.concat(orderedReferenceParts));
-  const directories = parseINodeDirectorySection(Buffer.concat(orderedDirectoryParts), references);
+  const references = parseINodeReferenceSection(requireSection(sections, 'INODE_REFERENCE'));
+  const directories = parseINodeDirectorySection(requireSection(sections, 'INODE_DIR'), references);
   const filesUnderConstruction = parseFilesUnderConstructionSection(
     requireSection(sections, 'FILES_UNDERCONSTRUCTION'),
   );
   const snapshotSection = parseSnapshotSection(requireSection(sections, 'SNAPSHOT'));
   const erasureCodingPolicies = parseErasureCodingSection(requireSection(sections, 'ERASURE_CODING'));
-  const snapshotDiffs = parseSnapshotDiffSections(Buffer.concat(orderedSnapshotDiffParts), references);
+  const snapshotDiffs = parseSnapshotDiffSections(sections.get('SNAPSHOT_DIFF') ?? Buffer.alloc(0), references);
   const managerSections = {
     secretManager: requireSection(sections, 'SECRET_MANAGER'),
     cacheManager: requireSection(sections, 'CACHE_MANAGER'),
@@ -639,11 +626,13 @@ function prepareSnapshotHistory(
     }
   }
   const movedSnapshotEntries = new Map<string, HdfsNamespaceEntry>();
+  const locationsBySnapshot = new Map<number, ReadonlyMap<bigint, SnapshotEntryLocation>>();
   for (const [rootFileId, snapshots] of snapshotsByRootMutable) {
     const futureById = new Map(currentLocations);
     for (let index = snapshots.length - 1; index >= 0; index--) {
       const snapshot = snapshots[index]!;
       const sourceById = indexSnapshotEntryLocations(snapshot.entries, snapshot.rootPath);
+      locationsBySnapshot.set(snapshot.id, sourceById);
       for (const [fileId, location] of sourceById) {
         const entry = location.entry;
         if (entry.path === snapshot.rootPath) continue;
@@ -662,7 +651,9 @@ function prepareSnapshotHistory(
   for (const entry of [...currentEntries]
     .filter((candidate) => movedFileIds.has(candidate.fileId))
     .sort((left, right) => compareBigInt(left.fileId, right.fileId))) {
-    const dstSnapshotId = findDestinationSnapshotId(entry.path, snapshotsByRootMutable);
+    const dstSnapshotId = findDestinationSnapshotId(
+      currentLocations.get(entry.fileId)!, locationsBySnapshot, snapshotsByRootMutable,
+    );
     const index = references.length;
     references.push({ referredId: entry.fileId, dstSnapshotId });
     dstReferenceByFileId.set(entry.fileId, index);
@@ -695,12 +686,18 @@ function prepareSnapshotHistory(
   };
 }
 
+interface SnapshotEntryLocation {
+  readonly entry: HdfsNamespaceEntry;
+  readonly parentId?: bigint;
+  readonly name: Buffer;
+}
+
 function indexSnapshotEntryLocations(
   entries: readonly HdfsNamespaceEntry[],
   rootPath = '/',
-): ReadonlyMap<bigint, { readonly entry: HdfsNamespaceEntry; readonly parentId?: bigint; readonly name: Buffer }> {
+): ReadonlyMap<bigint, SnapshotEntryLocation> {
   const byPath = new Map(entries.map((entry) => [entry.path, entry]));
-  const locations = new Map<bigint, { readonly entry: HdfsNamespaceEntry; readonly parentId?: bigint; readonly name: Buffer }>();
+  const locations = new Map<bigint, SnapshotEntryLocation>();
   for (const entry of entries) {
     const parent = entry.path === rootPath ? undefined : byPath.get(parentOf(entry.path));
     if (entry.path !== rootPath && (parent === undefined || !parent.directory)) {
@@ -719,18 +716,23 @@ function snapshotReferenceKey(snapshotId: number, entry: HdfsNamespaceEntry): st
   return `${snapshotId}:${entry.fileId}:${entry.path}`;
 }
 
+/** Finds the latest snapshot of the directory that a file or directory was moved to, taken before the move. */
 function findDestinationSnapshotId(
-  path: string,
+  location: SnapshotEntryLocation,
+  locationsBySnapshot: ReadonlyMap<number, ReadonlyMap<bigint, SnapshotEntryLocation>>,
   snapshotsByRoot: ReadonlyMap<bigint, readonly HdfsFsImageDirectorySnapshot[]>,
 ): number {
-  const parent = parentOf(path);
+  const parent = parentOf(location.entry.path);
   for (const snapshots of snapshotsByRoot.values()) {
     const rootPath = snapshots[0]?.rootPath;
-    if (rootPath !== undefined && (parent === rootPath || parent.startsWith(`${rootPath === '/' ? '' : rootPath}/`))) {
-      return snapshots[snapshots.length - 1]?.id ?? 0xffff_ffff;
-    }
+    if (rootPath === undefined || (parent !== rootPath && !parent.startsWith(`${rootPath === '/' ? '' : rootPath}/`))) continue;
+    const beforeMove = [...snapshots].reverse().find((snapshot) => {
+      const previous = locationsBySnapshot.get(snapshot.id)!.get(location.entry.fileId);
+      return previous === undefined || previous.parentId !== location.parentId || !previous.name.equals(location.name);
+    });
+    return beforeMove?.id ?? currentStateSnapshotId;
   }
-  return 0xffff_ffff;
+  return currentStateSnapshotId;
 }
 
 function serializeSnapshotReferences(history: PreparedSnapshotHistory): Buffer {
@@ -902,9 +904,9 @@ function serializeSnapshotDirectoryDiff(
   const afterByName = new Map(afterChildren.map((child) => [nameOf(child.path).toString('hex'), child]));
   const beforeByName = new Map(beforeChildren.map((child) => [nameOf(child.path).toString('hex'), child]));
   const created = afterChildren.filter((child) => beforeByName.get(nameOf(child.path).toString('hex'))?.fileId !== child.fileId)
-    .sort((left, right) => Buffer.compare(nameOf(left.path), nameOf(right.path)));
+    .sort((left, right) => compareHdfsNames(nameOf(left.path), nameOf(right.path)));
   const deleted = beforeChildren.filter((child) => afterByName.get(nameOf(child.path).toString('hex'))?.fileId !== child.fileId)
-    .sort((left, right) => Buffer.compare(nameOf(left.path), nameOf(right.path)));
+    .sort((left, right) => compareHdfsNames(nameOf(left.path), nameOf(right.path)));
   const snapshotRoot = entry.fileId === snapshot.rootFileId;
   const diff = new ProtobufWriter()
     .writeUInt32(1, snapshot.id)
@@ -999,13 +1001,6 @@ function serializeXAttrFeature(
   names: ReadonlyMap<string, number>,
 ): ProtobufWriter | undefined {
   if (values === undefined || values.length === 0) return undefined;
-  const namespaceOrdinals: Readonly<Record<XAttrNamespace, number>> = {
-    [XAttrNamespace.USER]: 0,
-    [XAttrNamespace.TRUSTED]: 1,
-    [XAttrNamespace.SYSTEM]: 2,
-    [XAttrNamespace.SECURITY]: 3,
-    [XAttrNamespace.RAW]: 4,
-  };
   const feature = new ProtobufWriter();
   const seen = new Set<string>();
   for (const value of values) {
@@ -1017,7 +1012,7 @@ function serializeXAttrFeature(
     if (serial === undefined || serial < 1 || serial > maximumStringSerial) {
       throw new RangeError(`HDFS FSImage XAttr name is missing from the string table: ${xAttr.name}`);
     }
-    const namespace = namespaceOrdinals[xAttr.namespace];
+    const namespace = xAttrNamespaceToProto[xAttr.namespace];
     const packedName = (((namespace & 3) << 30) | (((namespace >>> 2) & 1) << 5) | (serial << 6)) >>> 0;
     const compact = new ProtobufWriter().writeFixed32(1, packedName);
     if (xAttr.value !== undefined) compact.writeBytes(2, xAttr.value);
@@ -1365,6 +1360,8 @@ function parseINodeFile(reader: ProtobufReader): Omit<ParsedFsImageInode, 'id' |
     else if (tag.fieldNumber === 12) erasureCodingPolicyId = reader.readUInt32(tag);
     else reader.skipField(tag);
   }
+  // Java writes no replication for erasure-coded files, and reports 1.
+  if (blockType === 1) replication ??= 1;
   if (replication === undefined || modificationTime === undefined || accessTime === undefined
     || blockSize === undefined || permission === undefined) {
     throw new IOException('HDFS FSImage file inode is missing required fields');
@@ -1419,7 +1416,7 @@ function parseINodeDirectory(reader: ProtobufReader): Omit<ParsedFsImageInode, '
   }
   return {
     modificationTime,
-    accessTime: modificationTime,
+    accessTime: 0n,
     permission,
     namespaceQuota,
     spaceQuota,
@@ -1788,7 +1785,7 @@ function parseSnapshotDirectoryDiff(
   let snapshotCopy: ParsedFsImageDirectoryDiff['snapshotCopy'];
   let createdListSize = 0;
   const deletedInodeIds: bigint[] = [];
-  const deletedReferences: { inodeId: bigint; name: Buffer }[] = [];
+  const deletedReferences: { inodeId: bigint; name?: Buffer }[] = [];
   for (let tag = reader.nextField(); tag !== null; tag = reader.nextField()) {
     if (tag.fieldNumber === 1) snapshotId = reader.readUInt32(tag);
     else if (tag.fieldNumber === 2) childrenSize = reader.readUInt32(tag);
@@ -1802,10 +1799,13 @@ function parseSnapshotDirectoryDiff(
     else if (tag.fieldNumber === 8) {
       for (const referenceId of readPackedOrSingleUInt32(reader, tag)) {
         const reference = references[referenceId];
-        if (reference === undefined || reference.name === undefined) {
+        if (reference === undefined) {
           throw new IOException(`HDFS FSImage snapshot diff references an invalid inode reference: ${referenceId}`);
         }
-        deletedReferences.push({ inodeId: reference.referredId, name: reference.name });
+        deletedReferences.push({
+          inodeId: reference.referredId,
+          ...(reference.name === undefined ? {} : { name: reference.name }),
+        });
       }
     } else reader.skipField(tag);
   }
@@ -1959,12 +1959,25 @@ function snapshotChildren(
       children.set(name, deletedId);
     }
     for (const reference of diff.deletedReferences) {
-      const name = decodeFsImageName(reference.name, `deleted reference in inode ${directoryId}`);
-      children.set(name, reference.inodeId);
+      // A file that was moved here and then deleted has no name of its own in the reference.
+      const nameBytes = reference.name ?? inodeById.get(reference.inodeId)?.name;
+      if (nameBytes === undefined) {
+        throw new IOException(`HDFS FSImage snapshot diff references a missing deleted inode: ${reference.inodeId}`);
+      }
+      children.set(decodeFsImageName(nameBytes, `deleted reference in inode ${directoryId}`), reference.inodeId);
     }
   }
   return [...children].map(([name, inodeId]) => ({ name, inodeId }))
-    .sort((left, right) => Buffer.compare(Buffer.from(left.name), Buffer.from(right.name)));
+    .sort((left, right) => compareHdfsNames(Buffer.from(left.name), Buffer.from(right.name)));
+}
+
+/**
+ * Returns the diffs that can describe a snapshot, nearest first. Java stores only what changed: anything a diff leaves
+ * out is the same as in the next later one, and at last as in the current state.
+ */
+function findLaterDiffs<T extends { readonly snapshotId: number }>(diffs: readonly T[] | undefined, snapshotId: number): T[] {
+  return (diffs ?? []).filter((diff) => diff.snapshotId >= snapshotId)
+    .sort((left, right) => left.snapshotId - right.snapshotId);
 }
 
 function snapshotEntryForInode(
@@ -1976,8 +1989,9 @@ function snapshotEntryForInode(
   stringTable: ParsedStringTable,
 ): HdfsNamespaceEntry {
   if (inode.type === 2) {
-    const directoryDiff = (diffs.directories.get(inode.id) ?? []).find((diff) => diff.snapshotId === snapshotId);
-    const attrs = rootAttributes ?? directoryDiff?.snapshotCopy ?? inode;
+    const attrs = rootAttributes
+      ?? findLaterDiffs(diffs.directories.get(inode.id), snapshotId).find((diff) => diff.snapshotCopy !== undefined)?.snapshotCopy
+      ?? inode;
     const ownerSerial = Number((attrs.permission >> 40n) & 0x00ff_ffffn);
     const groupSerial = Number((attrs.permission >> 16n) & 0x00ff_ffffn);
     const owner = stringTable.entries.get(userStringTableMask | ownerSerial);
@@ -2000,7 +2014,7 @@ function snapshotEntryForInode(
       spaceQuota: attrs.spaceQuota ?? -1n,
       ...(attrs.storageTypeQuotas === undefined ? {} : { storageTypeQuotas: attrs.storageTypeQuotas }),
       modificationTime: attrs.modificationTime,
-      accessTime: attrs.modificationTime,
+      accessTime: 0n,
       replication: 0,
       blockSize: 0n,
       length: 0n,
@@ -2009,10 +2023,9 @@ function snapshotEntryForInode(
     };
   }
 
-  const fileDiffs = diffs.files.get(inode.id) ?? [];
-  const fileDiff = fileDiffs.find((diff) => diff.snapshotId === snapshotId)
-    ?? fileDiffs.filter((diff) => diff.snapshotId >= snapshotId).sort((left, right) => left.snapshotId - right.snapshotId)[0];
-  const attrs = fileDiff?.snapshotCopy ?? inode;
+  const fileDiffs = findLaterDiffs(diffs.files.get(inode.id), snapshotId);
+  const fileDiff = fileDiffs[0];
+  const attrs = fileDiffs.find((diff) => diff.snapshotCopy !== undefined)?.snapshotCopy ?? inode;
   const ownerSerial = Number((attrs.permission >> 40n) & 0x00ff_ffffn);
   const groupSerial = Number((attrs.permission >> 16n) & 0x00ff_ffffn);
   const owner = stringTable.entries.get(userStringTableMask | ownerSerial);
@@ -2022,21 +2035,21 @@ function snapshotEntryForInode(
   const xAttrs = reconstructXAttrs(attrs, stringTable);
   const storagePolicyId = attrs.storagePolicyId;
   const erasureCodingPolicyId = attrs.erasureCodingPolicyId;
-  const blocks = fileDiff !== undefined && fileDiff.blocks.length > 0 ? fileDiff.blocks : inode.blocks;
+  const blocks = fileDiffs.find((diff) => diff.blocks.length > 0)?.blocks ?? inode.blocks;
   const length = fileDiff?.fileSize ?? blocks.reduce((total, block) => total + block.numBytes, 0n);
   let offset = 0n;
   const visibleBlocks = [];
   for (const block of blocks) {
     if (offset >= length) break;
-    const numBytes = block.numBytes > length - offset ? length - offset : block.numBytes;
+    // An append after the snapshot can make the shared last block longer than the snapshot's file.
     visibleBlocks.push({
       blockId: block.blockId,
       generationStamp: block.generationStamp,
       fileOffset: offset,
-      numBytes,
+      numBytes: block.numBytes,
       complete: true,
     });
-    offset += numBytes;
+    offset += block.numBytes;
   }
   return {
     path,
@@ -2120,24 +2133,21 @@ function reconstructXAttrs(
 ): XAttr[] | undefined {
   const packedEntries = inode.xAttrEntries;
   if (packedEntries === undefined || packedEntries.length === 0) return undefined;
-  const namespaces = [
-    XAttrNamespace.USER,
-    XAttrNamespace.TRUSTED,
-    XAttrNamespace.SYSTEM,
-    XAttrNamespace.SECURITY,
-    XAttrNamespace.RAW,
-  ] as const;
   const seen = new Set<string>();
   return packedEntries.map(({ name: packed, value }): XAttr => {
     if ((packed & 0x1f) !== 0) throw new IOException('HDFS FSImage XAttr uses reserved bits');
     const namespaceOrdinal = ((packed >>> 30) & 3) | (((packed >>> 5) & 1) << 2);
-    const namespace = namespaces[namespaceOrdinal];
+    let namespace: XAttrNamespace | undefined = protoToXAttrNamespace[namespaceOrdinal];
     const nameSerial = (packed >>> 6) & maximumStringSerial;
     if (namespace === undefined || nameSerial === 0) {
       throw new IOException('HDFS FSImage XAttr has an invalid namespace or name serial');
     }
     const attrName = stringTable.entries.get(xAttrStringTableMask | nameSerial);
     if (attrName === undefined) throw new IOException(`HDFS FSImage XAttr name is missing from the string table: ${nameSerial}`);
+    if (namespace === XAttrNamespace.SYSTEM || namespace === XAttrNamespace.SECURITY) {
+      // Older versions wrote these two the wrong way round. HDFS has a single attribute in the security namespace.
+      namespace = attrName === 'hdfs.unreadable.by.superuser' ? XAttrNamespace.SECURITY : XAttrNamespace.SYSTEM;
+    }
     const xAttr = validateXAttr({ namespace, name: attrName, ...(value === undefined ? {} : { value }) });
     const key = `${xAttr.namespace}\0${xAttr.name}`;
     if (seen.has(key)) throw new IOException(`HDFS FSImage inode has a duplicate XAttr: ${xAttr.namespace}.${xAttr.name}`);

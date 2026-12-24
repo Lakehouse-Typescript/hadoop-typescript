@@ -382,7 +382,7 @@ function createResourcePath(resource: YarnLocalResource): Path {
 }
 
 function localDirectoryPath(value: string): string {
-  if (value.startsWith('file://')) return fileURLToPath(value);
+  if (/^file:/iu.test(value)) return fileURLToPath(value);
   if (/^[A-Za-z][A-Za-z0-9+.-]*:/u.test(value)) {
     throw new IOException(`NodeManager local directory must use the file filesystem: ${value}`);
   }

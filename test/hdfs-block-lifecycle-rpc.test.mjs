@@ -42,7 +42,7 @@ it('checks block lifecycle requests and commits recovery over RPC', async () => 
     await expect(client.addBlock('/file', { fileId, previousBlock: { ...block, blockPoolId: 'BP-other' } }))
       .rejects.toThrow(/another HDFS block pool/);
     await expect(client.addBlock('/file', { fileId, previousBlock: block })).rejects.toThrow(/not finalized/);
-    await expect(client.complete('/file', { fileId, lastBlock: block })).rejects.toThrow(/not finalized/);
+    expect(await client.complete('/file', { fileId, lastBlock: block })).toBe(false);
     await expect(client.abandonBlock('/file', { ...block, blockPoolId: 'BP-other' }, { fileId }))
       .rejects.toThrow(/another HDFS block pool/);
 

@@ -5,10 +5,13 @@ import { ProtobufReader, ProtobufWriter } from '../src/common/io/index.js';
 import { HdfsStorageType } from '../src/hdfs/protocol/block-locations.js';
 import {
   HdfsDataNodeReplicaState, HdfsDataNodeStorageState, decodeBlockReportRequest, decodeSendHeartbeatRequest,
-  decodeSendHeartbeatResponse, decodeVersionResponse, encodeBlockReportRequest, encodeDataNodeReportBadBlocksRequest,
+  decodeSendHeartbeatResponse, decodeVersionResponse, encodeBlockReportRequest, encodeCommitBlockSynchronizationRequest,
+  encodeDataNodeReportBadBlocksRequest,
   encodeRegisterDatanodeRequest, encodeVersionResponse,
   encodeSendHeartbeatRequest, encodeSendHeartbeatResponse,
 } from '../src/hdfs/protocol/data-node-protocol.js';
+import { decodeInitReplicaRecoveryResponse, decodeRecoveringBlockProto, encodeInitReplicaRecoveryResponse,
+  encodeRecoveringBlockProto } from '../src/hdfs/protocol/inter-datanode-protocol.js';
 import { HDFS_SYSTEM_ERASURE_CODING_POLICIES } from '../src/hdfs/protocol/erasure-coding-policy.js';
 import {
   HdfsBlockAccessMode, HdfsBlockTokenManager, decodeHdfsDataTransferEncryptionKey,
@@ -32,6 +35,38 @@ function varint(value) {
   bytes.push(Number(n));
   return Buffer.from(bytes);
 }
+
+/** Reads a message as a list of field numbers and values, where `nested` fields are read as messages too. */
+function fieldsOf(data, nested = {}) {
+  const fields = [], reader = new ProtobufReader(data);
+  for (let tag = reader.nextField(); tag !== null; tag = reader.nextField()) {
+    const value = tag.wireType === 2 ? reader.readBytes(tag) : reader.readUInt64(tag);
+    const inner = nested[tag.fieldNumber];
+    fields.push([tag.fieldNumber, inner === undefined ? tag.wireType === 2 ? value.toString() : value : fieldsOf(value, inner)]);
+  }
+  return fields;
+}
+
+it('writes recovery results and registration commands with the fields of the Java protocol', () => {
+  // The new targets are DatanodeIDProto messages, unlike the DatanodeInfoProto messages of most other requests.
+  const id = [[1, info.ipAddress], [2, info.hostName], [3, info.datanodeUuid], [4, 1001n], [5, 1002n], [6, 1003n]];
+  expect(fieldsOf(encodeCommitBlockSynchronizationRequest({ ...block, blockPoolId: 'BP-wire', newGenerationStamp: 1005n,
+    newLength: 10n, closeFile: true, deleteBlock: false, targets: [{ info, storageUuid: 'storage-one' }] }), { 1: {}, 6: {} })).toEqual([
+    [1, [[1, 'BP-wire'], [2, 1234n], [3, 1001n], [4, 1024n]]], [2, 1005n], [3, 10n], [4, 1n], [5, 0n], [6, id], [7, 'storage-one'],
+  ]);
+  // RegisterCommandProto is empty; an empty KeyUpdateCommandProto would make Java reject the whole response.
+  const response = encodeSendHeartbeatResponse([], [], [], true);
+  expect(fieldsOf(response, { 1: { 7: {} } }).find(([field]) => field === 1)).toEqual([1, [[1, 5n], [7, []]]]);
+  expect(decodeSendHeartbeatResponse(response).register).toBe(true);
+  // BlockProto has the generation stamp before the length, and ExtendedBlockProto has them in the same order after the pool ID.
+  const truncateBlock = { blockId: 1240n, generationStamp: 1005n, numBytes: 10n };
+  const recovering = encodeRecoveringBlockProto({ ...block, blockPoolId: 'BP-wire', newGenerationStamp: 1005n, locations: [info], truncateBlock });
+  expect(fieldsOf(recovering, { 3: {} }).filter(([field]) => field !== 2)).toEqual([[1, 1005n], [3, [[1, 1240n], [2, 1005n], [3, 10n]]]]);
+  expect(decodeRecoveringBlockProto(recovering)).toMatchObject({ block, newGenerationStamp: 1005n, truncateBlock });
+  const found = encodeInitReplicaRecoveryResponse({ replicaFound: true, state: HdfsDataNodeReplicaState.RBW, block });
+  expect(fieldsOf(found, { 3: {} })).toEqual([[1, 1n], [2, 1n], [3, [[1, 1234n], [2, 1001n], [3, 1024n]]]]);
+  expect(decodeInitReplicaRecoveryResponse(found)).toEqual({ replicaFound: true, state: HdfsDataNodeReplicaState.RBW, block });
+});
 
 it('round trips heartbeat storage and both block report encodings', () => {
   const heartbeat = decodeSendHeartbeatRequest(addProtobufForwardFields(encodeSendHeartbeatRequest(info, [report], namespace,

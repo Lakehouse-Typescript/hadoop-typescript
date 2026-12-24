@@ -22,9 +22,9 @@ it.each(['release', 'cancel'])('handles an application master reservation after 
     configuration.set('yarn.resourcemanager.resource-tracker.address', '127.0.0.1:' + rm.getResourceTrackerAddress().port);
     node = new YarnNodeManagerServer({ host: '127.0.0.1', port: 0, nodeHost: '127.0.0.1', configuration,
       resource: { memory: 4096n, virtualCores: 4 }, containerExecutor: { startContainer(input) {
-        launched.push(input);
         let finish;
         const completion = new Promise(resolve => { finish = resolve; });
+        launched.push({ ...input, finish });
         return { completion, stop() { finish({ exitStatus: 0 }); } };
       } } });
     await node.listen();
@@ -61,6 +61,7 @@ it.each(['release', 'cancel'])('handles an application master reservation after 
       expect((await client.getApplicationReport(second)).state).toBe(YarnApplicationState.KILLED);
     } else {
       await master.finishApplicationMaster({ finalStatus: YarnFinalApplicationStatus.SUCCEEDED });
+      launched[0].finish({ exitStatus: 0 });
       await waitForLaunches(2);
       expect((await metrics()).reservedMB).toBe(0);
       expect((await client.getApplicationReport(second)).state).toBe(YarnApplicationState.ACCEPTED);
@@ -83,9 +84,9 @@ it.each([true, false])('moves an application master reservation with continue-lo
   const launched = [];
   const nodeOptions = name => ({ host: '127.0.0.1', port: 0, nodeHost: '127.0.0.1', configuration,
     resource: { memory: 4096n, virtualCores: 4 }, containerExecutor: { startContainer(input) {
-      launched.push({ name, input });
       let finish;
       const completion = new Promise(resolve => { finish = resolve; });
+      launched.push({ name, input, finish });
       return { completion, stop() { finish({ exitStatus: 0 }); } };
     } } });
   let first, second, small, client, master;
@@ -122,6 +123,7 @@ it.each([true, false])('moves an application master reservation with continue-lo
       expect(launched).toHaveLength(1);
       expect((await metrics()).reservedMB).toBe(3072);
       await master.finishApplicationMaster({ finalStatus: YarnFinalApplicationStatus.SUCCEEDED });
+      launched[0].finish({ exitStatus: 0 });
       for (let i = 0; i < 50 && launched.length < 2; i++) { await first.heartbeat(); await sleep(5); }
       expect(launched.map(item => item.name)).toEqual(['first', 'first']);
     }

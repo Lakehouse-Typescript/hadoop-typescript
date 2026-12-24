@@ -1,4 +1,4 @@
-import { Transform } from 'node:stream';
+import { pipeline, Transform } from 'node:stream';
 import type { Readable, TransformCallback, Writable } from 'node:stream';
 import {
   constants,
@@ -15,7 +15,7 @@ import {
   zstdCompressSync,
   zstdDecompressSync,
 } from 'node:zlib';
-import type { ZlibOptions, ZstdOptions } from 'node:zlib';
+import type { Inflate, Unzip, ZlibOptions, ZstdDecompress, ZstdOptions } from 'node:zlib';
 import {
   compressSync as compressBzip2Sync,
   createCompressStreamSync as createBzip2CompressStreamSync,
@@ -36,7 +36,7 @@ import {
 } from 'compress-utils/snappy';
 import { Configuration } from '../config/configuration.js';
 import { ConfigurationError } from '../config/errors.js';
-import { IOException } from './errors.js';
+import { EOFException, IOException } from './errors.js';
 
 await Promise.all([preloadBzip2(), preloadLz4Raw(), preloadSnappy()]);
 
@@ -80,13 +80,14 @@ export abstract class AbstractCompressionCodec implements CompressionCodec {
 
   createOutputStream(output: Writable): Transform {
     const compressor = this.createCompressor();
-    compressor.pipe(output);
+    // Each stream reports its own errors; the callback only marks them as handled here.
+    pipeline(compressor, output, () => {});
     return compressor;
   }
 
   createInputStream(input: Readable): Transform {
     const decompressor = this.createDecompressor();
-    input.pipe(decompressor);
+    pipeline(input, decompressor, () => {});
     return decompressor;
   }
 
@@ -144,11 +145,11 @@ export class DefaultCodec extends AbstractCompressionCodec {
   }
 
   createDecompressor(): Transform {
-    return createInflate();
+    return new MemberDecompressorTransform(() => createInflate());
   }
 
   decompressBuffer(data: Uint8Array): Buffer {
-    return inflateSync(data);
+    return decompressMembers(data, (member) => inflateSync(member, { info: true }));
   }
 }
 
@@ -178,11 +179,11 @@ export class GzipCodec extends DefaultCodec {
   }
 
   override createDecompressor(): Transform {
-    return createUnzip();
+    return new MemberDecompressorTransform(() => createUnzip());
   }
 
   override decompressBuffer(data: Uint8Array): Buffer {
-    return unzipSync(data);
+    return decompressMembers(data, (member) => unzipSync(member, { info: true }));
   }
 }
 
@@ -201,7 +202,7 @@ export class ZStandardCodec extends AbstractCompressionCodec {
   }
 
   createDecompressor(): Transform {
-    return createZstdDecompress();
+    return new MemberDecompressorTransform(() => createZstdDecompress(), new ZstdFrameScanner());
   }
 
   compressBuffer(data: Uint8Array): Buffer {
@@ -209,7 +210,13 @@ export class ZStandardCodec extends AbstractCompressionCodec {
   }
 
   decompressBuffer(data: Uint8Array): Buffer {
-    return zstdDecompressSync(data);
+    const output = data.byteLength === 0
+      ? Buffer.alloc(0)
+      : decompressMembers(data, (member) => zstdDecompressSync(member, { info: true }));
+    const scanner = new ZstdFrameScanner();
+    scanner.push(data);
+    scanner.finish();
+    return output;
   }
 
   private getZstdOptions(): ZstdOptions {
@@ -244,7 +251,7 @@ export class BZip2Codec extends AbstractCompressionCodec {
   }
 
   createDecompressor(): Transform {
-    const stream = createBzip2DecompressStreamSync();
+    const stream = new Bzip2MemberDecoder();
     return new SynchronousCodecTransform(
       (chunk) => stream.write(chunk),
       () => stream.finish(),
@@ -257,10 +264,11 @@ export class BZip2Codec extends AbstractCompressionCodec {
   }
 
   decompressBuffer(data: Uint8Array): Buffer {
-    const stream = createBzip2DecompressStreamSync();
+    const stream = new Bzip2MemberDecoder();
     try {
-      const output = [Buffer.from(stream.write(data)), Buffer.from(stream.finish())];
-      return Buffer.concat(output);
+      const output = stream.write(data);
+      stream.finish();
+      return output;
     } finally {
       stream.destroy();
     }
@@ -356,6 +364,230 @@ export class SnappyCodec extends AbstractHadoopBlockCompressionCodec {
   protected override decompressRawBlock(data: Uint8Array, expectedSize: number): Buffer {
     const blockSize = getSnappyBlockOutputSize(data, expectedSize);
     return Buffer.from(decompressSnappySync(data, { expectedSize: blockSize }));
+  }
+}
+
+type NodeDecompressor = Inflate | Unzip | ZstdDecompress;
+
+/** Decompresses concatenated members, which Node stops at but Java reads as one stream. */
+class MemberDecompressorTransform extends Transform {
+  readonly #createMember: () => NodeDecompressor;
+  readonly #scanner: ZstdFrameScanner | undefined;
+  #member: NodeDecompressor | undefined;
+  #onMemberEnd: (() => void) | undefined;
+  #callback: TransformCallback | undefined;
+
+  constructor(createMember: () => NodeDecompressor, scanner?: ZstdFrameScanner) {
+    super();
+    this.#createMember = createMember;
+    this.#scanner = scanner;
+  }
+
+  override _transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback): void {
+    this.#callback = callback;
+    this.#scanner?.push(chunk);
+    this.writeMember(chunk);
+  }
+
+  override _flush(callback: TransformCallback): void {
+    this.#callback = callback;
+    this.#onMemberEnd = () => {
+      try {
+        this.#scanner?.finish();
+        this.settle();
+      } catch (error) {
+        this.settle(asError(error));
+      }
+    };
+    // Empty input still opens a member, which then reports that its header is missing.
+    this.openMember().end();
+  }
+
+  override _read(size: number): void {
+    this.#member?.resume();
+    super._read(size);
+  }
+
+  override _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
+    this.#member?.destroy();
+    callback(error);
+  }
+
+  private writeMember(chunk: Buffer): void {
+    if (chunk.byteLength === 0) {
+      this.settle();
+      return;
+    }
+    const member = this.openMember();
+    const start = member.bytesWritten;
+    this.#onMemberEnd = () => {
+      const consumed = member.bytesWritten - start;
+      this.#member = undefined;
+      member.destroy();
+      if (member.bytesWritten === 0) this.settle(new IOException('Compressed stream has an unreadable member'));
+      else this.writeMember(chunk.subarray(consumed));
+    };
+    member.write(chunk, (error) => {
+      if (this.#member !== member) return;
+      if (error) this.settle(error);
+      // Unread input means that this member is over; its end event follows once its output is read.
+      else if (member.bytesWritten - start === chunk.byteLength) this.settle();
+    });
+  }
+
+  private openMember(): NodeDecompressor {
+    if (this.#member !== undefined) return this.#member;
+    const member = this.#createMember();
+    member.on('data', (data: Buffer) => { if (!this.push(data)) member.pause(); });
+    member.on('end', () => this.#onMemberEnd?.());
+    member.on('error', (error) => this.settle(error));
+    this.#member = member;
+    return member;
+  }
+
+  private settle(error?: Error): void {
+    const callback = this.#callback;
+    this.#callback = undefined;
+    this.#onMemberEnd = undefined;
+    if (callback !== undefined) callback(error);
+    else if (error !== undefined) this.destroy(error);
+  }
+}
+
+function decompressMembers(data: Uint8Array, decompress: (member: Uint8Array) => Buffer): Buffer {
+  const output: Buffer[] = [];
+  let remaining = data;
+  do {
+    // The Node types leave out the result of the info option.
+    const { buffer, engine } = decompress(remaining) as unknown as { buffer: Buffer; engine: { bytesWritten: number } };
+    if (engine.bytesWritten === 0) throw new IOException('Compressed data has an unreadable member');
+    output.push(buffer);
+    remaining = remaining.subarray(engine.bytesWritten);
+  } while (remaining.byteLength > 0);
+  return output.length === 1 ? output[0]! : Buffer.concat(output);
+}
+
+/** Follows ZStandard frame boundaries, because Node accepts input that stops in the middle of a frame. */
+class ZstdFrameScanner {
+  readonly #field = Buffer.alloc(4);
+  #state: 'magic' | 'skippable' | 'descriptor' | 'block' | 'unknown' = 'magic';
+  #fieldLength = 0;
+  #fieldSize = 4;
+  #skip = 0;
+  #hasChecksum = false;
+  #started = false;
+
+  push(chunk: Uint8Array): void {
+    let offset = 0;
+    while (offset < chunk.byteLength && this.#state !== 'unknown') {
+      this.#started = true;
+      if (this.#skip > 0) {
+        const length = Math.min(this.#skip, chunk.byteLength - offset);
+        this.#skip -= length;
+        offset += length;
+      } else {
+        this.#field[this.#fieldLength++] = chunk[offset++]!;
+        if (this.#fieldLength === this.#fieldSize) this.readField();
+      }
+    }
+  }
+
+  finish(): void {
+    // The decompressor itself rejects frames of an unknown type.
+    if (this.#state === 'unknown') return;
+    if (!this.#started || this.#state !== 'magic' || this.#fieldLength > 0 || this.#skip > 0) {
+      throw new EOFException('Unexpected end of ZStandard stream');
+    }
+  }
+
+  private readField(): void {
+    const value = this.#field.readUIntLE(0, this.#fieldSize);
+    switch (this.#state) {
+      case 'magic':
+        if (value === 0xfd2f_b528) this.expect('descriptor', 1);
+        else if (value >>> 4 === 0x0184_d2a5) this.expect('skippable', 4);
+        else this.#state = 'unknown';
+        break;
+      case 'skippable':
+        this.#skip = value;
+        this.expect('magic', 4);
+        break;
+      case 'descriptor': {
+        const singleSegment = (value & 0x20) !== 0;
+        const contentSize = [singleSegment ? 1 : 0, 2, 4, 8][value >>> 6]!;
+        const dictionaryId = [0, 1, 2, 4][value & 0x03]!;
+        this.#hasChecksum = (value & 0x04) !== 0;
+        this.#skip = (singleSegment ? 0 : 1) + dictionaryId + contentSize;
+        this.expect('block', 3);
+        break;
+      }
+      case 'block': {
+        const repeatsOneByte = ((value >>> 1) & 0x03) === 1;
+        this.#skip = repeatsOneByte ? 1 : value >>> 3;
+        if ((value & 0x01) === 0) {
+          this.expect('block', 3);
+        } else {
+          if (this.#hasChecksum) this.#skip += 4;
+          this.expect('magic', 4);
+        }
+        break;
+      }
+    }
+  }
+
+  private expect(state: 'magic' | 'skippable' | 'descriptor' | 'block', size: number): void {
+    this.#state = state;
+    this.#fieldLength = 0;
+    this.#fieldSize = size;
+  }
+}
+
+const bzip2Magic = Buffer.from('BZh');
+
+/** Decodes concatenated bzip2 streams. Like Java and the bzip2 command, it ignores any other bytes after a stream. */
+class Bzip2MemberDecoder {
+  #stream = createBzip2DecompressStreamSync({ singleStream: true });
+  #header = Buffer.alloc(0);
+  #started = false;
+  #ignoreRest = false;
+
+  write(chunk: Uint8Array): Buffer {
+    const output: Buffer[] = [];
+    let input = chunk;
+    while (input.byteLength > 0 && !this.#ignoreRest) {
+      if (this.#stream.eof) {
+        const next = Buffer.concat([this.#header, input]);
+        const magicLength = Math.min(next.byteLength, bzip2Magic.byteLength);
+        const level = next[bzip2Magic.byteLength];
+        if (!next.subarray(0, magicLength).equals(bzip2Magic.subarray(0, magicLength))
+          || (level !== undefined && (level < 0x31 || level > 0x39))) {
+          this.#header = Buffer.alloc(0);
+          this.#ignoreRest = true;
+          break;
+        }
+        if (level === undefined) {
+          this.#header = next;
+          break;
+        }
+        this.#header = Buffer.alloc(0);
+        this.#stream.destroy();
+        this.#stream = createBzip2DecompressStreamSync({ singleStream: true });
+        input = next;
+      }
+      this.#started = true;
+      output.push(Buffer.from(this.#stream.write(input)));
+      input = Buffer.from(this.#stream.unusedData);
+    }
+    return Buffer.concat(output);
+  }
+
+  finish(): Buffer {
+    if (this.#header.byteLength > 0) throw new EOFException('Unexpected end of bzip2 stream');
+    return this.#started ? Buffer.from(this.#stream.finish()) : Buffer.alloc(0);
+  }
+
+  destroy(): void {
+    this.#stream.destroy();
   }
 }
 

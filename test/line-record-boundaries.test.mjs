@@ -122,3 +122,28 @@ it('reads mixed line endings and a BOM across one-byte splits', async () => {
     expect(actual).toEqual(expected);
   } finally { await fs.close(); await rm(root, { recursive: true, force: true }); }
 });
+
+it('skips an over-long last record with a custom delimiter', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'mr-last-record-'));
+  const configuration = new Configuration();
+  configuration.set(LINE_RECORD_READER_MAX_LINE_LENGTH, '6');
+  const fs = new RawLocalFileSystem(configuration), name = join(root, 'records.txt'), path = new Path(pathToFileURL(name));
+  try {
+    for (const [delimiter, text, expected] of [
+      ['|', 'ok|much too long|fine|also too long', [[0, 'ok'], [3, 'fine']]],
+      ['|', 'ok|much too long|fine|also too long|', [[0, 'ok'], [3, 'fine']]],
+      ['--', 'much too long', []],
+      ['--', 'ok--much too long--', [[0, 'ok']]],
+    ]) {
+      await writeFile(name, text);
+      const read = (start, length) => readSplit(fs, path, start, length, { recordDelimiter: Buffer.from(delimiter) });
+      expect((await read(0, text.length)).map(([key, value]) => [Number(key), value]), text).toEqual(expected);
+    }
+    // The first split holds the whole text of the long record, but only half of its delimiter.
+    const split = 'ok--much too long-'.length;
+    await writeFile(name, 'ok--much too long--fine');
+    const options = { recordDelimiter: Buffer.from('--') };
+    expect((await readSplit(fs, path, 0, split, options)).map(([, value]) => value)).toEqual(['ok']);
+    expect((await readSplit(fs, path, split, 5, options)).map(([, value]) => value)).toEqual(['fine']);
+  } finally { await fs.close(); await rm(root, { recursive: true, force: true }); }
+});

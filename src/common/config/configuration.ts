@@ -2,6 +2,8 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { tmpdir, userInfo } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { formatJavaDouble, formatJavaFloat } from '../java-number.js';
+import { currentConfigurationName } from './deprecations.js';
 import { ConfigurationError } from './errors.js';
 import { DEFAULT_RESOURCES } from './resources.js';
 import { parseConfigurationXml } from './xml.js';
@@ -11,6 +13,7 @@ import type {
   ConfigurationLayer,
   ConfigurationOptions,
   ConfigurationResource,
+  ConfigurationTimeUnit,
   ParsedConfigurationProperty,
 } from './types.js';
 
@@ -22,6 +25,17 @@ interface LoadedResource {
 }
 
 const maximumSubstitutions = 20;
+const minimumLong = -(1n << 63n);
+const maximumLong = (1n << 63n) - 1n;
+const nanosecondsPerUnit: Readonly<Record<ConfigurationTimeUnit, bigint>> = {
+  ns: 1n,
+  us: 1_000n,
+  ms: 1_000_000n,
+  s: 1_000_000_000n,
+  m: 60_000_000_000n,
+  h: 3_600_000_000_000n,
+  d: 86_400_000_000_000n,
+};
 
 export class Configuration implements Iterable<ConfigurationEntry> {
   private readonly layers: readonly ConfigurationLayer[];
@@ -198,6 +212,23 @@ export class Configuration implements Iterable<ConfigurationEntry> {
     return value === undefined ? defaultValue : parseLongBytes(value, name);
   }
 
+  /**
+   * Reads a duration such as `30s` or `5m`. A value without a suffix uses
+   * `unit`. The result is truncated to whole `returnUnit` values.
+   */
+  getTimeDuration(
+    name: string,
+    defaultValue: bigint | string,
+    unit: ConfigurationTimeUnit,
+    returnUnit: ConfigurationTimeUnit = unit,
+  ): bigint {
+    const value = this.getTrimmed(name);
+    if (value === undefined && typeof defaultValue === 'bigint') {
+      return convertDuration(defaultValue, unit, returnUnit);
+    }
+    return parseTimeDuration(value ?? String(defaultValue), name, unit, returnUnit);
+  }
+
   getFloat(name: string, defaultValue: number): number {
     const value = this.getTrimmed(name);
     if (value === undefined) return defaultValue;
@@ -241,15 +272,16 @@ export class Configuration implements Iterable<ConfigurationEntry> {
   }
 
   set(name: string, value: string, source = 'programmatically'): this {
-    const key = normalizeName(name);
+    const requestedName = normalizeName(name);
     if (value === null || value === undefined) {
-      throw new ConfigurationError(`Configuration value for ${key} must not be null`);
+      throw new ConfigurationError(`Configuration value for ${requestedName} must not be null`);
     }
+    const key = currentConfigurationName(requestedName);
     const entry: ConfigurationEntry = {
       name: key,
       value,
       final: this.finalProperties.has(key),
-      sources: [source],
+      sources: [key === requestedName ? source : `because ${requestedName} is deprecated`],
     };
     this.overrides.set(key, entry);
     this.values.set(key, entry);
@@ -279,18 +311,18 @@ export class Configuration implements Iterable<ConfigurationEntry> {
   }
 
   setLong(name: string, value: bigint, source?: string): this {
-    if (value < -(1n << 63n) || value > (1n << 63n) - 1n) {
+    if (value < minimumLong || value > maximumLong) {
       throw new ConfigurationError(`Configuration value for ${name} is outside the 64-bit integer range`);
     }
     return this.set(name, value.toString(), source);
   }
 
   setFloat(name: string, value: number, source?: string): this {
-    return this.set(name, String(Math.fround(value)), source);
+    return this.set(name, formatJavaFloat(value), source);
   }
 
   setDouble(name: string, value: number, source?: string): this {
-    return this.set(name, String(value), source);
+    return this.set(name, formatJavaDouble(value), source);
   }
 
   setStrings(name: string, ...values: string[]): this {
@@ -298,7 +330,7 @@ export class Configuration implements Iterable<ConfigurationEntry> {
   }
 
   unset(name: string): this {
-    const key = normalizeName(name);
+    const key = currentConfigurationName(normalizeName(name));
     this.overrides.delete(key);
     this.values.delete(key);
     return this;
@@ -385,7 +417,8 @@ export class Configuration implements Iterable<ConfigurationEntry> {
         xml: readFileSync(includedPath, 'utf8'),
       };
     };
-    return parseConfigurationXml(xml, name, resolveInclude, path);
+    return parseConfigurationXml(xml, name, resolveInclude, path)
+      .map((property) => ({ ...property, name: currentConfigurationName(property.name) }));
   }
 
   private rebuild(): void {
@@ -419,13 +452,13 @@ export class Configuration implements Iterable<ConfigurationEntry> {
   }
 
   private lookup(name: string): ConfigurationEntry | undefined {
-    return this.values.get(normalizeName(name));
+    return this.values.get(currentConfigurationName(normalizeName(name)));
   }
 
   private substituteVariables(expression: string): string {
     let value = expression;
     for (let substitutions = 0; substitutions < maximumSubstitutions; substitutions += 1) {
-      const match = /\$\{([^}]+)\}/.exec(value);
+      const match = /\$\{([^}$ ]+)\}/.exec(value);
       if (match === null) return value;
 
       const variable = match[1];
@@ -459,9 +492,9 @@ export class Configuration implements Iterable<ConfigurationEntry> {
         const value = this.environment[key];
         return value === undefined ? variable.slice(defaultIndex + 1) : value;
       }
-      return this.environment[variable] ?? this.values.get(name)?.value;
+      return this.environment[variable] ?? this.lookup(name)?.value;
     }
-    return this.systemProperties[name] ?? this.values.get(name)?.value;
+    return this.systemProperties[name] ?? this.lookup(name)?.value;
   }
 }
 
@@ -497,7 +530,7 @@ function parseInteger(value: string, propertyName: string, bits?: 64): bigint {
     throw new ConfigurationError(`Configuration value ${propertyName} is not a valid integer`);
   }
   parsed *= sign;
-  if (bits === 64 && (parsed < -(1n << 63n) || parsed > (1n << 63n) - 1n)) {
+  if (bits === 64 && (parsed < minimumLong || parsed > maximumLong)) {
     throw new ConfigurationError(`Configuration value ${propertyName} is outside the 64-bit integer range`);
   }
   return parsed;
@@ -512,10 +545,33 @@ function parseLongBytes(value: string, propertyName: string): bigint {
   const suffix = match[2]?.toLowerCase();
   const exponent = suffix === undefined ? 0 : 'kmgtpe'.indexOf(suffix) + 1;
   const result = amount * (1n << BigInt(exponent * 10));
-  if (result < -(1n << 63n) || result > (1n << 63n) - 1n) {
+  if (result < minimumLong || result > maximumLong) {
     throw new ConfigurationError(`Configuration value ${propertyName} is outside the 64-bit integer range`);
   }
   return result;
+}
+
+function parseTimeDuration(
+  value: string,
+  propertyName: string,
+  defaultUnit: ConfigurationTimeUnit,
+  returnUnit: ConfigurationTimeUnit,
+): bigint {
+  const match = /^([+-]?\d+)(ns|us|ms|s|m|h|d)?$/i.exec(value.trim());
+  if (match === null || match[1] === undefined) {
+    throw new ConfigurationError(`Configuration value ${propertyName} is not a valid duration: ${value}`);
+  }
+  const amount = BigInt(match[1]);
+  if (amount < minimumLong || amount > maximumLong) {
+    throw new ConfigurationError(`Configuration value ${propertyName} is outside the 64-bit integer range`);
+  }
+  const unit = match[2]?.toLowerCase() as ConfigurationTimeUnit | undefined;
+  return convertDuration(amount, unit ?? defaultUnit, returnUnit);
+}
+
+function convertDuration(amount: bigint, from: ConfigurationTimeUnit, to: ConfigurationTimeUnit): bigint {
+  const converted = amount * nanosecondsPerUnit[from] / nanosecondsPerUnit[to];
+  return converted < minimumLong ? minimumLong : converted > maximumLong ? maximumLong : converted;
 }
 
 function parseFloatingPoint(value: string, propertyName: string, singlePrecision: boolean): number {

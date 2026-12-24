@@ -8,6 +8,7 @@ const minimumLong = -(1n << 63n);
 const maximumLong = (1n << 63n) - 1n;
 const minimumInt = -(1n << 31n);
 const maximumInt = (1n << 31n) - 1n;
+const maximumArrayLength = 0x7fff_ffff;
 
 export class WritableUtils {
   static writeVInt(output: DataOutput, value: number): void {
@@ -93,21 +94,28 @@ export class WritableUtils {
     return Number(value);
   }
 
-  static writeString(output: DataOutput, value: string): number {
-    const bytes = Buffer.from(value, 'utf8');
-    this.writeVInt(output, bytes.length);
+  /** Writes a string, or null, as a four-byte length and UTF-8. Most Hadoop formats use Text.writeString instead. */
+  static writeString(output: DataOutput, value: string | null): void {
+    if (value === null) {
+      output.writeInt(-1);
+      return;
+    }
+    const bytes = encodeUtf8(value);
+    output.writeInt(bytes.length);
     output.write(bytes);
-    return bytes.length;
   }
 
-  static readString(input: DataInput): string {
-    const length = this.readVInt(input);
-    if (length < 0) throw new IOException(`Invalid string byte length: ${length}`);
+  /** Reads what writeString wrote. The limit guards against a damaged length. */
+  static readString(input: DataInput, maxLength = maximumArrayLength): string | null {
+    const length = input.readInt();
+    if (length === -1) return null;
+    if (length < 0 || length > maxLength) throw new IOException(`Invalid string byte length: ${length}`);
     const bytes = Buffer.alloc(length);
     input.readFully(bytes);
     return bytes.toString('utf8');
   }
 
+  /** Reads what Text.writeString wrote, as Java's method of this name does. */
   static readStringSafely(input: DataInput, maxLength: number): string {
     if (!Number.isSafeInteger(maxLength) || maxLength < 0) throw new RangeError(`Invalid maximum string length: ${maxLength}`);
     const length = this.readVInt(input);
@@ -139,6 +147,11 @@ export class WritableUtils {
     writable.readFields(new DataInputBuffer(bytes));
     return writable;
   }
+}
+
+/** Encodes a string as UTF-8. Like Java, writes "?" for a surrogate without its pair. */
+export function encodeUtf8(value: string): Buffer {
+  return Buffer.from(value.isWellFormed() ? value : value.replace(/\p{Surrogate}/gu, '?'), 'utf8');
 }
 
 function toLong(value: number | bigint): bigint {

@@ -41,7 +41,10 @@ See [command-line usage](#submit-from-the-command-line) for HDFS and YARN exampl
   resources.
 - Apply Hadoop XML configuration resources in order, including final-property
   protection and variable expansion.
-- Read typed configuration values and record their source resources.
+- Read typed configuration values and record their source resources. Read
+  durations such as `30s` or `5m` with `getTimeDuration`.
+- Accept Hadoop's deprecated configuration names, such as `fs.default.name` and
+  `dfs.block.size`, and apply them to the current names.
 - Build a single Hadoop configuration or a subsystem-specific configuration.
 - Copy configuration state for MapReduce jobs while adding Hadoop's MapReduce
   defaults.
@@ -434,6 +437,31 @@ The NameNode can capture open-file lengths when creating snapshots by setting
 open files continue to follow their live length until their snapshot metadata
 is captured.
 
+Paths, permissions, quotas and errors follow Hadoop's NameNode:
+
+- Files that are being written can be deleted, renamed and overwritten. A writer
+  goes on after a rename and fails after a delete or overwrite.
+- A reader keeps reading the file it opened, even after a rename or overwrite.
+  Open the file again to see data that a writer added later.
+- Another client can take over a file 60 seconds after its writer last renewed
+  its lease. The NameNode closes abandoned files after
+  `dfs.namenode.lease-hard-limit-sec`, 1,200 seconds by default.
+- Space quotas count every replica, and the parity blocks of erasure-coded files.
+  Storage-type quotas count only files with a storage policy.
+- A directory with snapshots can't be renamed or deleted.
+- With `dfs.permissions.enabled` set to `false`, every user can run the operations
+  that otherwise need a superuser.
+
+It differs from Hadoop in these points:
+
+- Overwriting a file by renaming needs the same rights in a sticky directory as
+  deleting that file.
+- When a DataNode fails during a write, the writer goes on with the remaining
+  DataNodes. The NameNode restores the missing replicas afterwards.
+
+The NameNode saves a checkpoint after as many edits as the namespace has entries,
+at least 1,000 and at most `dfs.namenode.checkpoint.txns`.
+
 For an HDFS HA nameservice, configure `dfs.nameservices`,
 `dfs.ha.namenodes.<nameservice>`, and an RPC address for each NameNode with
 `dfs.namenode.rpc-address.<nameservice>.<namenode-id>`, then use
@@ -491,6 +519,21 @@ Use `getStatus()` to read filesystem capacity, used space, and remaining space
 as `bigint` values. Local filesystems report the volume containing the supplied
 path; HDFS reports cluster storage. The bundled NameNode also advertises its
 TypeScript erasure coding implementations through codec discovery.
+
+### Use with Hadoop services
+
+Java and TypeScript NameNodes, DataNodes and clients can work together. The
+following combinations were tested with Hadoop 3.3.6, without Kerberos:
+
+- TypeScript DataNodes with a Java NameNode.
+- Java DataNodes with a TypeScript NameNode, also next to TypeScript DataNodes.
+- Hadoop's `dfsadmin`, `ec`, `cacheadmin` and `storagepolicies` commands with a
+  TypeScript NameNode.
+
+The TypeScript NameNode answers `dfsadmin -report`, `-listOpenFiles`, `-safemode`,
+`-saveNamespace` and `-printTopology`. It has no `-refreshNodes`, `-rollEdits`,
+`-metasave`, `-restoreFailedStorage`, `-setBalancerBandwidth` or
+`-rollingUpgrade`. `hdfs fsck` needs a web service that it doesn't offer.
 
 Use `getFileChecksum(path)` for HDFS and WebHDFS file checksums. The HDFS
 client also accepts a byte length for prefix checksums and supports both
@@ -708,6 +751,19 @@ the configured trash policy; `-skipTrash` deletes immediately. The library
 accepts custom input and output streams and an abort signal for follow and wait
 operations. It returns 0 on success, 1 on an operation failure and 2 for invalid
 arguments.
+
+`-find` searches a directory tree with `-name` and `-iname` patterns. `-text`
+decodes gzip and other compressed files, SequenceFiles and Avro files.
+`-expunge` deletes trash checkpoints older than `fs.trash.interval` and turns
+the current trash into a new checkpoint; `-immediate` empties the trash:
+
+~~~sh
+hadoop-fs -fs hdfs://nn.example:8020 -find /warehouse -name '*.seq'
+hadoop-fs -fs hdfs://nn.example:8020 -text /warehouse/events.seq
+hadoop-fs -fs hdfs://nn.example:8020 -expunge
+~~~
+
+`-text` reads a whole SequenceFile into memory and refuses files over 1 GiB.
 
 For HDFS and WebHDFS, manage access lists, attributes and snapshots:
 
@@ -1063,6 +1119,17 @@ listener addresses with `yarn.resourcemanager.webapp.address` and
 `yarn.resourcemanager.webapp.https.address`. Use `getWebappAddresses()` to
 read the bound addresses, including ports assigned dynamically.
 
+An application whose master unregisters ends in the `FINISHED` state, even when
+its work failed. Read `finalStatus` for the outcome. The ResourceManager keeps
+the latest 1,000 completed applications; set
+`yarn.resourcemanager.max-completed-applications` to change this limit.
+Containers that nobody starts are released after
+`yarn.resourcemanager.rm.container-allocation.expiry-interval-ms`.
+
+As in Hadoop, the NodeManager's container port accepts only NMTokens, also with
+simple authentication. ApplicationMasters receive these tokens with their
+container allocations.
+
 The YARN client also exposes `moveApplicationAcrossQueues` and
 `updateApplicationPriority` over RPC. Set `yarn.cluster.max-application-priority`
 to configure the cluster priority ceiling. Queue defaults and
@@ -1098,11 +1165,16 @@ files or archives.
 Use `YarnMapReduceRunner.submit` to receive a job handle. The handle exposes
 the application report, completion polling, counters, and cleanup. Successful
 jobs clean up their staging files by default; set `keepStagingFiles` to retain
-them. The handle's `cleanupError` reports a cleanup failure. Failed jobs retain
-their files for inspection and explicit cleanup. Jobs submitted through
-`waitForCompletion` expose their handle through `getYarnJobHandle()`.
+them. The handle's `cleanupError` reports a cleanup failure. Failed and killed
+jobs call the committer's `abortJob`, which removes its pending `_temporary`
+output. Worker output and job files remain for inspection and explicit cleanup.
+Jobs submitted through `waitForCompletion` expose their handle through
+`getYarnJobHandle()`.
 An abort signal stops completion polling. Use `YarnClient.forceKillApplication`
 to request application termination.
+
+As in Hadoop, a reducer reads every key into the same object, and the key changes
+as the reducer advances through the values. Copy a key to keep it for later.
 
 The runner supports `FileSplit` and registered Writable input splits. Register
 each custom split under the `writable` role on the submitting job and in the

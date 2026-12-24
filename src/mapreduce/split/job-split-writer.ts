@@ -1,4 +1,4 @@
-import { DataOutputBuffer, IOException, WritableUtils } from '../../common/io/index.js';
+import { DataOutputBuffer, IOException, Text, WritableUtils } from '../../common/io/index.js';
 import type { Writable } from '../../common/io/index.js';
 import { FileSystem } from '../../common/fs/file-system.js';
 import { FsPermission } from '../../common/fs/fs-permission.js';
@@ -64,7 +64,7 @@ export function encodeJobSplitFiles(
     const length = toNonNegativeLong(split.getLength(), 'Input split length');
     const locations = split.getLocations();
     const selectedLocations = locations.slice(0, maxBlockLocations);
-    WritableUtils.writeString(splitOutput, split.className);
+    Text.writeString(splitOutput, split.className);
     split.write(splitOutput);
     metadata.push({ locations: selectedLocations, startOffset, inputDataLength: length });
   }
@@ -75,7 +75,7 @@ export function encodeJobSplitFiles(
   WritableUtils.writeVInt(metaOutput, metadata.length);
   for (const split of metadata) {
     WritableUtils.writeVInt(metaOutput, split.locations.length);
-    for (const location of split.locations) WritableUtils.writeString(metaOutput, location);
+    for (const location of split.locations) Text.writeString(metaOutput, location);
     WritableUtils.writeVLong(metaOutput, split.startOffset);
     WritableUtils.writeVLong(metaOutput, split.inputDataLength);
   }

@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { HdfsConfiguration } from '../src/common/config/index.js';
 import { HdfsNamespace } from '../src/hdfs/server/namespace.js';
-import { HdfsStorageType } from '../src/hdfs/protocol/block-locations.js';
 
 const rootUser = { name: 'root', groups: ['supergroup'], isSuperuser: true, permissionsEnabled: true };
 const reader = { name: 'reader', groups: ['users'], isSuperuser: false, permissionsEnabled: true };
@@ -38,11 +37,12 @@ it('accounts for live, snapshot-only and in-progress blocks across renamed direc
     expect([summary.getSnapshotLength(), summary.getSnapshotFileCount(), summary.getSnapshotSpaceConsumed()])
       .toEqual([200n, 1n, 400n]);
     expect(summary.getSpaceConsumed()).toBe(800n);
-    expect(summary.getTypeConsumed(HdfsStorageType.DISK)).toBe(800n);
+    // Only files with a storage policy count for a storage type.
+    expect(summary.getStorageTypeQuotaInfos()).toEqual([]);
     expect(summary.getQuota()).toBe(100n);
     const historical = await ns.getContentSummary('/data/.snapshot/first', rootUser);
     expect([historical.getLength(), historical.getSpaceConsumed()]).toEqual([300n, 600n]);
-    expect((await ns.getContentSummary('/data/.snapshot', rootUser)).getFileCount()).toBe(4n);
+    await expect(ns.getContentSummary('/data/.snapshot', rootUser)).rejects.toThrow(/does not exist/);
     expect((await ns.getContentSummary('/data/renamed', rootUser)).getSnapshotFileCount()).toBe(1n);
 
     await ns.createFile('/data/open', file, rootUser);

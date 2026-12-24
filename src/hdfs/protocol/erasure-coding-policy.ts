@@ -1,4 +1,4 @@
-import { DataInputBuffer, DataOutputBuffer, IOException, WritableUtils } from '../../common/io/index.js';
+import { DataInputBuffer, DataOutputBuffer, IOException, Text, WritableUtils } from '../../common/io/index.js';
 import { ProtobufReader, ProtobufWriter } from '../../common/io/protobuf.js';
 
 export enum HdfsErasureCodingPolicyState {
@@ -45,13 +45,18 @@ export function isHdfsReplicationPolicyName(name: string): boolean {
   return name.toLowerCase() === HDFS_REPLICATION_POLICY_NAME;
 }
 
+/** Returns the name that HDFS gives to a policy, for example `RS-6-3-1024k`. */
+export function getHdfsErasureCodingPolicyName({ schema, cellSize }: HdfsErasureCodingPolicyDefinition): string {
+  return `${schema.codecName.toUpperCase()}-${schema.dataUnits}-${schema.parityUnits}-${cellSize / 1024}k`;
+}
+
 export function createHdfsErasureCodingPolicyDefinition(
   definition: HdfsErasureCodingPolicyDefinition,
   id = 64,
 ): HdfsErasureCodingPolicy {
   const { schema, cellSize } = definition;
   return validateHdfsErasureCodingPolicy({
-    name: `${schema.codecName.toUpperCase()}-${schema.dataUnits}-${schema.parityUnits}-${cellSize / 1024}k`,
+    name: getHdfsErasureCodingPolicyName(definition),
     schema, cellSize, id, state: HdfsErasureCodingPolicyState.DISABLED,
   });
 }
@@ -117,11 +122,15 @@ export function validateHdfsErasureCodingPolicy(
 
 export function encodeHdfsErasureCodingPolicyProto(
   policyValue: HdfsErasureCodingPolicy,
+  options: { readonly includeState?: boolean; readonly validate?: boolean } = {},
 ): Buffer {
-  const policy = validateHdfsErasureCodingPolicy(policyValue);
+  const policy = options.validate === false ? policyValue : validateHdfsErasureCodingPolicy(policyValue);
+  const writer = new ProtobufWriter();
+  const finish = (): Buffer => (options.includeState === false ? writer : writer.writeEnum(5, policy.state)).toBuffer();
   if (HDFS_SYSTEM_ERASURE_CODING_POLICIES.some((system) => system.id === policy.id
     && system.name === policy.name)) {
-    return new ProtobufWriter().writeUInt32(4, policy.id).writeEnum(5, policy.state).toBuffer();
+    writer.writeUInt32(4, policy.id);
+    return finish();
   }
   const schema = new ProtobufWriter()
     .writeString(1, policy.schema.codecName)
@@ -130,19 +139,15 @@ export function encodeHdfsErasureCodingPolicyProto(
   for (const [key, value] of Object.entries(policy.schema.options ?? {}).sort(([left], [right]) => left.localeCompare(right))) {
     schema.writeMessage(4, new ProtobufWriter().writeString(1, key).writeString(2, value));
   }
-  return new ProtobufWriter()
+  writer
     .writeString(1, policy.name)
     .writeMessage(2, schema)
     .writeUInt32(3, policy.cellSize)
-    .writeUInt32(4, policy.id)
-    .writeEnum(5, policy.state)
-    .toBuffer();
+    .writeUInt32(4, policy.id);
+  return finish();
 }
 
-export function decodeHdfsErasureCodingPolicyProto(
-  data: Uint8Array,
-  options: { readonly unassignedId?: boolean } = {},
-): HdfsErasureCodingPolicy {
+function readPolicyFields(data: Uint8Array) {
   const reader = new ProtobufReader(data);
   let name: string | undefined;
   let schema: HdfsErasureCodingSchema | undefined;
@@ -157,6 +162,20 @@ export function decodeHdfsErasureCodingPolicyProto(
     else if (tag.fieldNumber === 5) state = reader.readEnum(tag) as HdfsErasureCodingPolicyState;
     else reader.skipField(tag);
   }
+  return { name, schema, cellSize, id, state };
+}
+
+/** Reads a policy to add. The caller has to validate it. */
+export function decodeHdfsErasureCodingPolicyDefinition(data: Uint8Array): HdfsErasureCodingPolicyDefinition {
+  const { schema, cellSize } = readPolicyFields(data);
+  return schema === undefined || cellSize === undefined ? decodeHdfsErasureCodingPolicyProto(data) : { schema, cellSize };
+}
+
+export function decodeHdfsErasureCodingPolicyProto(
+  data: Uint8Array,
+  options: { readonly unassignedId?: boolean } = {},
+): HdfsErasureCodingPolicy {
+  const { name, schema, cellSize, id, state } = readPolicyFields(data);
   if (options.unassignedId && schema !== undefined && cellSize !== undefined) {
     try { return createHdfsErasureCodingPolicyDefinition({ schema, cellSize }); }
     catch (error) { throw new IOException('HDFS erasure coding policy definition is invalid', { cause: error }); }
@@ -188,8 +207,11 @@ export function encodeHdfsErasureCodingPolicyXAttrValue(name: string): Buffer {
 export function decodeHdfsErasureCodingPolicyXAttrValue(value: Uint8Array): string {
   const input = new DataInputBuffer(value);
   try {
-    const name = WritableUtils.readStringSafely(input, 1_048_576);
-    if (name.length === 0 || name.includes('\0') || input.available() !== 0) {
+    // Java writes a 4-byte length, so the first byte is 0. Earlier versions of this library wrote a variable-length one.
+    const name = value[0] === 0
+      ? WritableUtils.readString(input, 1_048_576)
+      : WritableUtils.readStringSafely(input, 1_048_576);
+    if (name === null || name.length === 0 || name.includes('\0') || input.available() !== 0) {
       throw new IOException('HDFS erasure coding policy XAttr contains an invalid policy name');
     }
     return name;

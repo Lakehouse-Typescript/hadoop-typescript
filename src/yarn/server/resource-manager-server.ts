@@ -10,6 +10,7 @@ import {
   HadoopRpcServer, isHadoopRpcSecurityEnabled, getHadoopRpcKerberosServerOptions,
   createHadoopRpcSecurityPolicy, parseHadoopRpcQop,
   type HadoopRpcKerberosServerOptions,
+  type HadoopRpcToken,
   type HadoopRpcTokenResolver,
   type HadoopRpcServerOptions,
 } from '../../common/ipc/index.js';
@@ -97,6 +98,7 @@ import {
   createYarnResourceCalculator,
   createYarnResource,
   addYarnResources,
+  componentwiseMinYarnResources,
   getYarnCountableResourceTypes,
   getYarnResourceValue,
   getYarnResourceTypes,
@@ -243,7 +245,8 @@ const defaultMinimumAllocationVirtualCores = 1;
 const defaultNodeHeartbeatIntervalMs = 1000n;
 const defaultNodeLivenessExpiryMs = 600_000n;
 const defaultApplicationMasterLivenessExpiryMs = 900_000n;
-const defaultContainerTokenExpiryIntervalMs = 600_000n;
+const defaultContainerAllocationExpiryIntervalMs = 600_000n;
+const defaultMaximumCompletedApplications = 1000;
 const defaultApplicationType = 'YARN';
 const defaultApplicationName = 'N/A';
 const defaultQueue = 'default';
@@ -251,6 +254,8 @@ const defaultMaximumApplicationAttempts = 2;
 const defaultMaximumApplicationTags = 10;
 const defaultMaximumApplicationTagLength = 100;
 const defaultApplicationHost = 'N/A';
+const containerAllocationExpiryKey = 'yarn.resourcemanager.rm.container-allocation.expiry-interval-ms';
+const misspeltContainerAllocationExpiryKey = 'yarn.resourcemanager.container-allocation.expiry-interval-ms';
 const placementConstraintsHandlerKey = 'yarn.resourcemanager.placement-constraints.handler';
 const placementConstraintsAlgorithmClassKey = 'yarn.resourcemanager.placement-constraints.algorithm.class';
 const placementConstraintsAlgorithmIteratorKey = 'yarn.resourcemanager.placement-constraints.algorithm.iterator';
@@ -436,8 +441,9 @@ interface StoredApplicationAttempt {
   readonly resourceRequests: Map<string, YarnResourceRequest>;
   readonly schedulingRequests: Map<string, StoredSchedulingRequest>;
   readonly placementConstraintMappings: Map<string, YarnPlacementConstraint>;
-  readonly missedNonPartitionedRequestOpportunities: Map<number, number>;
-  readonly reReservationCounts: Map<number, number>;
+  /** Keyed, like the re-reservation counts, by request priority and allocation request ID. */
+  readonly missedNonPartitionedRequestOpportunities: Map<string, number>;
+  readonly reReservationCounts: Map<string, number>;
   readonly blacklistedLocations: Set<string>;
   readonly issuedNmTokenNodes: Set<string>;
   readonly newlyAllocatedContainers: Buffer[];
@@ -478,7 +484,7 @@ interface StoredNodeManager {
 interface StoredNodeReservation {
   readonly attempt: StoredApplicationAttempt;
   readonly applicationMaster: boolean;
-  readonly priority: number;
+  readonly requestKey: string;
   readonly resource: YarnResource;
   readonly nodeLabel: string;
   readonly ignorePartitionExclusivity: boolean;
@@ -502,6 +508,8 @@ interface StoredContainer {
   readonly applicationMaster: boolean;
   readonly allocatedAt: bigint;
   state: YarnContainerState;
+  /** Whether the NodeManager has reported this container; one that nobody starts expires. */
+  launched: boolean;
 }
 
 interface ApplicationResources {
@@ -549,7 +557,7 @@ export class YarnResourceManagerServer {
   readonly #nodeLivenessExpiryMs: bigint;
   readonly #applicationMasterLivenessExpiryMs: bigint;
   readonly #applicationMasterLivenessMonitorIntervalMs: number;
-  readonly #containerTokenExpiryIntervalMs: bigint;
+  readonly #containerAllocationExpiryIntervalMs: bigint;
   readonly #containerTokenMasterKey: YarnMasterKey;
   readonly #nmTokenMasterKey: YarnMasterKey;
   readonly #rpc: HadoopRpcServer;
@@ -560,6 +568,10 @@ export class YarnResourceManagerServer {
   readonly #applications = new Map<string, StoredApplication>();
   readonly #applicationAttempts = new Map<string, StoredApplicationAttempt>();
   readonly #activeAmrmTokenAttempts = new Set<string>();
+  readonly #applicationMasterLaunchClients = new Set<YarnContainerManagementClient>();
+  readonly #completedApplications = new Set<StoredApplication>();
+  readonly #evictedApplications = new Map<string, YarnQueueApplicationHistory>();
+  readonly #maximumCompletedApplications: number;
   readonly #nodeManagers = new Map<string, StoredNodeManager>();
   readonly #reportedNodeAttributes = new Map<string, readonly YarnNodeAttribute[]>();
   readonly #newlyRegisteredNodeLabels = new Map<string, bigint>();
@@ -570,6 +582,7 @@ export class YarnResourceManagerServer {
   readonly #amrmTokenMasterKey = randomBytes(32);
   readonly #amrmTokenKeyId = 1;
   #applicationMasterLivenessTimer: ReturnType<typeof setInterval> | undefined;
+  #containerAllocationTimer: ReturnType<typeof setInterval> | undefined;
   #applicationTimeoutMonitor: ReturnType<typeof setInterval> | undefined;
   #capacitySchedulerQueueManagementTimer: ReturnType<typeof setInterval> | undefined;
   #reservationSystemPlanFollowerTimer: ReturnType<typeof setInterval> | undefined;
@@ -820,19 +833,22 @@ export class YarnResourceManagerServer {
     this.#applicationMasterLivenessExpiryMs = applicationMasterLivenessExpiry > 0n
       ? applicationMasterLivenessExpiry
       : defaultApplicationMasterLivenessExpiryMs;
-    const applicationMasterLivenessMonitorInterval = this.#applicationMasterLivenessExpiryMs / 3n;
-    this.#applicationMasterLivenessMonitorIntervalMs = Number(
-      applicationMasterLivenessMonitorInterval > 2_147_483_647n
-        ? 2_147_483_647n
-        : applicationMasterLivenessMonitorInterval > 0n ? applicationMasterLivenessMonitorInterval : 1n,
+    this.#applicationMasterLivenessMonitorIntervalMs = monitorIntervalMs(this.#applicationMasterLivenessExpiryMs);
+    // Earlier releases read a misspelt name. It still applies when the real one has only its default value.
+    const allocationExpirySources = this.#configuration.getPropertySources(containerAllocationExpiryKey);
+    const allocationExpiryConfigured = allocationExpirySources?.some((source) => source !== 'yarn-default.xml') ?? false;
+    const containerAllocationExpiryInterval = this.#configuration.getLong(
+      !allocationExpiryConfigured && this.#configuration.has(misspeltContainerAllocationExpiryKey)
+        ? misspeltContainerAllocationExpiryKey : containerAllocationExpiryKey,
+      defaultContainerAllocationExpiryIntervalMs,
     );
-    const containerTokenExpiryInterval = this.#configuration.getLong(
-      'yarn.resourcemanager.container-allocation.expiry-interval-ms',
-      defaultContainerTokenExpiryIntervalMs,
-    );
-    this.#containerTokenExpiryIntervalMs = containerTokenExpiryInterval > 0n
-      ? containerTokenExpiryInterval
-      : defaultContainerTokenExpiryIntervalMs;
+    this.#containerAllocationExpiryIntervalMs = containerAllocationExpiryInterval > 0n
+      ? containerAllocationExpiryInterval
+      : defaultContainerAllocationExpiryIntervalMs;
+    this.#maximumCompletedApplications = Math.max(0, this.#configuration.getInt(
+      'yarn.resourcemanager.max-completed-applications',
+      defaultMaximumCompletedApplications,
+    ));
     this.#maximumApplicationTags = this.#configuration.getInt(
       'yarn.resourcemanager.application.max-tags',
       defaultMaximumApplicationTags,
@@ -1277,6 +1293,11 @@ export class YarnResourceManagerServer {
         this.#applicationMasterLivenessMonitorIntervalMs,
       );
       this.#applicationMasterLivenessTimer.unref();
+      this.#containerAllocationTimer = setInterval(
+        () => this.expireUnusedContainers(),
+        monitorIntervalMs(this.#containerAllocationExpiryIntervalMs),
+      );
+      this.#containerAllocationTimer.unref();
       const configuredTimeoutInterval = this.#configuration.getLong(
         'yarn.resourcemanager.application-timeouts.monitor.interval-ms', 3000n,
       );
@@ -1304,6 +1325,10 @@ export class YarnResourceManagerServer {
       if (this.#nodeLabelsProviderStarted) this.scheduleNodeLabelsUpdate();
     } catch (error) {
       this.#closed = true;
+      if (this.#containerAllocationTimer !== undefined) {
+        clearInterval(this.#containerAllocationTimer);
+        this.#containerAllocationTimer = undefined;
+      }
       if (this.#applicationMasterLivenessTimer !== undefined) {
         clearInterval(this.#applicationMasterLivenessTimer);
         this.#applicationMasterLivenessTimer = undefined;
@@ -1417,6 +1442,11 @@ export class YarnResourceManagerServer {
 
   async close(): Promise<void> {
     this.#closed = true;
+    for (const client of this.#applicationMasterLaunchClients) client.close();
+    if (this.#containerAllocationTimer !== undefined) {
+      clearInterval(this.#containerAllocationTimer);
+      this.#containerAllocationTimer = undefined;
+    }
     if (this.#applicationMasterLivenessTimer !== undefined) {
       clearInterval(this.#applicationMasterLivenessTimer);
       this.#applicationMasterLivenessTimer = undefined;
@@ -1823,7 +1853,7 @@ export class YarnResourceManagerServer {
     const nodes = [...this.#nodeManagers.values()];
     for (const node of nodes) node.nodeLabel = this.#nodeLabelManager.getNodeLabel(node.nodeId);
     for (const node of nodes) {
-      if (node.state === YarnNodeState.RUNNING) await this.scheduleNode(node);
+      if (node.state === YarnNodeState.RUNNING) this.scheduleNode(node);
     }
   }
 
@@ -2333,9 +2363,11 @@ export class YarnResourceManagerServer {
     const utilizedMemory = nodes.reduce((sum, node) => sum + BigInt(node.nodeUtilization?.physicalMemoryMb ?? 0), 0n);
     const utilizedCores = nodes.reduce((sum, node) => sum + Math.max(0, node.nodeUtilization?.cpu ?? 0), 0);
     const nodeCount = (state: YarnNodeState): number => nodes.filter((node) => node.state === state).length;
-    const appCount = (state: YarnApplicationState): number => applications.filter((app) => app.state === state).length;
+    const evicted = [...this.#evictedApplications.values()];
+    const appCount = (state: YarnApplicationState): number => applications.filter((app) => app.state === state).length
+      + evicted.reduce((sum, history) => sum + (history.state === state ? history.count : 0), 0);
     return {
-      appsSubmitted: applications.length,
+      appsSubmitted: evicted.reduce((sum, history) => sum + history.count, applications.length),
       appsCompleted: appCount(YarnApplicationState.FINISHED),
       appsPending: applications.filter((app) => app.state === YarnApplicationState.NEW
         || app.state === YarnApplicationState.NEW_SAVING || app.state === YarnApplicationState.SUBMITTED
@@ -2801,11 +2833,8 @@ export class YarnResourceManagerServer {
     const queue = this.#capacityScheduler.getConfiguredQueue(request.queueName);
     if (queue === undefined) return encodeYarnQueueInfoResponse(undefined);
     const snapshot = this.getSchedulerSnapshot();
-    const history: YarnQueueApplicationHistory[] = [...this.#applications.values()].map((application) => ({
-      queue: application.queue, submissionQueue: application.submissionQueue, state: application.state,
-      schedulerRunning: this.#applicationAttempts.get(formatApplicationAttemptId(application.currentApplicationAttemptId))
-        ?.schedulerRunning ?? false,
-    }));
+    const history = [...this.#evictedApplications.values(),
+      ...[...this.#applications.values()].map((application) => this.applicationHistory(application))];
     const applicationReports: YarnApplicationReport[] = [];
     if (request.includeApplications) {
       const user = toShortUserName(effectiveUser ?? getSystemUserInfo().username);
@@ -3092,6 +3121,8 @@ export class YarnResourceManagerServer {
       finishTime: 0n,
       finalStatus: YarnFinalApplicationStatus.UNDEFINED,
     };
+    // Another submission of the same ID may have finished while this one waited for groups or placement.
+    if (this.#applications.has(key)) return Buffer.alloc(0);
     this.#applications.set(key, application);
     this.#capacityScheduler.registerApplication(queue, key, application.submitTime);
     this.createApplicationAttempt(application, currentApplicationAttemptId);
@@ -3197,7 +3228,43 @@ export class YarnResourceManagerServer {
       this.#activeAmrmTokenAttempts.delete(formatApplicationAttemptId(attempt.attemptId));
       this.releaseAttemptContainers(attempt, diagnostics);
     }
-    this.#capacityScheduler.unregisterApplication(applicationIdKey(application.applicationId));
+    this.completeApplication(application);
+  }
+
+  /** Removes a finished application from the scheduler and forgets the oldest ones beyond the configured limit. */
+  private completeApplication(application: StoredApplication): void {
+    const key = applicationIdKey(application.applicationId);
+    if (this.#applications.get(key) !== application) return;
+    this.#capacityScheduler.unregisterApplication(key);
+    this.#completedApplications.add(application);
+    for (const oldest of this.#completedApplications) {
+      if (this.#completedApplications.size <= this.#maximumCompletedApplications) break;
+      this.evictApplication(oldest);
+    }
+  }
+
+  private evictApplication(application: StoredApplication): void {
+    const key = applicationIdKey(application.applicationId);
+    const history = this.applicationHistory(application);
+    const historyKey = [history.queue, history.submissionQueue, history.state].join('\u0000');
+    this.#evictedApplications.set(historyKey, {
+      ...history, count: (this.#evictedApplications.get(historyKey)?.count ?? 0) + 1,
+    });
+    this.#completedApplications.delete(application);
+    this.#applications.delete(key);
+    for (let attemptId = 1; attemptId <= application.currentApplicationAttemptId.attemptId; attemptId++) {
+      this.#applicationAttempts.delete(formatApplicationAttemptId({ applicationId: application.applicationId, attemptId }));
+    }
+    for (const node of this.#nodeManagers.values()) node.runningApplications.delete(key);
+  }
+
+  private applicationHistory(application: StoredApplication): YarnQueueApplicationHistory {
+    return {
+      queue: application.queue, submissionQueue: application.submissionQueue, state: application.state,
+      schedulerRunning: this.#applicationAttempts.get(formatApplicationAttemptId(application.currentApplicationAttemptId))
+        ?.schedulerRunning ?? false,
+      count: 1,
+    };
   }
 
   private async updateApplicationTimeouts(
@@ -3370,6 +3437,7 @@ export class YarnResourceManagerServer {
     this.releaseNodeContainers(nodeKey, 'NodeManager re-registered', preservedContainerKeys);
     this.#nodeManagers.set(nodeKey, node);
     this.processNodeContainerStatuses(nodeKey, reportedContainerStatuses);
+    if (node.state === YarnNodeState.UNHEALTHY) this.releaseUnhealthyNodeContainers(nodeKey);
     if (this.#nodeLabelManager.enabled
       && this.#nodeLabelsProviderStarted
       && this.#nodeLabelManager.configurationType === 'delegated-centralized') {
@@ -3465,6 +3533,7 @@ export class YarnResourceManagerServer {
     }
     if (status.nodeUtilization !== undefined) node.nodeUtilization = status.nodeUtilization;
     this.processNodeContainerStatuses(key, status.containersStatuses ?? []);
+    if (node.state === YarnNodeState.UNHEALTHY) this.releaseUnhealthyNodeContainers(key);
     if (node.state === YarnNodeState.DECOMMISSIONING && this.nodeReadyForDecommission(node, now)) {
       this.decommissionNode(node, 'Graceful decommission completed');
       return encodeNodeHeartbeatResponse({
@@ -3473,7 +3542,7 @@ export class YarnResourceManagerServer {
     }
     this.enforceNodeOvercommit(node);
     if (node.state === YarnNodeState.RUNNING && node.containersToCleanup.size === 0) {
-      await this.scheduleNode(node);
+      this.scheduleNode(node);
     }
     const response = encodeNodeHeartbeatResponse({
       action: YarnNodeAction.NORMAL,
@@ -3512,13 +3581,14 @@ export class YarnResourceManagerServer {
 
   private registerApplicationMaster(request: Uint8Array, authenticatedUser: string | undefined): Buffer {
     const attempt = this.requireApplicationAttempt(authenticatedUser);
-    attempt.lastHeartbeatAt = toTimestamp(this.#clock());
     const application = attempt.application;
     if (isFinalState(application.state)) {
       throw new YarnInvalidApplicationMasterRequestError(
         `Application ${formatApplicationId(application.applicationId)} is already in a final state`,
       );
     }
+    requireActiveAttempt(attempt);
+    attempt.lastHeartbeatAt = toTimestamp(this.#clock());
     if (attempt.registered) {
       throw new YarnInvalidApplicationMasterRequestError(
         `Application Master is already registered : ${formatApplicationId(application.applicationId)}`,
@@ -3583,6 +3653,7 @@ export class YarnResourceManagerServer {
 
   private allocate(request: Uint8Array, authenticatedUser: string | undefined): Buffer {
     const attempt = this.requireApplicationAttempt(authenticatedUser);
+    requireActiveAttempt(attempt);
     attempt.lastHeartbeatAt = toTimestamp(this.#clock());
     const allocationRequest = decodeAllocateRequest(request);
     if (!attempt.registered) {
@@ -3627,6 +3698,7 @@ export class YarnResourceManagerServer {
     for (const encodedRequest of asks) {
       this.updateResourceRequest(attempt, decodeResourceRequest(encodedRequest));
     }
+    if (asks.length > 0) removeSatisfiedRequests(attempt);
     for (const encodedRequest of schedulingRequests) {
       this.updateSchedulingRequest(attempt, decodeSchedulingRequest(encodedRequest));
     }
@@ -3649,7 +3721,7 @@ export class YarnResourceManagerServer {
       completedContainerStatuses: [...attempt.completedContainerStatuses],
       rejectedSchedulingRequests: [...attempt.newlyRejectedSchedulingRequests],
       nmTokens: [...attempt.newlyAllocatedNmTokens],
-      limit: this.getAvailableNodeResource(),
+      limit: this.getApplicationHeadroom(attempt),
       numClusterNodes: this.getSchedulerNodeCount(),
       ...(strictPreemptions.length === 0 ? {} : { preemptionMessage: encodeYarnStrictPreemptionMessage(strictPreemptions) }),
     });
@@ -3664,11 +3736,12 @@ export class YarnResourceManagerServer {
 
   private finishApplicationMaster(request: Uint8Array, authenticatedUser: string | undefined): Buffer {
     const attempt = this.requireApplicationAttempt(authenticatedUser);
-    attempt.lastHeartbeatAt = toTimestamp(this.#clock());
     const application = attempt.application;
     if (isFinalState(application.state)) {
       return encodeFinishApplicationMasterResponse({ isUnregistered: true });
     }
+    requireActiveAttempt(attempt);
+    attempt.lastHeartbeatAt = toTimestamp(this.#clock());
     if (!attempt.registered) {
       throw new YarnApplicationMasterNotRegisteredError(
         `Application Master is trying to unregister before registering for: ${formatApplicationId(application.applicationId)}`,
@@ -3685,15 +3758,18 @@ export class YarnResourceManagerServer {
     application.finalStatus = finalStatus;
     application.progress = 1;
     application.finishTime = toTimestamp(this.#clock());
-    application.state = applicationStateForFinalStatus(finalStatus);
+    application.state = YarnApplicationState.FINISHED;
     attempt.finished = true;
     attempt.finishedAt = application.finishTime;
     attempt.reportState = YarnApplicationAttemptState.FINISHED;
     if (finish.diagnostics !== undefined) attempt.reportDiagnostics = finish.diagnostics;
     if (finish.trackingUrl !== undefined) attempt.reportTrackingUrl = finish.trackingUrl || defaultApplicationHost;
     this.#activeAmrmTokenAttempts.delete(formatApplicationAttemptId(attempt.attemptId));
-    this.releaseAttemptContainers(attempt, 'Application completed');
-    this.#capacityScheduler.unregisterApplication(applicationIdKey(application.applicationId));
+    this.releaseAttemptContainers(attempt, 'Application completed', true);
+    // The master may still be cleaning up. The application completes when the node reports its container done.
+    if (![...this.#containers.values()].some((container) => container.attempt === attempt)) {
+      this.completeApplication(application);
+    }
     return encodeFinishApplicationMasterResponse({ isUnregistered: application.unmanagedApplication });
   }
 
@@ -3735,10 +3811,36 @@ export class YarnResourceManagerServer {
     };
   }
 
-  private getAvailableNodeResource(): YarnResource {
-    return sumYarnResources([...this.#nodeManagers.values()]
-      .filter((node) => node.state === YarnNodeState.RUNNING)
+  /** What the application can still obtain in the partitions it asks for, within its user and queue limits. */
+  private getApplicationHeadroom(attempt: StoredApplicationAttempt): YarnResource {
+    const nodeLabels = new Set([...attempt.resourceRequests.values()]
+      .map((request) => this.getRequestNodeLabel(attempt, request)));
+    if (attempt.schedulingRequests.size > 0) nodeLabels.add(attempt.application.nodeLabelExpression);
+    if (nodeLabels.size === 0) nodeLabels.add('');
+    return sumYarnResources([...nodeLabels].map((nodeLabel) => this.getPartitionHeadroom(attempt, nodeLabel)));
+  }
+
+  /** Follows AbstractLeafQueue.getHeadroom, including how the resource calculator rounds and compares. */
+  private getPartitionHeadroom(attempt: StoredApplicationAttempt, nodeLabel: string): YarnResource {
+    const { queue: queuePath, user } = attempt.application;
+    const clusterResources = this.getClusterResourcesForNodeLabel(nodeLabel);
+    let headroom = subtractNonNegativeYarnResources(
+      this.getUserLimitResource(queuePath, nodeLabel),
+      this.getQueueUserUsedResource(queuePath, user, nodeLabel),
+    );
+    for (const queue of this.#capacityScheduler.ancestors(queuePath)) {
+      const maximumResources = this.#capacityScheduler.getMaximumCapacityResourceForNodeLabel(
+        queue.path, clusterResources, this.#minimumCapability, nodeLabel,
+      );
+      headroom = componentwiseMinYarnResources(headroom, subtractNonNegativeYarnResources(
+        maximumResources, this.getQueueUsedResource(queue.path, nodeLabel),
+      ));
+    }
+    headroom = this.#resourceCalculator.roundDown(headroom, this.#minimumCapability);
+    const available = sumYarnResources([...this.#nodeManagers.values()]
+      .filter((node) => node.state === YarnNodeState.RUNNING && node.nodeLabel === nodeLabel)
       .map((node) => this.getNodeAvailableResource(node)));
+    return this.#resourceCalculator.compare(clusterResources, available, headroom, false) <= 0 ? available : headroom;
   }
 
   private updateResourceRequest(attempt: StoredApplicationAttempt, request: YarnResourceRequest): void {
@@ -3760,7 +3862,8 @@ export class YarnResourceManagerServer {
       capability,
       ...(request.nodeLabelExpression === undefined ? {} : { nodeLabelExpression: request.nodeLabelExpression.trim() }),
     };
-    attempt.resourceRequests.set(resourceRequestKey(request.priority, request.resourceName), normalizedRequest);
+    const requestKey = schedulingRequestKey(request.priority, request.allocationRequestId);
+    attempt.resourceRequests.set(resourceRequestKey(requestKey, request.resourceName), normalizedRequest);
   }
 
   private updateSchedulingRequest(attempt: StoredApplicationAttempt, request: YarnSchedulingRequest): void {
@@ -4309,14 +4412,7 @@ export class YarnResourceManagerServer {
           + formatApplicationAttemptId(attempt.attemptId),
       );
     }
-    const status = encodeContainerStatus({
-      containerId,
-      state: YarnContainerState.COMPLETE,
-      diagnostics: 'Container released by application',
-      exitStatus: -100,
-      capability: container.resource,
-    });
-    this.completeContainer(container, status, true);
+    this.releaseContainer(container, 'Container released by application', true);
   }
 
   private processNodeContainerStatuses(nodeKey: string, encodedStatuses: readonly Uint8Array[]): void {
@@ -4329,6 +4425,7 @@ export class YarnResourceManagerServer {
         if (status.state === YarnContainerState.RUNNING) node?.containersToCleanup.set(key, status.containerId);
         continue;
       }
+      container.launched = true;
       if (status.state === YarnContainerState.RUNNING) {
         node?.containersToCleanup.delete(key);
         container.state = YarnContainerState.RUNNING;
@@ -4369,14 +4466,15 @@ export class YarnResourceManagerServer {
     if (scheduleCleanup) {
       this.#nodeManagers.get(container.nodeKey)?.containersToCleanup.set(key, container.containerId);
     }
-    if (!isFinalState(container.attempt.application.state)) {
+    if (isFinalState(application.state)) {
+      if (container.applicationMaster) this.completeApplication(application);
+    } else if (!container.applicationMaster) {
       container.attempt.completedContainerStatuses.push(Buffer.from(encodedStatus));
-      if (container.applicationMaster && !container.attempt.finished) {
-        const diagnostics = status.diagnostics?.trim()
-          || `ApplicationMaster container ${containerIdKey(container.containerId)} completed with exit status `
-            + `${status.exitStatus ?? 'unknown'}`;
-        this.failApplicationMasterAttempt(container.attempt, diagnostics, status.exitStatus);
-      }
+    } else if (!container.attempt.finished) {
+      const diagnostics = status.diagnostics?.trim()
+        || `ApplicationMaster container ${containerIdKey(container.containerId)} completed with exit status `
+          + `${status.exitStatus ?? 'unknown'}`;
+      this.failApplicationMasterAttempt(container.attempt, diagnostics, status.exitStatus);
     }
   }
 
@@ -4438,25 +4536,31 @@ export class YarnResourceManagerServer {
       application.finishTime = finishedAt;
     }
     this.releaseAttemptContainers(attempt, diagnostics);
-    if (isFinalState(application.state)) {
-      this.#capacityScheduler.unregisterApplication(applicationIdKey(application.applicationId));
-    }
+    if (isFinalState(application.state)) this.completeApplication(application);
   }
 
-  private releaseAttemptContainers(attempt: StoredApplicationAttempt, diagnostics: string): void {
+  private releaseAttemptContainers(
+    attempt: StoredApplicationAttempt,
+    diagnostics: string,
+    keepApplicationMaster = false,
+  ): void {
     for (const node of this.#nodeManagers.values()) {
       if (node.reservation?.attempt === attempt) this.clearNodeReservation(node);
     }
     for (const container of this.#containers.values()) {
-      if (container.attempt !== attempt) continue;
-      this.completeContainer(container, encodeContainerStatus({
-        containerId: container.containerId,
-        state: YarnContainerState.COMPLETE,
-        diagnostics,
-        exitStatus: -100,
-        capability: container.resource,
-      }), true);
+      if (container.attempt !== attempt || (keepApplicationMaster && container.applicationMaster)) continue;
+      this.releaseContainer(container, diagnostics, true);
     }
+  }
+
+  private releaseContainer(container: StoredContainer, diagnostics: string, scheduleCleanup: boolean): void {
+    this.completeContainer(container, encodeContainerStatus({
+      containerId: container.containerId,
+      state: YarnContainerState.COMPLETE,
+      diagnostics,
+      exitStatus: YarnContainerExitStatus.ABORTED,
+      capability: container.resource,
+    }), scheduleCleanup);
   }
 
   private transferContainersToNextAttempt(
@@ -4469,31 +4573,33 @@ export class YarnResourceManagerServer {
         nextAttempt.schedulerRunning = true;
       }
     }
+    // The failed master never saw these completions, so the next one must hear about them.
+    nextAttempt.completedContainerStatuses.push(...previousAttempt.completedContainerStatuses.splice(0));
   }
 
   private releaseNodeContainers(
     nodeKey: string,
     diagnostics: string,
     preservedContainerKeys: ReadonlySet<string> = new Set(),
+    scheduleCleanup = false,
   ): void {
     const node = this.#nodeManagers.get(nodeKey);
     if (node !== undefined) this.clearNodeReservation(node);
     for (const container of this.#containers.values()) {
       if (container.nodeKey !== nodeKey) continue;
       if (preservedContainerKeys.has(containerIdKey(container.containerId))) continue;
-      this.completeContainer(container, encodeContainerStatus({
-        containerId: container.containerId,
-        state: YarnContainerState.COMPLETE,
-        diagnostics,
-        exitStatus: -100,
-        capability: container.resource,
-      }));
+      this.releaseContainer(container, diagnostics, scheduleCleanup);
     }
   }
 
-  private async scheduleNode(node: StoredNodeManager): Promise<void> {
+  /** An unhealthy node leaves the scheduler, so its containers must run somewhere else. */
+  private releaseUnhealthyNodeContainers(nodeKey: string): void {
+    this.releaseNodeContainers(nodeKey, 'Container released on an unhealthy node', new Set(), true);
+  }
+
+  private scheduleNode(node: StoredNodeManager): void {
     while (node.state === YarnNodeState.RUNNING) {
-      const reservationResult = await this.scheduleReservedContainer(node);
+      const reservationResult = this.scheduleReservedContainer(node);
       if (reservationResult === 'waiting') return;
       if (reservationResult === 'allocated') continue;
 
@@ -4512,12 +4618,12 @@ export class YarnResourceManagerServer {
             this.clearNodeReservation(applicationMaster.reservationToRelease);
           }
           if (applicationMaster.fitsNode) {
-            await this.launchApplicationMaster(applicationMaster.attempt, node);
+            this.launchApplicationMaster(applicationMaster.attempt, node);
           } else {
             node.reservation = {
               attempt: applicationMaster.attempt,
               applicationMaster: true,
-              priority: applicationMaster.attempt.application.priority,
+              requestKey: schedulingRequestKey(applicationMaster.attempt.application.priority, -1n),
               resource: applicationMaster.attempt.application.applicationMasterResource,
               nodeLabel: node.nodeLabel,
               ignorePartitionExclusivity,
@@ -4584,29 +4690,26 @@ export class YarnResourceManagerServer {
             }
           }
           if (request === undefined) continue;
+          const requestKey = schedulingRequestKey(request.request.priority, request.request.allocationRequestId);
 
           if (ignorePartitionExclusivity && request.defaultPartitionRequest) {
-            const missedOpportunities = attempt.missedNonPartitionedRequestOpportunities.get(
-              request.request.priority,
-            ) ?? 0;
+            const missedOpportunities = attempt.missedNonPartitionedRequestOpportunities.get(requestKey) ?? 0;
             if (missedOpportunities < this.getSchedulerNodeCount()) continue;
           }
 
-          const anyRequest = attempt.resourceRequests.get(
-            resourceRequestKey(request.request.priority, '*'),
-          );
+          const anyRequest = attempt.resourceRequests.get(resourceRequestKey(requestKey, '*'));
           if (anyRequest === undefined || anyRequest.numContainers <= 0) continue;
-          const reservedCount = this.getReservedTaskCount(attempt, request.request.priority);
+          const reservedCount = this.getReservedTaskCount(attempt, requestKey);
           const shouldAllocateOrReserve = this.shouldAllocateOrReserveTask(
             attempt,
-            request.request.priority,
+            requestKey,
             request.request.capability,
           );
           if (!this.#reservationsContinueLooking && !shouldAllocateOrReserve) continue;
           if (request.fitsNode) {
             let reservationToRestore: ReleasedNodeReservation | undefined;
             if (this.#reservationsContinueLooking && !shouldAllocateOrReserve && reservedCount > 0) {
-              reservationToRestore = this.releaseTaskReservation(attempt, request.request.priority, node);
+              reservationToRestore = this.releaseTaskReservation(attempt, requestKey, node);
             }
             let canAllocate = this.canAllocateWithinQueueLimits(
               attempt,
@@ -4616,7 +4719,7 @@ export class YarnResourceManagerServer {
             );
             if (!canAllocate && this.#reservationsContinueLooking && reservedCount > 0
               && reservationToRestore === undefined) {
-              reservationToRestore = this.releaseTaskReservation(attempt, request.request.priority, node);
+              reservationToRestore = this.releaseTaskReservation(attempt, requestKey, node);
               if (reservationToRestore !== undefined) {
                 canAllocate = this.canAllocateWithinQueueLimits(
                   attempt,
@@ -4631,7 +4734,7 @@ export class YarnResourceManagerServer {
               continue;
             }
             this.allocateContainer(attempt, node, request);
-            attempt.missedNonPartitionedRequestOpportunities.set(request.request.priority, 0);
+            attempt.missedNonPartitionedRequestOpportunities.set(requestKey, 0);
           } else {
             if (!shouldAllocateOrReserve
               || !this.canAllocateWithinQueueLimits(
@@ -4643,7 +4746,7 @@ export class YarnResourceManagerServer {
             node.reservation = {
               attempt,
               applicationMaster: false,
-              priority: request.request.priority,
+              requestKey,
               resource: request.request.capability,
               nodeLabel: node.nodeLabel,
               ignorePartitionExclusivity,
@@ -4651,8 +4754,8 @@ export class YarnResourceManagerServer {
             };
             this.#webSchedulerHealth.record('reservation', toTimestamp(this.#clock()), nodeIdKey(node.nodeId),
               undefined, attempt.application.queue, node.reservation.resource);
-            attempt.reReservationCounts.set(request.request.priority, 0);
-            attempt.missedNonPartitionedRequestOpportunities.set(request.request.priority, 0);
+            attempt.reReservationCounts.set(requestKey, 0);
+            attempt.missedNonPartitionedRequestOpportunities.set(requestKey, 0);
           }
           allocated = true;
           break;
@@ -4819,9 +4922,7 @@ export class YarnResourceManagerServer {
     }
   }
 
-  private async scheduleReservedContainer(
-    node: StoredNodeManager,
-  ): Promise<'allocated' | 'waiting' | 'released'> {
+  private scheduleReservedContainer(node: StoredNodeManager): 'allocated' | 'waiting' | 'released' {
     const reservation = node.reservation;
     if (reservation === undefined) return 'released';
     if (reservation.nodeLabel !== node.nodeLabel
@@ -4852,7 +4953,7 @@ export class YarnResourceManagerServer {
         node.reservation = reservation;
         return 'waiting';
       }
-      await this.launchApplicationMaster(reservation.attempt, node);
+      this.launchApplicationMaster(reservation.attempt, node);
       return 'allocated';
     }
 
@@ -4867,19 +4968,19 @@ export class YarnResourceManagerServer {
       attempt,
       node,
       reservation.ignorePartitionExclusivity,
-      { allowReservation: true, priority: reservation.priority },
+      { allowReservation: true, requestKey: reservation.requestKey },
     );
-    const anyRequest = attempt.resourceRequests.get(resourceRequestKey(reservation.priority, '*'));
+    const anyRequest = attempt.resourceRequests.get(resourceRequestKey(reservation.requestKey, '*'));
     if (request === undefined || anyRequest === undefined
-      || this.getReservedTaskCount(attempt, reservation.priority) > anyRequest.numContainers
+      || this.getReservedTaskCount(attempt, reservation.requestKey) > anyRequest.numContainers
       || request.defaultPartitionRequest !== reservation.defaultPartitionRequest
       || !isDeepStrictEqual(request.request.capability, reservation.resource)) {
       this.clearNodeReservation(node);
       return 'released';
     }
     if (!request.fitsNode) {
-      const reReservationCount = attempt.reReservationCounts.get(reservation.priority) ?? 0;
-      attempt.reReservationCounts.set(reservation.priority, Math.min(reReservationCount + 1, 2_147_483_647));
+      const reReservationCount = attempt.reReservationCounts.get(reservation.requestKey) ?? 0;
+      attempt.reReservationCounts.set(reservation.requestKey, Math.min(reReservationCount + 1, 2_147_483_647));
       return 'waiting';
     }
     node.reservation = undefined;
@@ -4893,10 +4994,10 @@ export class YarnResourceManagerServer {
       return 'waiting';
     }
     this.allocateContainer(attempt, node, request);
-    if (this.getReservedTaskCount(attempt, reservation.priority) === 0) {
-      attempt.reReservationCounts.set(reservation.priority, 0);
+    if (this.getReservedTaskCount(attempt, reservation.requestKey) === 0) {
+      attempt.reReservationCounts.set(reservation.requestKey, 0);
     }
-    attempt.missedNonPartitionedRequestOpportunities.set(reservation.priority, 0);
+    attempt.missedNonPartitionedRequestOpportunities.set(reservation.requestKey, 0);
     return 'allocated';
   }
 
@@ -4910,13 +5011,13 @@ export class YarnResourceManagerServer {
   } | undefined {
     const available = this.getNodeAvailableResource(node);
     const candidates = [...this.#applicationAttempts.values()]
+      .filter((attempt) => this.isApplicationMasterRequestSchedulable(attempt, node, ignorePartitionExclusivity))
       .sort((left, right) => this.compareQueueUsage(
         left,
         right,
         node.nodeLabel,
       ));
     for (const attempt of candidates) {
-      if (!this.isApplicationMasterRequestSchedulable(attempt, node, ignorePartitionExclusivity)) continue;
       const resource = attempt.application.applicationMasterResource;
       const fitsNode = this.#resourceCalculator.fitsIn(resource, available);
       if (!fitsNode && !this.#resourceCalculator.fitsIn(resource, node.resources)) continue;
@@ -4979,24 +5080,24 @@ export class YarnResourceManagerServer {
       && node.reservation.applicationMaster)?.[1];
   }
 
-  private getReservedTaskCount(attempt: StoredApplicationAttempt, priority: number): number {
+  private getReservedTaskCount(attempt: StoredApplicationAttempt, requestKey: string): number {
     let count = 0;
     for (const node of this.#nodeManagers.values()) {
       if (node.reservation?.attempt === attempt
         && !node.reservation.applicationMaster
-        && node.reservation.priority === priority) count++;
+        && node.reservation.requestKey === requestKey) count++;
     }
     return count;
   }
 
   private shouldAllocateOrReserveTask(
     attempt: StoredApplicationAttempt,
-    priority: number,
+    requestKey: string,
     requiredResource: YarnResource,
   ): boolean {
-    const anyRequest = attempt.resourceRequests.get(resourceRequestKey(priority, '*'));
+    const anyRequest = attempt.resourceRequests.get(resourceRequestKey(requestKey, '*'));
     if (anyRequest === undefined || anyRequest.numContainers <= 0) return false;
-    const reservedCount = this.getReservedTaskCount(attempt, priority);
+    const reservedCount = this.getReservedTaskCount(attempt, requestKey);
     let starvation = 0;
     if (reservedCount > 0) {
       const maximumMemory = this.#capacityScheduler.getMaximumAllocationMemory(
@@ -5014,7 +5115,7 @@ export class YarnResourceManagerServer {
         subtractNonNegativeYarnResources(maximumAllocation, minimumAllocationResource),
         maximumAllocation,
       );
-      const reReservationCount = attempt.reReservationCounts.get(priority) ?? 0;
+      const reReservationCount = attempt.reReservationCounts.get(requestKey) ?? 0;
       const reservationsPerContainer = Math.fround(reReservationCount / reservedCount);
       const starvationFactor = Math.fround(1 - Math.min(nodeFactor, minimumAllocationFactor));
       starvation = Math.trunc(Math.fround(reservationsPerContainer * starvationFactor));
@@ -5024,7 +5125,7 @@ export class YarnResourceManagerServer {
 
   private releaseTaskReservation(
     attempt: StoredApplicationAttempt,
-    priority: number,
+    requestKey: string,
     excludedNode: StoredNodeManager,
   ): ReleasedNodeReservation | undefined {
     for (const node of this.#nodeManagers.values()) {
@@ -5032,11 +5133,11 @@ export class YarnResourceManagerServer {
       if (node === excludedNode || reservation === undefined
         || reservation.attempt !== attempt
         || reservation.applicationMaster
-        || reservation.priority !== priority) continue;
+        || reservation.requestKey !== requestKey) continue;
       node.reservation = undefined;
-      const reReservationCount = attempt.reReservationCounts.get(priority) ?? 0;
-      if (this.getReservedTaskCount(attempt, priority) === 0) {
-        attempt.reReservationCounts.set(priority, 0);
+      const reReservationCount = attempt.reReservationCounts.get(requestKey) ?? 0;
+      if (this.getReservedTaskCount(attempt, requestKey) === 0) {
+        attempt.reReservationCounts.set(requestKey, 0);
       }
       return { node, reservation, reReservationCount };
     }
@@ -5047,7 +5148,7 @@ export class YarnResourceManagerServer {
     if (released !== undefined && released.node.reservation === undefined) {
       released.node.reservation = released.reservation;
       released.reservation.attempt.reReservationCounts.set(
-        released.reservation.priority,
+        released.reservation.requestKey,
         released.reReservationCount,
       );
     }
@@ -5058,24 +5159,34 @@ export class YarnResourceManagerServer {
     if (reservation === undefined) return;
     node.reservation = undefined;
     if (!reservation.applicationMaster
-      && this.getReservedTaskCount(reservation.attempt, reservation.priority) === 0) {
-      reservation.attempt.reReservationCounts.set(reservation.priority, 0);
+      && this.getReservedTaskCount(reservation.attempt, reservation.requestKey) === 0) {
+      reservation.attempt.reReservationCounts.set(reservation.requestKey, 0);
     }
   }
 
-  private async launchApplicationMaster(
+  /** Allocates the container now and starts it in the background, so that no heartbeat waits for a slow launch. */
+  private launchApplicationMaster(attempt: StoredApplicationAttempt, node: StoredNodeManager): void {
+    const container = this.allocateApplicationMasterContainer(attempt, node);
+    void this.startApplicationMaster(attempt, node, container).catch(() => undefined);
+  }
+
+  private async startApplicationMaster(
     attempt: StoredApplicationAttempt,
     node: StoredNodeManager,
+    container: YarnContainer,
   ): Promise<void> {
     const application = attempt.application;
-    const container = this.allocateApplicationMasterContainer(attempt, node);
     let client: YarnContainerManagementClient | undefined;
     try {
       const amrmToken = this.createApplicationMasterToken(attempt);
       client = await YarnContainerManagementClient.connect({
         host: node.nodeId.host,
         port: node.nodeId.port,
+        configuration: this.#configuration,
+        token: this.createApplicationMasterNMToken(attempt, node),
       });
+      this.#applicationMasterLaunchClients.add(client);
+      if (this.#closed) return;
       const token = container.containerToken;
       if (token === undefined) throw new IOException('ApplicationMaster container is missing its container token');
       const response = await client.startContainers([{
@@ -5106,11 +5217,29 @@ export class YarnResourceManagerServer {
       if (application.launchTime === 0n) application.launchTime = launchTime;
       attempt.lastHeartbeatAt = launchTime;
     } catch (error) {
+      if (this.#closed) return;
       const detail = error instanceof Error ? error.message : String(error);
       this.failApplicationMasterAttempt(attempt, `Unable to launch ApplicationMaster: ${detail}`);
     } finally {
-      client?.close();
+      if (client !== undefined) {
+        this.#applicationMasterLaunchClients.delete(client);
+        client.close();
+      }
     }
+  }
+
+  private createApplicationMasterNMToken(attempt: StoredApplicationAttempt, node: StoredNodeManager): HadoopRpcToken {
+    const { token } = createYarnNMToken({
+      applicationAttemptId: attempt.attemptId,
+      nodeId: node.nodeId,
+      appSubmitter: attempt.application.user,
+      keyId: this.#nmTokenMasterKey.keyId,
+    }, this.#nmTokenMasterKey.bytes);
+    return {
+      identifier: token.identifier,
+      password: token.password,
+      effectiveUser: formatApplicationAttemptId(attempt.attemptId),
+    };
   }
 
   private allocateApplicationMasterContainer(
@@ -5155,6 +5284,7 @@ export class YarnResourceManagerServer {
       applicationMaster: true,
       allocatedAt,
       state: YarnContainerState.NEW,
+      launched: false,
     });
     node.runningApplications.add(applicationIdKey(application.applicationId));
     attempt.schedulerRunning = true;
@@ -5170,35 +5300,31 @@ export class YarnResourceManagerServer {
     attempt: StoredApplicationAttempt,
     node: StoredNodeManager,
     ignorePartitionExclusivity = false,
-    options: { readonly allowReservation?: boolean; readonly priority?: number } = {},
+    options: { readonly allowReservation?: boolean; readonly requestKey?: string } = {},
   ): {
     readonly request: YarnResourceRequest;
     readonly requestKeys: readonly string[];
     readonly defaultPartitionRequest: boolean;
     readonly fitsNode: boolean;
   } | undefined {
-    const priorities = [...new Set([...attempt.resourceRequests.values()].map((request) => request.priority))]
-      .sort((left, right) => left - right);
     const available = this.getNodeAvailableResource(node);
-    for (const priority of priorities) {
-      if (options.priority !== undefined && priority !== options.priority) continue;
-      const anyKey = resourceRequestKey(priority, '*');
+    const strictLocalityKeys = new Set([...attempt.resourceRequests.values()]
+      .filter((request) => request.resourceName !== '*' && request.numContainers > 0 && !request.relaxLocality)
+      .map((request) => schedulingRequestKey(request.priority, request.allocationRequestId)));
+    for (const requestKey of pendingRequestKeys(attempt)) {
+      if (options.requestKey !== undefined && requestKey !== options.requestKey) continue;
+      const anyKey = resourceRequestKey(requestKey, '*');
       const anyRequest = attempt.resourceRequests.get(anyKey);
       if (anyRequest === undefined || anyRequest.numContainers <= 0) continue;
 
-      const hostKey = resourceRequestKey(priority, node.nodeId.host);
-      const rackKey = resourceRequestKey(priority, '/default-rack');
+      const hostKey = resourceRequestKey(requestKey, node.nodeId.host);
+      const rackKey = resourceRequestKey(requestKey, '/default-rack');
       const hostRequest = attempt.resourceRequests.get(hostKey);
       const rackRequest = attempt.resourceRequests.get(rackKey);
       const matchingLocalRequests = [hostRequest, rackRequest]
         .filter((request): request is YarnResourceRequest => request !== undefined && request.numContainers > 0);
       const localRequest = matchingLocalRequests[0];
-      const pendingStrictLocality = [...attempt.resourceRequests.values()]
-        .some((request) => request.priority === priority
-          && request.resourceName !== '*'
-          && request.numContainers > 0
-          && !request.relaxLocality);
-      if (localRequest === undefined && (pendingStrictLocality || !anyRequest.relaxLocality)) continue;
+      if (localRequest === undefined && (strictLocalityKeys.has(requestKey) || !anyRequest.relaxLocality)) continue;
 
       const request = localRequest ?? anyRequest;
       const requestNodeLabelExpression = request.nodeLabelExpression ?? anyRequest.nodeLabelExpression;
@@ -5275,6 +5401,7 @@ export class YarnResourceManagerServer {
       applicationMaster: false,
       allocatedAt: toTimestamp(this.#clock()),
       state: YarnContainerState.NEW,
+      launched: false,
     };
     const key = containerIdKey(containerId);
     this.#containers.set(key, stored);
@@ -5316,7 +5443,7 @@ export class YarnResourceManagerServer {
       nodeAddress: nodeIdKey(node.nodeId),
       appSubmitter: attempt.application.user,
       resource,
-      expiryTimeStamp: now + this.#containerTokenExpiryIntervalMs,
+      expiryTimeStamp: now + this.#containerAllocationExpiryIntervalMs,
       masterKeyId: this.#containerTokenMasterKey.keyId,
       rmIdentifier: this.#clusterTimestamp,
       priority,
@@ -5337,7 +5464,7 @@ export class YarnResourceManagerServer {
   ): Buffer | undefined {
     if (attempt.issuedNmTokenNodes.has(container.nodeKey)) return undefined;
     const token = encodeYarnNMToken(createYarnNMToken({
-      applicationAttemptId: container.containerId.applicationAttemptId,
+      applicationAttemptId: attempt.attemptId,
       nodeId: container.nodeId,
       appSubmitter: attempt.application.user,
       keyId: this.#nmTokenMasterKey.keyId,
@@ -5404,22 +5531,27 @@ export class YarnResourceManagerServer {
   ): boolean {
     if (!this.hasQueueHeadroom(attempt, requestedResource, nodeLabel, ignorePartitionExclusivity)) return false;
 
-    const clusterResources = this.getClusterResourcesForNodeLabel(nodeLabel);
     const queuePath = attempt.application.queue;
-    const queueAncestors = this.#capacityScheduler.ancestors(queuePath);
-    const leafQueue = queueAncestors[0];
-    if (leafQueue === undefined) return false;
+    if (this.#capacityScheduler.ancestors(queuePath).length === 0) return false;
     const userUsed = this.getQueueUserUsedResource(queuePath, attempt.application.user, nodeLabel);
-    const userLimit = this.#capacityScheduler.getUserLimitResource(
+    return this.#resourceCalculator.fitsIn(
+      addYarnResources(userUsed, requestedResource),
+      this.getUserLimitResource(queuePath, nodeLabel, ignorePartitionExclusivity),
+    );
+  }
+
+  private getUserLimitResource(queuePath: string, nodeLabel: string, ignorePartitionExclusivity = false): YarnResource {
+    const leafQueue = this.#capacityScheduler.ancestors(queuePath)[0];
+    if (leafQueue === undefined) return sumYarnResources([]);
+    return this.#capacityScheduler.getUserLimitResource(
       leafQueue,
-      clusterResources,
+      this.getClusterResourcesForNodeLabel(nodeLabel),
       this.getQueueUsedResource(queuePath, nodeLabel),
       this.getActiveQueueUserCount(queuePath, nodeLabel),
       this.#minimumCapability,
       nodeLabel,
       ignorePartitionExclusivity,
     );
-    return this.#resourceCalculator.fitsIn(addYarnResources(userUsed, requestedResource), userLimit);
   }
 
   private hasQueueHeadroom(
@@ -5450,9 +5582,8 @@ export class YarnResourceManagerServer {
     ignorePartitionExclusivity: boolean,
   ): void {
     if (nodeLabel.length > 0 && !ignorePartitionExclusivity) return;
-    const priorities = new Set([...attempt.resourceRequests.values()].map((request) => request.priority));
-    for (const priority of priorities) {
-      const anyRequest = attempt.resourceRequests.get(resourceRequestKey(priority, '*'));
+    for (const requestKey of pendingRequestKeys(attempt)) {
+      const anyRequest = attempt.resourceRequests.get(resourceRequestKey(requestKey, '*'));
       if (anyRequest === undefined || anyRequest.numContainers <= 0) continue;
       const expression = (anyRequest.nodeLabelExpression ?? attempt.application.nodeLabelExpression).trim();
       if (expression.length > 0
@@ -5462,9 +5593,9 @@ export class YarnResourceManagerServer {
           nodeLabel,
           ignorePartitionExclusivity,
         )) continue;
-      const previous = attempt.missedNonPartitionedRequestOpportunities.get(priority) ?? 0;
+      const previous = attempt.missedNonPartitionedRequestOpportunities.get(requestKey) ?? 0;
       attempt.missedNonPartitionedRequestOpportunities.set(
-        priority,
+        requestKey,
         Math.min(previous + 1, Number.MAX_SAFE_INTEGER),
       );
     }
@@ -5520,6 +5651,7 @@ export class YarnResourceManagerServer {
     let count = 0;
     for (const node of this.#nodeManagers.values()) {
       if (node.state !== YarnNodeState.LOST
+        && node.state !== YarnNodeState.UNHEALTHY
         && node.state !== YarnNodeState.SHUTDOWN
         && node.state !== YarnNodeState.DECOMMISSIONED) count++;
     }
@@ -5601,6 +5733,25 @@ export class YarnResourceManagerServer {
         `ApplicationMaster attempt ${formatApplicationAttemptId(attempt.attemptId)} `
           + `did not report within ${this.#applicationMasterLivenessExpiryMs} ms`,
       );
+    }
+    this.releaseUnregisteredApplicationMasters(now);
+  }
+
+  /** Stops waiting for a master that unregistered but whose container never completed. */
+  private releaseUnregisteredApplicationMasters(now: bigint): void {
+    for (const container of this.#containers.values()) {
+      const { application, finishedAt } = container.attempt;
+      if (!container.applicationMaster || finishedAt === undefined || !isFinalState(application.state)
+        || now - finishedAt < this.#applicationMasterLivenessExpiryMs) continue;
+      this.releaseContainer(container, 'Container of a completed application', true);
+    }
+  }
+
+  private expireUnusedContainers(): void {
+    const now = toTimestamp(this.#clock());
+    for (const container of this.#containers.values()) {
+      if (container.launched || now - container.allocatedAt < this.#containerAllocationExpiryIntervalMs) continue;
+      this.releaseContainer(container, 'Container expired since it was unused', true);
     }
   }
 
@@ -5700,6 +5851,14 @@ class YarnReservationSystemDisabledError extends Error {
 
   constructor() {
     super('Reservation is not enabled. Please enable & try again');
+  }
+}
+
+/** Rejects a master whose attempt has ended, even if its connection still authenticates. */
+function requireActiveAttempt(attempt: StoredApplicationAttempt): void {
+  if (attempt.finished
+    || !sameApplicationAttemptId(attempt.attemptId, attempt.application.currentApplicationAttemptId)) {
+    throw new YarnApplicationAttemptNotFoundError(attempt.attemptId);
   }
 }
 
@@ -5810,10 +5969,10 @@ function isYarnFinalApplicationStatus(value: number): value is YarnFinalApplicat
     || value === YarnFinalApplicationStatus.ENDED;
 }
 
-function applicationStateForFinalStatus(status: YarnFinalApplicationStatus): YarnApplicationState {
-  if (status === YarnFinalApplicationStatus.FAILED) return YarnApplicationState.FAILED;
-  if (status === YarnFinalApplicationStatus.KILLED) return YarnApplicationState.KILLED;
-  return YarnApplicationState.FINISHED;
+/** Checks a liveness limit three times per interval, as Hadoop's liveness monitors do. */
+function monitorIntervalMs(expiryIntervalMs: bigint): number {
+  const interval = expiryIntervalMs / 3n;
+  return Number(interval > 2_147_483_647n ? 2_147_483_647n : interval > 0n ? interval : 1n);
 }
 
 function toTimestamp(value: number): bigint {
@@ -5852,8 +6011,39 @@ function nextApplicationMasterResponseId(responseId: number): number {
   return (responseId + 1) & 0x7fffffff;
 }
 
-function resourceRequestKey(priority: number, resourceName: string): string {
-  return `${priority}\u0000${resourceName}`;
+function resourceRequestKey(requestKey: string, resourceName: string): string {
+  return `${requestKey}\u0000${resourceName}`;
+}
+
+/** Lists the request keys that still need containers in scheduling order: by priority, then allocation request ID. */
+function pendingRequestKeys(attempt: StoredApplicationAttempt): string[] {
+  return [...attempt.resourceRequests.values()]
+    .filter((request) => request.resourceName === '*' && request.numContainers > 0)
+    .sort((left, right) => left.priority - right.priority
+      || (left.allocationRequestId < right.allocationRequestId ? -1
+        : left.allocationRequestId > right.allocationRequestId ? 1 : 0))
+    .map((request) => schedulingRequestKey(request.priority, request.allocationRequestId));
+}
+
+/**
+ * Forgets satisfied allocation request IDs, because a master may use a new one for every container.
+ * The newest ID of each priority stays, so that its request is still reported.
+ */
+function removeSatisfiedRequests(attempt: StoredApplicationAttempt): void {
+  const pending = new Set<string>();
+  const newest = new Map<number, string>();
+  for (const request of attempt.resourceRequests.values()) {
+    const key = schedulingRequestKey(request.priority, request.allocationRequestId);
+    if (request.numContainers > 0) pending.add(key);
+    newest.set(request.priority, key);
+  }
+  for (const [mapKey, request] of attempt.resourceRequests) {
+    const key = schedulingRequestKey(request.priority, request.allocationRequestId);
+    if (pending.has(key) || newest.get(request.priority) === key) continue;
+    attempt.resourceRequests.delete(mapKey);
+    attempt.missedNonPartitionedRequestOpportunities.delete(key);
+    attempt.reReservationCounts.delete(key);
+  }
 }
 
 function schedulingRequestKey(priority: number, allocationRequestId: bigint): string {

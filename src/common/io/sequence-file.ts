@@ -240,12 +240,12 @@ export class SequenceFileWriter<K extends Writable = Writable, V extends Writabl
   private writeHeader(): void {
     this.#output.write(sequenceFileMagic);
     this.#output.writeByte(sequenceFileVersion);
-    WritableUtils.writeString(this.#output, this.#keyClassName);
-    WritableUtils.writeString(this.#output, this.#valueClassName);
+    Text.writeString(this.#output, this.#keyClassName);
+    Text.writeString(this.#output, this.#valueClassName);
     const compressed = this.#compressionType !== SequenceFileCompressionType.NONE;
     this.#output.writeBoolean(compressed);
     this.#output.writeBoolean(this.#compressionType === SequenceFileCompressionType.BLOCK);
-    if (compressed) WritableUtils.writeString(this.#output, this.#codec!.className);
+    if (compressed) Text.writeString(this.#output, this.#codec!.className);
     this.#metadata.write(this.#output);
     this.#output.write(this.#syncMarker);
   }

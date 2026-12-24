@@ -58,7 +58,7 @@ describe('Hadoop paths and metadata', () => {
     expect(Path.mergePaths(new Path('hdfs://nn/base'), new Path('/child')).toString()).toBe('hdfs://nn/base/child');
     expect(new Path('child').makeQualified('hdfs://nn/', new Path('/work')).toString()).toBe('hdfs://nn/work/child');
     expect(Path.fromUri('file:///a%20b').toUri().getRawPath()).toBe('/a%20b');
-    expect(new Path(new URL('file:///tmp/a%20b')).toString()).toBe('file:///tmp/a b');
+    expect(new Path(new URL('file:///tmp/a%20b')).toString()).toBe('file:/tmp/a b');
     expect(new HadoopUri('HDFS', 'nn', '/a b', 'a=b', 'frag').toString()).toBe('HDFS://nn/a%20b?a%3Db#frag');
     expect(new HadoopUri('HDFS', 'nn', '/').equals(new HadoopUri('hdfs', 'nn', '/'))).toBe(true);
     expect(path.equals(new Path(path))).toBe(true);

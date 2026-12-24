@@ -12,6 +12,7 @@ const javaExceptionNames = new Map<string, string>([
   ['DirectoryNotEmptyException', 'org.apache.hadoop.fs.PathIsNotEmptyDirectoryException'],
   ['AccessControlException', 'org.apache.hadoop.security.AccessControlException'],
   ['QuotaExceededException', 'org.apache.hadoop.hdfs.protocol.QuotaExceededException'],
+  ['InvalidRequestException', 'org.apache.hadoop.fs.InvalidRequestException'],
   ['SafeModeException', 'org.apache.hadoop.hdfs.server.namenode.SafeModeException'],
   ['UnsupportedFileSystemException', 'org.apache.hadoop.fs.UnsupportedFileSystemException'],
   ['UnsupportedOperationException', 'java.lang.UnsupportedOperationException'],

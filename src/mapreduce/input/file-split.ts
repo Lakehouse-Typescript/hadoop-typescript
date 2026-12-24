@@ -1,5 +1,5 @@
 import type { DataInput, DataOutput } from '../../common/io/index.js';
-import { WritableUtils } from '../../common/io/index.js';
+import { Text } from '../../common/io/index.js';
 import { Path } from '../../common/fs/path.js';
 import type { HadoopInputSplit } from '../split/job-split-writer.js';
 
@@ -42,13 +42,13 @@ export class FileSplit implements HadoopInputSplit {
   }
 
   write(output: DataOutput): void {
-    WritableUtils.writeString(output, this.#path.toString());
+    Text.writeString(output, this.#path.toString());
     output.writeLong(this.#start);
     output.writeLong(this.#length);
   }
 
   readFields(input: DataInput): void {
-    const path = new Path(WritableUtils.readString(input));
+    const path = new Path(Text.readString(input));
     const start = input.readLong();
     const length = input.readLong();
     if (start < 0n || length < 0n) throw new RangeError('FileSplit start and length must be nonnegative');

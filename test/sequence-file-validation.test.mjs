@@ -21,8 +21,8 @@ it('validates SequenceFile versions and record boundaries', () => {
   const blockWithoutCompression = Buffer.from(data);
   const header = new DataInputBuffer(data);
   header.skipBytes(4);
-  WritableUtils.readString(header);
-  WritableUtils.readString(header);
+  Text.readString(header);
+  Text.readString(header);
   blockWithoutCompression[header.getPosition()] = 0;
   blockWithoutCompression[header.getPosition() + 1] = 1;
   expect(() => new SequenceFileReader(blockWithoutCompression)).toThrow(/requires compression/);

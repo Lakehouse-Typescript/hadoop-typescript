@@ -27,7 +27,7 @@ it('handles Windows drive paths and file URIs', async () => {
     expect(WindowsPath.isWindowsAbsolutePath('C:relative', false)).toBe(false);
     expect(new WindowsPath('C:\\folder\\file').toString()).toBe('C:/folder/file');
     expect(new WindowsPath('C:\\folder\\file').isAbsolute()).toBe(true);
-    expect(new WindowsPath('file', null, 'C:\\folder\\file').toString()).toBe('file:///C:/folder/file');
+    expect(new WindowsPath('file', null, 'C:\\folder\\file').toString()).toBe('file:/C:/folder/file');
     expect(WindowsPath.mergePaths(new WindowsPath('C:\\base'), new WindowsPath('D:\\child')).toString())
       .toBe('C:/base/child');
   } finally {

@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import type { HdfsConfiguration } from '../../common/config/index.js';
 import {
-  DataInputBuffer, DataOutputBuffer, IOException, ProtobufReader, ProtobufWriter, WritableUtils,
+  DataInputBuffer, DataOutputBuffer, IOException, ProtobufReader, ProtobufWriter, Text, WritableUtils,
 } from '../../common/io/index.js';
 import { HdfsStorageType, type HdfsBlockToken, type HdfsLocatedBlock } from './block-locations.js';
 
@@ -350,17 +350,16 @@ function encodeIdentifier(id: BlockTokenIdentifier, protobuf: boolean): Buffer {
   const writer = new DataOutputBuffer();
   WritableUtils.writeVLong(writer, id.expiryDate);
   WritableUtils.writeVInt(writer, id.keyId);
-  if (id.userId === undefined) WritableUtils.writeVInt(writer, -1);
-  else WritableUtils.writeString(writer, id.userId);
+  WritableUtils.writeString(writer, id.userId ?? null);
   WritableUtils.writeString(writer, id.blockPoolId);
   WritableUtils.writeVLong(writer, BigInt.asIntN(64, id.blockId));
   WritableUtils.writeVInt(writer, id.modes.length);
-  for (const mode of id.modes) WritableUtils.writeString(writer, HdfsBlockAccessMode[mode]!);
+  for (const mode of id.modes) Text.writeString(writer, HdfsBlockAccessMode[mode]!);
   WritableUtils.writeVInt(writer, id.storageTypes.length);
   for (const type of id.storageTypes) {
     const name = HdfsStorageType[type];
     if (name === undefined) throw new IOException('Unknown HDFS storage type: ' + type);
-    WritableUtils.writeString(writer, name);
+    Text.writeString(writer, name);
   }
   WritableUtils.writeVInt(writer, id.storageIds.length);
   for (const storageId of id.storageIds) WritableUtils.writeString(writer, storageId);
@@ -398,9 +397,9 @@ function decodeIdentifier(bytes: Buffer): BlockTokenIdentifier {
   const input = new DataInputBuffer(bytes);
   const expiryDate = WritableUtils.readVLong(input);
   const keyId = WritableUtils.readVInt(input);
-  const userId = readNullableString(input);
-  const blockPoolId = readNullableString(input);
-  if (blockPoolId === undefined) throw new IOException('Block token is missing its block pool');
+  const userId = WritableUtils.readString(input, maximumIdentifierLength) ?? undefined;
+  const blockPoolId = WritableUtils.readString(input, maximumIdentifierLength);
+  if (blockPoolId === null) throw new IOException('Block token is missing its block pool');
   const blockId = BigInt.asUintN(64, WritableUtils.readVLong(input));
   const modes: HdfsBlockAccessMode[] = [];
   const modeCount = WritableUtils.readVIntInRange(input, 0, 4);
@@ -423,7 +422,11 @@ function decodeIdentifier(bytes: Buffer): BlockTokenIdentifier {
   const storageIds: string[] = [];
   if (input.available() > 0) {
     const count = WritableUtils.readVIntInRange(input, 0, maximumListLength);
-    for (let index = 0; index < count; index += 1) storageIds.push(WritableUtils.readStringSafely(input, maximumIdentifierLength));
+    for (let index = 0; index < count; index += 1) {
+      const storageId = WritableUtils.readString(input, maximumIdentifierLength);
+      if (storageId === null) throw new IOException('Block token is missing a storage ID');
+      storageIds.push(storageId);
+    }
   }
   let handshakeSecret: Buffer | undefined;
   if (input.available() > 0) {
@@ -433,14 +436,6 @@ function decodeIdentifier(bytes: Buffer): BlockTokenIdentifier {
   }
   return { expiryDate, keyId, ...(userId === undefined ? {} : { userId }), blockPoolId, blockId, modes, storageTypes, storageIds,
     ...(handshakeSecret === undefined ? {} : { handshakeSecret }) };
-}
-
-function readNullableString(input: DataInputBuffer): string | undefined {
-  const length = WritableUtils.readVIntInRange(input, -1, maximumIdentifierLength);
-  if (length === -1) return undefined;
-  const bytes = Buffer.alloc(length);
-  input.readFully(bytes);
-  return bytes.toString('utf8');
 }
 
 function containsValues(allowed: readonly (string | number)[], requested: readonly (string | number)[]): boolean {

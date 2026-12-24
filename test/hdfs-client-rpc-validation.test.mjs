@@ -49,7 +49,7 @@ it('reports missing client request fields and preserves valid operations after r
     await expect(call('truncate', new ProtobufWriter().writeString(1, '/').writeUInt64(2, 1n << 63n)
       .writeString(3, 'client').toBuffer())).rejects.toThrow(/signed file length range/);
     await expect(call('concat', new ProtobufWriter().writeString(1, '/.reserved/raw/a')
-      .writeString(2, '/b').toBuffer())).rejects.toThrow(/reserved paths/);
+      .writeString(2, '/b').toBuffer())).rejects.toThrow(/\.reserved relative path/);
     await client.mkdirs('/data', new FsPermission(0o755));
     await client.createSymlink('/data', '/link', new FsPermission(0o755));
     expect((await client.getLinkTarget('/link')).toString()).toBe('/data');

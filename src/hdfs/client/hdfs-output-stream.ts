@@ -1,7 +1,11 @@
 import { IOException } from '../../common/io/index.js';
 import { UnsupportedOperationException } from '../../common/fs/errors.js';
-import { HdfsDataNodeBlockWriter, type HdfsDataNodeBlockWriterOptions } from './data-node-writer.js';
-import type { HdfsLocatedBlock } from '../protocol/block-locations.js';
+import type { HdfsDataNodeBlockWriterOptions } from './data-node-writer.js';
+import {
+  defaultHdfsBlockWriteRetries, HdfsBlockPipeline, HdfsExcludedDataNodes, openHdfsBlock, validateHdfsBlockWriteRetries,
+  type HdfsBlockPipelineOptions,
+} from './hdfs-block-pipeline.js';
+import type { HdfsDataNodeInfo, HdfsLocatedBlock } from '../protocol/block-locations.js';
 import { HdfsSyncFlag, hdfsSyncFlags } from '../protocol/sync-flag.js';
 
 export interface HdfsOutputStreamOptions {
@@ -11,7 +15,11 @@ export interface HdfsOutputStreamOptions {
   readonly previousBlock?: HdfsLocatedBlock;
   readonly appendBlock?: HdfsLocatedBlock;
   readonly blockWriter: Omit<HdfsDataNodeBlockWriterOptions, 'blockSize'>;
-  readonly addBlock: (previousBlock?: HdfsLocatedBlock) => Promise<HdfsLocatedBlock>;
+  readonly addBlock: (
+    previousBlock?: HdfsLocatedBlock, excludedNodes?: readonly HdfsDataNodeInfo[],
+  ) => Promise<HdfsLocatedBlock>;
+  /** How often to ask for another block after the DataNodes of a new one could not be reached. */
+  readonly blockWriteRetries?: number;
   readonly fsync?: (lastBlockLength: bigint) => Promise<void>;
   readonly updateBlockForPipeline?: (block: HdfsLocatedBlock) => Promise<HdfsLocatedBlock>;
   readonly updatePipeline?: (oldBlock: HdfsLocatedBlock, newBlock: HdfsLocatedBlock) => Promise<void>;
@@ -26,7 +34,8 @@ export interface HdfsOutputStreamOptions {
 /** Sequential HDFS file writer backed by NameNode and DataNode RPCs. */
 export class HdfsOutputStream {
   readonly #options: HdfsOutputStreamOptions;
-  #writer: HdfsDataNodeBlockWriter | undefined;
+  readonly #excludedNodes = new HdfsExcludedDataNodes();
+  #writer: HdfsBlockPipeline | undefined;
   #currentBlock: HdfsLocatedBlock | undefined;
   #currentBlockBytes = 0n;
   #lastBlock: HdfsLocatedBlock | undefined;
@@ -46,6 +55,7 @@ export class HdfsOutputStream {
     const retries = options.completeRetries ?? 5;
     const delay = options.completeRetryDelayMs ?? 400;
     const maximumDelay = options.completeRetryMaxDelayMs ?? 60_000;
+    validateHdfsBlockWriteRetries(options.blockWriteRetries ?? defaultHdfsBlockWriteRetries);
     if (!Number.isSafeInteger(retries) || retries < 0) throw new RangeError(`Invalid HDFS completion retry count: ${retries}`);
     if (!Number.isSafeInteger(delay) || delay < 0) throw new RangeError(`Invalid HDFS completion retry delay: ${delay}`);
     if (!Number.isSafeInteger(maximumDelay) || maximumDelay < delay) {
@@ -166,10 +176,11 @@ export class HdfsOutputStream {
     return this.runSerially(async () => {
       if (this.#closed) return;
       this.#closed = true;
+      const acknowledgedLength = this.#writer?.getAcknowledgedLength() ?? 0n;
       this.#writer?.close();
       this.#writer = undefined;
       try {
-        if (this.#currentBlock !== undefined && !this.#appendingExistingBlock) {
+        if (this.#currentBlock !== undefined && !this.#appendingExistingBlock && acknowledgedLength === 0n) {
           await this.#options.abandonBlock(this.#currentBlock);
         }
       } finally {
@@ -180,51 +191,52 @@ export class HdfsOutputStream {
 
   private async openNextBlock(): Promise<void> {
     if (this.#appendBlock !== undefined) {
-      const previous = this.#appendBlock;
       this.#appendingExistingBlock = true;
-      const reserved = await this.#options.updateBlockForPipeline!(previous);
-      const updated = { ...previous, generationStamp: reserved.generationStamp, blockToken: reserved.blockToken };
-      this.#currentBlock = updated;
-      this.#currentBlockBytes = previous.numBytes;
-      this.#writer = await HdfsDataNodeBlockWriter.connect(previousWithToken(previous, reserved), {
-        ...this.#options.blockWriter,
-        blockSize: this.#options.blockSize,
-      }, reserved.generationStamp);
-      await this.#options.updatePipeline!(previous, updated);
+      this.#currentBlock = this.#appendBlock;
+      this.#currentBlockBytes = this.#appendBlock.numBytes;
+      this.#writer = await HdfsBlockPipeline.append(this.#appendBlock, this.getPipelineOptions());
       this.#appendBlock = undefined;
       this.#hasAllocatedBlock = true;
       this.#blockNeedsPersistence = true;
       return;
     }
-    const block = await this.#options.addBlock(this.#lastBlock);
-    this.#currentBlock = block;
-    if (block.fileOffset !== this.#position) {
-      throw new IOException(`NameNode allocated block at file offset ${block.fileOffset}; expected ${this.#position}`);
-    }
     this.#currentBlockBytes = 0n;
-    this.#writer = await HdfsDataNodeBlockWriter.connect(block, {
-      ...this.#options.blockWriter,
-      blockSize: this.#options.blockSize,
+    this.#writer = await openHdfsBlock({
+      retries: this.#options.blockWriteRetries ?? defaultHdfsBlockWriteRetries,
+      excludedNodes: this.#excludedNodes,
+      allocate: (excludedNodes) => this.#options.addBlock(this.#lastBlock, excludedNodes),
+      open: (block) => {
+        this.#currentBlock = block;
+        if (block.fileOffset !== this.#position) {
+          throw new IOException(`NameNode allocated block at file offset ${block.fileOffset}; expected ${this.#position}`);
+        }
+        return HdfsBlockPipeline.create(block, this.getPipelineOptions());
+      },
+      abandon: async (block) => {
+        await this.#options.abandonBlock(block);
+        this.#currentBlock = undefined;
+      },
     });
     this.#hasAllocatedBlock = true;
     this.#blockNeedsPersistence = true;
   }
 
+  private getPipelineOptions(): HdfsBlockPipelineOptions {
+    const { updateBlockForPipeline, updatePipeline } = this.#options;
+    return {
+      blockWriter: { ...this.#options.blockWriter, blockSize: this.#options.blockSize },
+      ...(updateBlockForPipeline === undefined ? {} : { updateBlockForPipeline }),
+      ...(updatePipeline === undefined ? {} : { updatePipeline }),
+    };
+  }
+
   private async finishCurrentBlock(syncBlock = false): Promise<void> {
     if (this.#writer === undefined || this.#currentBlock === undefined) return;
-    const writer = this.#writer;
-    try {
-      this.#lastBlock = await writer.finish(syncBlock);
-      this.#writer = undefined;
-      this.#currentBlock = undefined;
-      this.#currentBlockBytes = 0n;
-      this.#appendingExistingBlock = false;
-    } catch (error) {
-      this.#failure = asError(error);
-      writer.close();
-      this.#writer = undefined;
-      throw this.#failure;
-    }
+    this.#lastBlock = await this.#writer.finish(syncBlock);
+    this.#writer = undefined;
+    this.#currentBlock = undefined;
+    this.#currentBlockBytes = 0n;
+    this.#appendingExistingBlock = false;
   }
 
   private ensureWritable(): void {
@@ -234,11 +246,16 @@ export class HdfsOutputStream {
 
   private async captureFailure(error: unknown): Promise<Error> {
     if (this.#failure === undefined) this.#failure = asError(error);
+    const acknowledgedLength = this.#writer?.getAcknowledgedLength() ?? 0n;
     this.#writer?.close();
     this.#writer = undefined;
-    if (this.#appendingExistingBlock) {
+    // Acknowledged data must stay in the file, so only lease recovery can finish its block now.
+    if (this.#appendingExistingBlock || acknowledgedLength > 0n) {
       this.#options.releaseLease?.();
-      this.#failure = new IOException('HDFS append failed and the existing block requires lease recovery', { cause: this.#failure });
+      this.#failure = new IOException(this.#appendingExistingBlock
+        ? 'HDFS append failed and the existing block requires lease recovery'
+        : `HDFS write failed and ${acknowledgedLength} acknowledged bytes of its last block require lease recovery`,
+      { cause: this.#failure });
       return this.#failure;
     }
     if (this.#currentBlock !== undefined) {
@@ -281,10 +298,6 @@ export class HdfsOutputStream {
     this.#tail = result.then(() => undefined, () => undefined);
     return result;
   }
-}
-
-function previousWithToken(previous: HdfsLocatedBlock, reserved: HdfsLocatedBlock): HdfsLocatedBlock {
-  return { ...previous, blockToken: reserved.blockToken };
 }
 
 function validateBufferRange(buffer: Uint8Array, offset: number, length: number): void {

@@ -18,7 +18,7 @@ import {
 } from './inter-datanode-protocol.js';
 
 export const DATA_NODE_PROTOCOL_NAME = 'org.apache.hadoop.hdfs.server.protocol.DatanodeProtocol';
-export const DATA_NODE_PROTOCOL_VERSION = 28n;
+export const DATA_NODE_PROTOCOL_VERSION = 1n;
 export const DATA_NODE_LIFELINE_PROTOCOL_NAME = 'org.apache.hadoop.hdfs.server.protocol.DatanodeLifelineProtocol';
 export const DATA_NODE_LIFELINE_PROTOCOL_VERSION = 1n;
 export const HDFS_SOFTWARE_VERSION = '3.5.0';
@@ -67,6 +67,8 @@ export interface HdfsDataNodeHeartbeat {
   readonly xmitsInProgress: number;
   readonly cacheCapacity: bigint;
   readonly cacheUsed: bigint;
+  /** Whether the DataNode asks for a lease to send a full block report. */
+  readonly requestsBlockReportLease: boolean;
 }
 
 export interface HdfsDataNodeRegistration {
@@ -96,6 +98,16 @@ export interface HdfsDataNodeFullBlockReport {
   readonly storageInfo: HdfsStorageInfo;
   readonly blockPoolId: string;
   readonly reports: readonly HdfsDataNodeStorageBlockReport[];
+  readonly context?: HdfsBlockReportContext;
+}
+
+export interface HdfsBlockReportContext {
+  /** The number of requests that make up the whole report. */
+  readonly totalRpcs: number;
+  readonly currentRpc: number;
+  readonly reportId: bigint;
+  /** The lease that the NameNode granted in a heartbeat response, or 0. */
+  readonly leaseId: bigint;
 }
 
 export interface HdfsDataNodeStorageBlockReport {
@@ -412,6 +424,7 @@ export function decodeBlockReportRequest(data: Uint8Array): HdfsDataNodeFullBloc
   let decodedRegistration: HdfsDataNodeRegistration | undefined;
   let blockPoolId: string | undefined;
   const reports: HdfsDataNodeStorageBlockReport[] = [];
+  let context: HdfsBlockReportContext | undefined;
   let field: ReturnType<ProtobufReader['nextField']>;
   while ((field = root.nextField()) !== null) {
     switch (field.fieldNumber) {
@@ -421,6 +434,7 @@ export function decodeBlockReportRequest(data: Uint8Array): HdfsDataNodeFullBloc
         reports.push(decodeStorageBlockReport(root.readMessage(field)));
         break;
       }
+      case 4: context = decodeBlockReportContext(root.readMessage(field)); break;
       default: root.skipField(field);
     }
   }
@@ -435,7 +449,26 @@ export function decodeBlockReportRequest(data: Uint8Array): HdfsDataNodeFullBloc
     storageInfo: decodedRegistration.storageInfo,
     blockPoolId,
     reports,
+    ...(context === undefined ? {} : { context }),
   };
+}
+
+function decodeBlockReportContext(message: ProtobufReader): HdfsBlockReportContext {
+  let totalRpcs: number | undefined;
+  let currentRpc: number | undefined;
+  let reportId: bigint | undefined;
+  let leaseId = 0n;
+  for (let field = message.nextField(); field !== null; field = message.nextField()) {
+    if (field.fieldNumber === 1) totalRpcs = message.readInt32(field);
+    else if (field.fieldNumber === 2) currentRpc = message.readInt32(field);
+    else if (field.fieldNumber === 3) reportId = message.readUInt64(field);
+    else if (field.fieldNumber === 4) leaseId = message.readUInt64(field);
+    else message.skipField(field);
+  }
+  if (totalRpcs === undefined || currentRpc === undefined || reportId === undefined) {
+    throw new IOException('BlockReportContextProto is missing required fields');
+  }
+  return { totalRpcs, currentRpc, reportId, leaseId };
 }
 
 export function encodeBlockReceivedAndDeletedRequest(
@@ -520,6 +553,7 @@ export function decodeSendHeartbeatRequest(data: Uint8Array): HdfsDataNodeHeartb
   let xmitsInProgress = 0;
   let cacheCapacity = 0n;
   let cacheUsed = 0n;
+  let requestsBlockReportLease = false;
   let field: ReturnType<ProtobufReader['nextField']>;
   while ((field = root.nextField()) !== null) {
     if (field.fieldNumber === 1) {
@@ -531,6 +565,7 @@ export function decodeSendHeartbeatRequest(data: Uint8Array): HdfsDataNodeHeartb
     else if (field.fieldNumber === 4) xceiverCount = root.readUInt32(field);
     else if (field.fieldNumber === 6) cacheCapacity = root.readUInt64(field);
     else if (field.fieldNumber === 7) cacheUsed = root.readUInt64(field);
+    else if (field.fieldNumber === 9) requestsBlockReportLease = root.readBool(field);
     else root.skipField(field);
   }
   if (registration === undefined || decodedRegistration === undefined) {
@@ -538,7 +573,7 @@ export function decodeSendHeartbeatRequest(data: Uint8Array): HdfsDataNodeHeartb
   }
   return {
     info: decodedRegistration.info, storageInfo: decodedRegistration.storageInfo, reports,
-    xceiverCount, xmitsInProgress, cacheCapacity, cacheUsed,
+    xceiverCount, xmitsInProgress, cacheCapacity, cacheUsed, requestsBlockReportLease,
   };
 }
 
@@ -607,13 +642,15 @@ export function encodeSendHeartbeatResponse(
   reconstructions: readonly HdfsDataNodeErasureCodingReconstruction[] = [],
   blockKeys?: HdfsExportedBlockKeys,
   cacheCommands: readonly HdfsDataNodeCacheCommand[] = [],
+  blockReportLeaseId?: bigint,
 ): Buffer {
   const haStatus = new ProtobufWriter().writeEnum(1, 0).writeUInt64(2, 0n);
   const response = new ProtobufWriter().writeMessage(2, haStatus);
+  if (blockReportLeaseId !== undefined) response.writeUInt64(5, blockReportLeaseId);
   if (register) {
     return response.writeMessage(1, new ProtobufWriter()
       .writeEnum(1, 5)
-      .writeMessage(6, Buffer.alloc(0))).toBuffer();
+      .writeMessage(7, Buffer.alloc(0))).toBuffer();
   }
   if (blockKeys !== undefined) {
     response.writeMessage(1, new ProtobufWriter().writeEnum(1, 4)
@@ -703,7 +740,7 @@ export function encodeCommitBlockSynchronizationRequest(
     .writeBool(5, request.deleteBlock);
   for (const target of request.targets) {
     message
-      .writeMessage(6, encodeDatanodeInfo(target.info))
+      .writeMessage(6, encodeDatanodeId(target.info))
       .writeString(7, target.storageUuid);
   }
   return message.toBuffer();

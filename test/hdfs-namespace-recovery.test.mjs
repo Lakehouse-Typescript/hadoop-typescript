@@ -181,7 +181,7 @@ it('concatenates block lists and enforces rename and snapshot boundaries', async
     await ns.createSnapshot('/data', 'before', user);
     await expect(ns.concat('/data/target', ['/data/one'], user)).rejects.toThrow(/snapshot/);
     await ns.deleteSnapshot('/data', 'before', user);
-    await expect(ns.concat('/data/target', ['/data/one', '/data/one'], user)).rejects.toThrow(/unique/);
+    await expect(ns.concat('/data/target', ['/data/one', '/data/one'], user)).rejects.toThrow(/are the same/);
     await ns.concat('/data/target', ['/data/one', '/data/two'], user);
     const target = (await ns.getEntryWithSymlinkResolution('/data/target', user)).entry;
     expect(target.length).toBe(2548n);
@@ -205,8 +205,8 @@ it('leaves files unchanged when concat sources cannot be combined', async () => 
     await ns.mkdirs('/other', dir, user);
     await makeFile(ns, '/other/file', [100]);
     for (const [sources, message] of [
-      [[], /source count/], [['/data/target'], /unique/], [['/other/file'], /target directory/],
-      [['/data/empty'], /empty/], [['/data/open'], /under construction/], [['/data/large'], /block size/],
+      [[], /source count/], [['/data/target'], /same with the target/], [['/other/file'], /not in the same directory/],
+      [['/data/empty'], /empty/], [['/data/open'], /underConstruction/], [['/data/large'], /block size/],
     ]) await expect(ns.concat('/data/target', sources, user)).rejects.toThrow(message);
     expect((await ns.getEntryWithSymlinkResolution('/data/target', user)).entry.length).toBe(500n);
     expect((await ns.getEntryWithSymlinkResolution('/data/large', user)).entry.length).toBe(100n);
@@ -271,7 +271,7 @@ it('validates block transitions while a file is being written or appended', asyn
     expect((await ns.complete(path, 'writer', wrong, user)).result).toBe(false);
     expect(await ns.abandonBlock(path, 'writer', wrong.blockId, wrong.generationStamp, user)).toBe(false);
     await expect(ns.complete(path, 'writer', { ...block, numBytes: 1025n }, user)).rejects.toThrow(/block group size/);
-    await expect(ns.updatePipeline(block, { ...block, generationStamp: block.generationStamp }, 'writer', user))
+    await expect(ns.updatePipeline(block, { ...block, generationStamp: block.generationStamp }, 'writer'))
       .rejects.toThrow(/Invalid HDFS pipeline update/);
     await ns.fsync(path, 'writer', 512n, user);
     await ns.complete(path, 'writer', { ...block, numBytes: 512n }, user);

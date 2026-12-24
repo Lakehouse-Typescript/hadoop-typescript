@@ -30,11 +30,11 @@ it('stops namespace operations when an edit segment cannot be opened', async () 
     const collision = join(root, 'edits_inprogress_0000000000000000001');
     await writeFile(collision, 'existing segment');
     await expect(namespace.mkdirs('/failed', directory, user)).rejects.toThrow(/Could not open HDFS edit log/);
-    await expect(namespace.get('/failed', user)).rejects.toThrow(/persistence is unavailable/);
+    await expect(namespace.getStatus('/failed', user, true)).rejects.toThrow(/persistence is unavailable/);
     await rm(collision);
     const restored = new HdfsNamespace(root);
     await restored.initialize();
-    expect(await restored.get('/failed', user)).toBeUndefined();
+    expect(await restored.getStatus('/failed', user, true)).toBeUndefined();
     expect(await restored.mkdirs('/recovered', directory, user)).toBe(true);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
@@ -49,12 +49,12 @@ it('rolls back a failed append and restores the last committed edit', async () =
     disk.failWrite = true;
     await expect(namespace.mkdirs('/failed', directory, user)).rejects.toThrow(/Could not append HDFS edit log/);
     expect(disk.close).toHaveBeenCalledOnce();
-    await expect(namespace.get('/committed', user)).rejects.toThrow(/persistence is unavailable/);
+    await expect(namespace.getStatus('/committed', user, true)).rejects.toThrow(/persistence is unavailable/);
     disk.failWrite = false;
     const restored = new HdfsNamespace(root);
     await restored.initialize();
-    expect((await restored.get('/committed', user)).directory).toBe(true);
-    expect(await restored.get('/failed', user)).toBeUndefined();
+    expect((await restored.getStatus('/committed', user, true)).directory).toBe(true);
+    expect(await restored.getStatus('/failed', user, true)).toBeUndefined();
   } finally {
     disk.failWrite = false;
     await rm(root, { recursive: true, force: true });

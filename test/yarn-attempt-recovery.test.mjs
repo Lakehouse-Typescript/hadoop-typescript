@@ -1,4 +1,5 @@
 import { isolateYarnConfiguration } from './helpers/yarn-test-configuration.mjs';
+import { connectWithNMToken } from './helpers/yarn-nm-client.mjs';
 import { userInfo } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { expect, it } from 'vitest';
@@ -7,7 +8,6 @@ import {
   YarnApplicationMasterClient, YarnClient, YarnFinalApplicationStatus,
   YarnNodeManagerServer, YarnResourceManagerServer,
 } from '../src/yarn/index.js';
-import { YarnContainerManagementClient } from '../src/yarn/client/container-management-client.js';
 import { getYarnAMRMTokenFromCredentials } from '../src/yarn/protocol/amrm-token.js';
 import { YarnApplicationAttemptState } from '../src/yarn/protocol/application-history-protocol.js';
 import { encodeYarnContainerLaunchContext } from '../src/yarn/protocol/container-management-protocol.js';
@@ -72,8 +72,7 @@ it.each([
     expect(allocation.allocatedContainers).toHaveLength(1);
     const worker = decodeContainer(allocation.allocatedContainers[0]);
     expect(worker.containerToken).toBeDefined();
-    containers = await YarnContainerManagementClient.connect({ host: '127.0.0.1', port: nm.getAddress().port,
-      configuration, userInfo: { effectiveUser: userInfo().username } });
+    containers = await connectWithNMToken(allocation.nmTokens[0], configuration);
     const launch = { containerToken: worker.containerToken,
       launchContext: encodeYarnContainerLaunchContext({ commands: ['worker'] }) };
     expect((await containers.startContainers([launch])).succeededRequests).toHaveLength(1);

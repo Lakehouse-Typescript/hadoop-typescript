@@ -41,8 +41,8 @@ it('restores compressed FSImages and replays later edits without a JSON checkpoi
 
     const restored = new HdfsNamespace(root, { configuration });
     await restored.initialize();
-    expect((await restored.get('/data/renamed', user)).owner).toBe('root');
-    expect((await restored.get('/data/.snapshot/before/file', user)).permission).toBe(0o644);
+    expect((await restored.getStatus('/data/renamed', user, true)).owner).toBe('root');
+    expect((await restored.getStatus('/data/.snapshot/before/file', user, true)).permission).toBe(0o644);
     expect(await restored.getLinkTarget('/data/.snapshot/before/link', user)).toBe('/data/file');
     expect((await restored.getAclStatus('/data/renamed', user)).entries.some(entry => entry.name === 'user03')).toBe(true);
     expect((await restored.getXAttrs('/data/renamed', undefined, user))[0].value.toString()).toBe('saved');
@@ -100,8 +100,8 @@ it('restores renamed and deleted snapshot inodes from an FSImage', async () => {
     const restored = new HdfsNamespace(root);
     await restored.initialize();
     expect(await restored.getSnapshotDiffReport('/data', 'before', 'after', user)).toEqual(expected);
-    expect((await restored.get('/data/.snapshot/before/changed', user)).permission).toBe(0o644);
-    expect((await restored.get('/data/.snapshot/after/changed', user)).permission).toBe(0o640);
+    expect((await restored.getStatus('/data/.snapshot/before/changed', user, true)).permission).toBe(0o644);
+    expect((await restored.getStatus('/data/.snapshot/after/changed', user, true)).permission).toBe(0o640);
     expect((await restored.getStoragePolicy('/data/.snapshot/before/changed', user)).name).toBe('ALL_SSD');
     expect((await restored.getStoragePolicy('/data/.snapshot/after/changed', user)).name).toBe('COLD');
     expect((await restored.getAclStatus('/data/.snapshot/before/changed', user)).entries.some(entry => entry.name === 'user03')).toBe(true);
@@ -109,8 +109,8 @@ it('restores renamed and deleted snapshot inodes from an FSImage', async () => {
     expect((await restored.getErasureCodingPolicy('/data/.snapshot/before/striped', user)).name).toBe('RS-3-2-1024k');
     expect((await restored.getErasureCodingPolicy('/data/.snapshot/after/striped', user)).name).toBe('RS-3-2-1024k');
     expect((await restored.getXAttrs('/data/.snapshot/after/changed', undefined, user))[0].value.toString()).toBe('updated');
-    expect((await restored.get('/data/.snapshot/before/deleted', user)).directory).toBe(false);
-    expect((await restored.get('/data/.snapshot/after/sub/moved', user)).directory).toBe(false);
-    expect((await restored.get('/data/renamed-sub/moved', user)).directory).toBe(false);
+    expect((await restored.getStatus('/data/.snapshot/before/deleted', user, true)).directory).toBe(false);
+    expect((await restored.getStatus('/data/.snapshot/after/sub/moved', user, true)).directory).toBe(false);
+    expect((await restored.getStatus('/data/renamed-sub/moved', user, true)).directory).toBe(false);
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 60_000);

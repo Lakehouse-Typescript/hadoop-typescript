@@ -8,6 +8,8 @@ export class HadoopUri {
   readonly path: string;
   readonly query: string | undefined;
   readonly fragment: string | undefined;
+  // "file:///x" has no authority, but keeps its slashes in string form, as in java.net.URI.
+  readonly #hasEmptyAuthority: boolean;
 
   constructor(
     scheme: string | undefined,
@@ -17,7 +19,8 @@ export class HadoopUri {
     fragment?: string,
   ) {
     this.scheme = scheme;
-    this.authority = authority;
+    this.authority = authority === '' ? undefined : authority;
+    this.#hasEmptyAuthority = authority === '';
     this.path = path;
     this.query = query;
     this.fragment = fragment;
@@ -31,6 +34,7 @@ export class HadoopUri {
     let value = '';
     if (this.scheme !== undefined) value += `${this.scheme}:`;
     if (this.authority !== undefined) value += `//${encodeAuthority(this.authority)}`;
+    else if (this.#hasEmptyAuthority) value += '//';
     value += encodeUriPath(this.path);
     if (this.query !== undefined) value += `?${encodeUriComponent(this.query)}`;
     if (this.fragment !== undefined) value += `#${encodeUriComponent(this.fragment)}`;
@@ -83,16 +87,18 @@ export class Path {
       throw new TypeError('Path must not be null');
     }
     if (pathOrParent instanceof Path) {
-      const source = pathOrParent.uri;
-      this.uri = new HadoopUri(source.scheme, source.authority, source.path, source.query, source.fragment);
+      this.uri = pathOrParent.uri;
     } else if (pathOrParent instanceof HadoopUri) {
-      this.uri = new HadoopUri(
-        pathOrParent.scheme,
-        pathOrParent.authority,
-        normalizePath(pathOrParent.scheme, pathOrParent.path),
-        pathOrParent.query,
-        pathOrParent.fragment,
-      );
+      const normalizedPath = normalizePath(pathOrParent.scheme, pathOrParent.path);
+      this.uri = normalizedPath === pathOrParent.path
+        ? pathOrParent
+        : new HadoopUri(
+          pathOrParent.scheme,
+          pathOrParent.authority,
+          normalizedPath,
+          pathOrParent.query,
+          pathOrParent.fragment,
+        );
     } else if (pathOrParent instanceof URL) {
       this.uri = uriFromUrl(pathOrParent);
     } else {
@@ -222,9 +228,11 @@ export class Path {
   }
 
   compareTo(other: Path): number {
-    const left = this.toString();
-    const right = other.toString();
-    return left < right ? -1 : left > right ? 1 : 0;
+    return compareComponents(this.uri.scheme?.toLowerCase(), other.uri.scheme?.toLowerCase())
+      || compareComponents(this.uri.authority, other.uri.authority)
+      || compareComponents(this.uri.path, other.uri.path)
+      || compareComponents(this.uri.query, other.uri.query)
+      || compareComponents(this.uri.fragment, other.uri.fragment);
   }
 
   toString(): string {
@@ -262,7 +270,6 @@ export class Path {
       const nextSlash = pathString.indexOf('/', start + 2);
       const authorityEnd = nextSlash > 0 ? nextSlash : pathString.length;
       authority = pathString.slice(start + 2, authorityEnd);
-      if (authority.length === 0 && scheme === undefined) authority = undefined;
       start = authorityEnd;
     }
     return new HadoopUri(scheme, authority, normalizePath(scheme, pathString.slice(start)));
@@ -288,14 +295,7 @@ export class Path {
       && /^[A-Za-z]:/.test(normalizedPath)) {
       normalizedPath = `/${normalizedPath.replaceAll('\\', '/')}`;
     }
-    const normalizedAuthority = authority === null
-      ? (normalizedScheme !== undefined && normalizedPath.startsWith('/') ? '' : undefined)
-      : authority;
-    return new HadoopUri(
-      normalizedScheme,
-      normalizedAuthority,
-      normalizedPath,
-    );
+    return new HadoopUri(normalizedScheme, authority ?? undefined, normalizedPath);
   }
 }
 
@@ -306,9 +306,18 @@ function resolveChild(parent: HadoopUri, child: HadoopUri): HadoopUri {
   }
 
   let parentPath = parent.path;
-  if (parentPath !== '/' && parentPath.length > 0) parentPath += '/';
+  if (parentPath.length === 0 && parent.authority !== undefined) parentPath = '/';
+  else if (parentPath !== '/' && parentPath.length > 0) parentPath += '/';
   const path = child.path.startsWith('/') ? child.path : parentPath + child.path;
   return new HadoopUri(parent.scheme, parent.authority, normalizePath(parent.scheme, path), child.query, child.fragment);
+}
+
+/** Orders a missing URI component first, as java.net.URI does. */
+function compareComponents(left: string | undefined, right: string | undefined): number {
+  if (left === right) return 0;
+  if (left === undefined) return -1;
+  if (right === undefined) return 1;
+  return left < right ? -1 : 1;
 }
 
 function normalizePath(scheme: string | undefined, input: string): string {
@@ -366,7 +375,6 @@ function parseUriString(value: string): HadoopUri {
     const nextSlash = withoutQuery.indexOf('/', start + 2);
     const authorityEnd = nextSlash > 0 ? nextSlash : withoutQuery.length;
     authority = decodeUriComponent(withoutQuery.slice(start + 2, authorityEnd));
-    if (authority.length === 0 && scheme === undefined) authority = undefined;
     start = authorityEnd;
   }
   const path = decodeUriComponent(withoutQuery.slice(start));

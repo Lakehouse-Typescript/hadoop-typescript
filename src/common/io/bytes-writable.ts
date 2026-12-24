@@ -1,6 +1,6 @@
 import { IOException } from './errors.js';
 import type { DataInput, DataOutput } from './data.js';
-import { WritableUtils } from './writable-utils.js';
+import { encodeUtf8, WritableUtils } from './writable-utils.js';
 import type { WritableComparable } from './writable.js';
 
 export class BytesWritable implements WritableComparable<BytesWritable> {
@@ -80,7 +80,7 @@ export class BytesWritable implements WritableComparable<BytesWritable> {
   }
 
   toString(): string {
-    return this.#bytes.subarray(0, this.#length).toString('hex');
+    return this.#bytes.toString('hex', 0, this.#length).replace(/..(?=.)/g, '$& ');
   }
 
   static read(input: DataInput): BytesWritable {
@@ -94,7 +94,7 @@ export class Text implements WritableComparable<Text> {
   #bytes: Buffer;
 
   constructor(value: string | Uint8Array = '') {
-    this.#bytes = typeof value === 'string' ? Buffer.from(value, 'utf8') : Buffer.from(value);
+    this.#bytes = typeof value === 'string' ? Text.encode(value) : Buffer.from(value);
   }
 
   getBytes(): Buffer {
@@ -108,7 +108,7 @@ export class Text implements WritableComparable<Text> {
   set(value: string | Uint8Array, offset = 0, length?: number): void {
     if (typeof value === 'string') {
       if (offset !== 0 || length !== undefined) throw new RangeError('String values do not accept byte offsets');
-      this.#bytes = Buffer.from(value, 'utf8');
+      this.#bytes = Text.encode(value);
       return;
     }
     const count = length ?? value.byteLength - offset;
@@ -157,7 +157,7 @@ export class Text implements WritableComparable<Text> {
   }
 
   static encode(value: string): Buffer {
-    return Buffer.from(value, 'utf8');
+    return encodeUtf8(value);
   }
 
   static decode(value: Uint8Array, offset = 0, length = value.byteLength - offset): string {
@@ -169,6 +169,17 @@ export class Text implements WritableComparable<Text> {
     const value = new Text();
     value.readFields(input);
     return value;
+  }
+
+  /** Writes a string as a variable-length byte count and UTF-8. WritableUtils.writeString uses another format. */
+  static writeString(output: DataOutput, value: string): number {
+    const text = new Text(value);
+    text.write(output);
+    return text.getLength();
+  }
+
+  static readString(input: DataInput, maxLength?: number): string {
+    return maxLength === undefined ? Text.read(input).toString() : WritableUtils.readStringSafely(input, maxLength);
   }
 }
 

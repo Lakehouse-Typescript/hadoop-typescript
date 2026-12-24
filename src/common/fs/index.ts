@@ -25,7 +25,7 @@ export {
   type FileSystemStatisticsSnapshot,
 } from './file-system-statistics.js';
 export type { FileBlockLocation } from './file-block-location.js';
-export { GlobPattern, unescapeGlobPattern } from './glob-pattern.js';
+export { expandGlobPattern, GlobPattern, unescapeGlobPattern } from './glob-pattern.js';
 export { FsAction, FsPermission, isFsAction } from './fs-permission.js';
 export {
   defaultXAttrSetFlags,
