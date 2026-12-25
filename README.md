@@ -7,7 +7,7 @@ A TypeScript implementation of Hadoop Common, HDFS, YARN, and MapReduce
 foundations. Apache Hadoop documentation and Java source guide behavior and
 compatibility.
 
-[Quick start](#quick-start) · [Guides](docs/index.md) · [Development](#development) · [License](LICENSE)
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/hadoop-typescript/blob/main/FEATURES.md) · [Guides](docs/index.md) · [Development](#development) · [License](LICENSE)
 
 ## Read a local file from TypeScript
 

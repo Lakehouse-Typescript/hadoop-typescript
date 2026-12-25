@@ -1,0 +1,18 @@
+# Hadoop features
+
+## Access filesystems
+
+- Use a common path and filesystem API to work with local files and HDFS.
+- Configure router mounts, centralized caching and HDFS RPC retries.
+
+## Submit distributed work
+
+- Run MapReduce jobs on YARN and inspect applications through the ResourceManager REST API.
+- Submit work from TypeScript or the command line.
+
+## Connect to Hadoop services
+
+- Configure Hadoop clients from cluster settings.
+- Use Kerberos and delegation tokens for authenticated access to services.
+
+[Read a local file from TypeScript](README.md#read-a-local-file-from-typescript) · [Quick start](README.md#quick-start) · [Hadoop guide](docs/guide.md)
