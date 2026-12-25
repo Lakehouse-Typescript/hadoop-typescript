@@ -1,5 +1,5 @@
 import { constants as bufferConstants } from 'node:buffer';
-import { randomUUID, type Cipheriv } from 'node:crypto';
+import { randomUUID, type createCipheriv } from 'node:crypto';
 import { userInfo as getSystemUserInfo } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { HdfsConfiguration } from '../../common/config/index.js';
@@ -1429,7 +1429,7 @@ export class HdfsNameNodeClient {
 
   private async createFileCipher(
     path: Path, offset: bigint, options: RpcCallOptions, suppliedInfo?: HdfsFileEncryptionInfo,
-  ): Promise<Cipheriv> {
+  ): Promise<ReturnType<typeof createCipheriv>> {
     const info = suppliedInfo ?? (await this.getBlockLocations(path, 0n, 0n, options))?.fileEncryptionInfo;
     if (info === undefined) throw new IOException(`NameNode returned no encryption metadata for ${path}`);
     const key = await this.getDataEncryptionKey(info, options);
@@ -1767,7 +1767,7 @@ export class HdfsNameNodeClient {
     const fileStatus = created === undefined
       ? await this.getFileInfo(sourcePath, options.rpcCall) : toFileStatus(created);
     if (fileStatus === undefined) throw new IOException(`NameNode returned no status for the created file ${sourcePath}`);
-    let cipher: Cipheriv | undefined;
+    let cipher: ReturnType<typeof createCipheriv> | undefined;
     try {
       if (!isRawHdfsPath(sourcePath) && fileStatus.isEncrypted()) {
         cipher = await this.createFileCipher(sourcePath, 0n, options.rpcCall ?? {}, created?.fileEncryptionInfo);
@@ -1805,7 +1805,7 @@ export class HdfsNameNodeClient {
     }
     const result = await this.append(sourcePath, { rpcCall: rpcOptions, newBlock });
     let fileStatus = result.fileStatus;
-    let cipher: Cipheriv | undefined;
+    let cipher: ReturnType<typeof createCipheriv> | undefined;
     try {
       fileStatus ??= await this.getFileInfo(sourcePath, rpcOptions);
       if (fileStatus === undefined || fileStatus.isDirectory()) {

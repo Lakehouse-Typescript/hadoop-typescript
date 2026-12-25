@@ -1,4 +1,4 @@
-import type { Cipheriv } from 'node:crypto';
+import type { createCipheriv } from 'node:crypto';
 import type { FSDataOutputBackend } from '../../common/fs/streams.js';
 import { IOException } from '../../common/io/index.js';
 import type { HdfsSyncFlag } from '../protocol/sync-flag.js';
@@ -8,12 +8,12 @@ import type { HdfsStripedOutputStream } from './hdfs-striped-output-stream.js';
 /** Encrypts file bytes before they enter the HDFS write pipeline. */
 export class HdfsEncryptedOutputStream implements FSDataOutputBackend {
   readonly #output: HdfsOutputStream | HdfsStripedOutputStream;
-  readonly #cipher: Cipheriv;
+  readonly #cipher: ReturnType<typeof createCipheriv>;
   #tail: Promise<void> = Promise.resolve();
   #closing: Promise<void> | undefined;
   #failure: Error | undefined;
 
-  constructor(output: HdfsOutputStream | HdfsStripedOutputStream, cipher: Cipheriv) {
+  constructor(output: HdfsOutputStream | HdfsStripedOutputStream, cipher: ReturnType<typeof createCipheriv>) {
     this.#output = output;
     this.#cipher = cipher;
   }

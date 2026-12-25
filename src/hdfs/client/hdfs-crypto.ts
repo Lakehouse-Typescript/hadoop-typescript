@@ -1,4 +1,4 @@
-import { createCipheriv, type Cipheriv } from 'node:crypto';
+import { createCipheriv } from 'node:crypto';
 import type { Configuration } from '../../common/config/configuration.js';
 import { IOException } from '../../common/io/index.js';
 import { decodeHdfsBase64, encodeHdfsKmsName, requestHdfsKmsJson } from '../kms-client.js';
@@ -32,7 +32,7 @@ export async function decryptHdfsDataEncryptionKey(
   return key;
 }
 
-export function createHdfsCtrCipher(info: HdfsFileEncryptionInfo, key: Buffer, offset: bigint): Cipheriv {
+export function createHdfsCtrCipher(info: HdfsFileEncryptionInfo, key: Buffer, offset: bigint): ReturnType<typeof createCipheriv> {
   validateHdfsCipher(info);
   if (offset < 0n) throw new RangeError(`Invalid HDFS cipher offset: ${offset}`);
   if (!(info.cipherSuite === 2 ? [16, 24, 32] : [16]).includes(key.byteLength)) {
