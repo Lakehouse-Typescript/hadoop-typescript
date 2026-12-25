@@ -210,13 +210,10 @@ export class ZStandardCodec extends AbstractCompressionCodec {
   }
 
   decompressBuffer(data: Uint8Array): Buffer {
-    const output = data.byteLength === 0
-      ? Buffer.alloc(0)
-      : decompressMembers(data, (member) => zstdDecompressSync(member, { info: true }));
     const scanner = new ZstdFrameScanner();
     scanner.push(data);
     scanner.finish();
-    return output;
+    return decompressMembers(data, (member) => zstdDecompressSync(member, { info: true }));
   }
 
   private getZstdOptions(): ZstdOptions {
@@ -391,15 +388,14 @@ class MemberDecompressorTransform extends Transform {
 
   override _flush(callback: TransformCallback): void {
     this.#callback = callback;
-    this.#onMemberEnd = () => {
-      try {
-        this.#scanner?.finish();
-        this.settle();
-      } catch (error) {
-        this.settle(asError(error));
-      }
-    };
-    // Empty input still opens a member, which then reports that its header is missing.
+    // Validate before native zstd reports a version-dependent EOF error.
+    try {
+      this.#scanner?.finish();
+    } catch (error) {
+      this.settle(asError(error));
+      return;
+    }
+    this.#onMemberEnd = () => this.settle();
     this.openMember().end();
   }
 

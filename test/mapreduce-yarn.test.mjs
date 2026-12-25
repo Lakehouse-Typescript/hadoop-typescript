@@ -33,6 +33,7 @@ it('runs map-only and shuffled jobs through a YARN application master', async ()
   let nm;
   const launches = [];
   const masters = [];
+  const masterCompletions = [];
   let failedAttempt = false;
   try {
     await rmServer.listen();
@@ -65,6 +66,7 @@ it('runs map-only and shuffled jobs through a YARN application master', async ()
             await runYarnMapReduceTask(manifest, dir, task[0], Number(task[1]), Number(task[2]), Number(task[3]));
             return { exitStatus: 0 };
           }).catch(error => ({ exitStatus: 1, diagnostics: error.stack ?? String(error) }));
+          if (args[1] === 'master') masterCompletions.push(completion);
           return { completion, async stop() { controller.abort(); await completion; } };
         },
       },
@@ -89,6 +91,9 @@ it('runs map-only and shuffled jobs through a YARN application master', async ()
         stagingDirectory: pathToFileURL(join(root, 'staging')).href, keepStagingFiles: true, pollIntervalMs: 100 });
       const report = await handle.waitForCompletion();
       expect(report.finalStatus, report.diagnostics).toBe(YarnFinalApplicationStatus.SUCCEEDED);
+      // The resource manager reports success before the master finishes marker cleanup.
+      // Wait for that cleanup before simulating a new publication in the same directory.
+      await Promise.all(masterCompletions);
       const files = await readdir(output);
       expect(files).toContain('_SUCCESS');
       const parts = await Promise.all(files.filter(name => name.startsWith('part-')).map(name => readFile(join(output, name), 'utf8')));
