@@ -9,6 +9,24 @@ compatibility.
 
 [Quick start](#quick-start) · [Guides](docs/index.md) · [Development](#development) · [License](LICENSE)
 
+## Read a local file from TypeScript
+
+Start with `hadoop-typescript/common/fs` for paths and filesystems. Use
+`hadoop-typescript/hdfs` for `HdfsNameNodeClient` and its injectable
+`HdfsNameNodeTransport`. A custom filesystem can implement `FileSystem` and
+register its `FileSystemFactory` using `FileSystem.register(scheme, factory)`.
+
+```ts
+import { Path, RawLocalFileSystem } from 'hadoop-typescript/common/fs';
+
+const fs = new RawLocalFileSystem();
+try {
+  console.log((await fs.getFileStatus(new Path('package.json'))).getLen());
+} finally {
+  await fs.close();
+}
+```
+
 ## Quick start
 
 Use Node.js 22.15 or newer in a new project directory. List a local file
