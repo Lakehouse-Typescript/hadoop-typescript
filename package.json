@@ -1,12 +1,20 @@
 {
   "name": "hadoop-typescript",
   "version": "0.1.0",
-  "description": "Apache Hadoop implemented in TypeScript.",
+  "description": "Access Hadoop filesystems and build MapReduce jobs in TypeScript with HDFS and YARN APIs.",
+  "keywords": [
+    "hadoop",
+    "hdfs",
+    "mapreduce",
+    "typescript",
+    "apache-hadoop",
+    "yarn"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/hadoop-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/hadoop-typescript#readme",
+  "homepage": "https://github.com/Lakehouse-Typescript/hadoop-typescript",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/hadoop-typescript/issues"
   },
@@ -25,6 +33,7 @@
   },
   "files": [
     "dist",
+    "!dist/**/*.map",
     "native",
     "scripts/build-gssapi.mjs",
     "scripts/build-cache-lock.mjs",
@@ -84,7 +93,8 @@
   "scripts": {
     "lint": "npm run lint:errors",
     "lint:errors": "node scripts/check-error-contracts.mjs",
-    "build": "tsc -p tsconfig.json && node scripts/copy-resources.mjs",
+    "build": "tsc -p tsconfig.json",
+    "postbuild": "node scripts/copy-resources.mjs",
     "build:gssapi": "node scripts/build-gssapi.mjs",
     "build:cache-lock": "node scripts/build-cache-lock.mjs",
     "test": "npm run build && vitest run",
@@ -93,7 +103,7 @@
     "check:package": "node scripts/check-package.mjs",
     "coverage": "vitest run --coverage",
     "coverage:check": "vitest run --coverage --coverage.thresholds.lines=99",
-    "prepack": "npm run build"
+    "prepack": "npm run build -- --sourceMap false --inlineSources false"
   },
   "dependencies": {
     "avsc": ">=5.7.9",

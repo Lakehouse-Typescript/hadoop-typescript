@@ -1,5 +1,8 @@
 # hadoop-typescript
 
+Node.js 22.15+ · [`npm install hadoop-typescript`][lh-pkg] ·
+[Ecosystem][lh-hub]
+
 A TypeScript implementation of Hadoop Common, HDFS, YARN, and MapReduce
 foundations. Apache Hadoop documentation and Java source guide behavior and
 compatibility.
@@ -8,12 +11,17 @@ compatibility.
 
 ## Quick start
 
-Use Node.js 22.15 or newer from a checkout:
+Use Node.js 22.15 or newer in a new project directory. List a local file
+with the Hadoop filesystem CLI.
 
 ```sh
-npm install
-npm run build
+npm init -y
+npm install hadoop-typescript
+npx hadoop-fs -ls package.json
 ```
+
+The output shows the permissions, size, and path of `package.json`.
+This example uses the local filesystem and runs without a cluster.
 
 See the [command-line examples](docs/guide.md#submit-from-the-command-line) to
 submit HDFS and YARN jobs.
@@ -45,3 +53,6 @@ HDFS interoperability checks are described in the [development guide](docs/guide
 
 Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE), and
 [third-party notices](THIRD_PARTY_NOTICES.md).
+
+[lh-pkg]: https://www.npmjs.com/package/hadoop-typescript
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
