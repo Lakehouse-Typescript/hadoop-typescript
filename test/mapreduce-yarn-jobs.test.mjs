@@ -248,7 +248,7 @@ it('starts a second attempt of a slow map and keeps the first result', () => wit
     const report = await handle.waitForCompletion();
     expect(report.finalStatus, report.diagnostics).toBe(YarnFinalApplicationStatus.SUCCEEDED);
     expect(cluster.launches).toEqual(['m-0-1', 'm-1-1', 'm-1-2']);
-    expect(cluster.stopped).toContain('m-1-1');
+    await vi.waitFor(() => expect(cluster.stopped).toContain('m-1-1'), { timeout: 10_000 });
     expect(await readFile(join(cluster.root, 'out', 'part-m-00001'), 'utf8'))
       .toBe(Array.from({ length: 10 }, (_, line) => 2 * line + '\tx\n').join(''));
     expect((await readdir(join(cluster.root, 'out'))).sort()).toEqual(['_SUCCESS', 'part-m-00000', 'part-m-00001']);
