@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { globalOptions, printVersion } from '../cli-version.js';
 import { CacheAdmin } from './cache-admin.js';
 
 process.stdout.on('error', (error: NodeJS.ErrnoException) => {
@@ -6,4 +7,8 @@ process.stdout.on('error', (error: NodeJS.ErrnoException) => {
   throw error;
 });
 
-process.exitCode = await new CacheAdmin().run(process.argv.slice(2));
+const args = process.argv.slice(2);
+if (!printVersion(args)) process.exitCode = await new CacheAdmin().run(args);
+if (args.length === 1 && (args[0] === '--help' || args[0] === '-h' || args[0] === '-help')) {
+  process.stdout.write(globalOptions);
+}

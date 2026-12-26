@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { globalOptions, printVersion } from '../cli-version.js';
 import { HdfsConfiguration } from '../common/config/index.js';
 import { FileSystem } from '../common/fs/file-system.js';
 import { resolveHdfsNameNodeConnection } from '../hdfs/client/hdfs-file-system.js';
@@ -9,10 +10,11 @@ import { parseGenericOptions } from './fs-shell.js';
 const usage = 'Usage: hadoop-sps [-fs hdfs://namenode] [-conf file] [-Dkey=value]';
 
 async function main(args: readonly string[]): Promise<void> {
+  if (printVersion(args)) return;
   const configuration = new HdfsConfiguration();
   const remaining = parseGenericOptions(args, configuration);
   if (remaining.length === 1 && isHelpOption(remaining[0])) {
-    process.stdout.write(usage + '\n');
+    process.stdout.write(usage + '\n' + globalOptions);
     return;
   }
   if (remaining.length !== 0) throw new Error(usage);

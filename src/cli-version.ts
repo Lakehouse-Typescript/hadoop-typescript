@@ -1,0 +1,10 @@
+import { createRequire } from 'node:module';
+
+export function printVersion(args: readonly string[]): boolean {
+  if (args.length !== 1 || args[0] !== '--version') return false;
+  const { version } = createRequire(import.meta.url)('../package.json') as { version: string };
+  console.log(version);
+  return true;
+}
+
+export const globalOptions = '\n  -h, --help  Show this help\n  --version   Print the package version\n';

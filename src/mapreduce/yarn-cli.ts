@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { globalOptions, printVersion } from '../cli-version.js';
 import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { once } from 'node:events';
@@ -28,9 +29,10 @@ import { runYarnMapReduceTask } from './yarn-task-runtime.js';
 const usage = 'Usage: hadoop-mapreduce submit <module> [--wait] | status <application-id> | kill <application-id> | history <path>';
 
 export async function runYarnMapReduceCli(args: readonly string[]): Promise<void> {
+  if (printVersion(args)) return;
   const [mode, directoryValue, kind, indexValue, attemptValue, applicationAttemptValue] = args;
   if (args.length === 1 && (mode === '-help' || mode === '--help' || mode === '-h')) {
-    process.stdout.write(usage + '\n');
+    process.stdout.write(usage + '\n' + globalOptions);
     return;
   }
   if (mode === 'submit' && directoryValue !== undefined && (args.length === 2 || (args.length === 3 && kind === '--wait'))) {
