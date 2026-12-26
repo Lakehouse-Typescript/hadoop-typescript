@@ -14,7 +14,7 @@ export const TEXT_INPUT_FORMAT_RECORD_DELIMITER = 'textinputformat.record.delimi
 
 const defaultMaximumLineLength = 0x7fff_ffff;
 const inputBufferSize = 64 * 1024;
-const lineBufferChunkSize = 8 * 1024;
+const emptyBuffer = Buffer.alloc(0);
 const utf8ByteOrderMark = Buffer.from([0xef, 0xbb, 0xbf]);
 
 export interface LineRecordReaderOptions {
@@ -25,7 +25,6 @@ export interface LineRecordReaderOptions {
 interface ReadLineResult {
   readonly bytes: Buffer;
   readonly bytesConsumed: bigint;
-  readonly delimiterLength?: number;
 }
 
 /** Reads Hadoop TextInputFormat records from a single file split. */
@@ -42,7 +41,6 @@ export class LineRecordReader {
   #recordDelimiter: Buffer | undefined;
   #delimiterPrefix: number[] | undefined;
   #compressed = false;
-  #needsAdditionalRecord = false;
   #initialized = false;
   #closed = false;
   #finished = false;
@@ -111,46 +109,28 @@ export class LineRecordReader {
 
     const source = this.#source!;
     const initialKey = source.getPosition();
-    this.#key = new LongWritable(initialKey);
-    this.#value ??= new Text();
-
-    let line: ReadLineResult = { bytes: Buffer.alloc(0), bytesConsumed: 0n };
-    let valueBytes: Buffer = Buffer.alloc(0);
-    let newSize = 0n;
-
     while (this.canReadRecord()) {
-      const lineStart = source.getPosition();
-      const extraRecord = !this.#compressed
-        && lineStart >= this.#splitEnd
-        && this.#needsAdditionalRecord;
-      const captureLimit = getCaptureLimit(this.#maxLineLength, lineStart === 0n);
-      line = await this.readLine(captureLimit);
-      valueBytes = line.bytes;
-      newSize = line.bytesConsumed;
-
-      if (lineStart === 0n && valueBytes.byteLength >= 3
-        && valueBytes.subarray(0, 3).equals(utf8ByteOrderMark)) {
-        valueBytes = valueBytes.subarray(3);
-        newSize = newSize >= 3n ? newSize - 3n : 0n;
+      const firstLine = source.getPosition() === 0n;
+      const captureLimit = getCaptureLimit(this.#maxLineLength, firstLine);
+      let { bytes, bytesConsumed } = await this.readLine(captureLimit);
+      if (firstLine && bytes.subarray(0, 3).equals(utf8ByteOrderMark)) {
+        bytes = bytes.subarray(3);
+        bytesConsumed -= 3n;
       }
 
-      if (extraRecord) this.#needsAdditionalRecord = false;
-      if (newSize === 0n || newSize < BigInt(this.#maxLineLength)) break;
-      // An over-long record is skipped even when it is the last one in this split.
-      const position = source.getPosition();
-      if (this.#recordDelimiter !== undefined && (position === this.#splitEnd
-        || position - BigInt(line.delimiterLength ?? 0) < this.#splitEnd)) newSize = 0n;
+      if (bytesConsumed === 0n) break;
+      if (bytesConsumed >= BigInt(this.#maxLineLength)) continue;
+
+      this.#key = new LongWritable(initialKey);
+      this.#value ??= new Text();
+      this.#value.set(bytes);
+      return true;
     }
 
-    if (newSize === 0n) {
-      this.#key = null;
-      this.#value = null;
-      this.#finished = true;
-      return false;
-    }
-
-    this.#value.set(valueBytes);
-    return true;
+    this.#key = null;
+    this.#value = null;
+    this.#finished = true;
+    return false;
   }
 
   getCurrentKey(): LongWritable | null {
@@ -209,7 +189,7 @@ export class LineRecordReader {
     this.#source = new ByteSource(readInputChunks(stream)[Symbol.asyncIterator](), start);
     const source = this.#source;
     do {
-      const line = await this.readDelimitedLine(0, delimiter, this.#delimiterPrefix!);
+      const line = await this.readLine(0);
       if (line.bytesConsumed === 0n) break;
     } while (source.getPosition() < this.#splitStart);
   }
@@ -218,76 +198,69 @@ export class LineRecordReader {
     if (this.#compressed) return true;
     const position = this.#source!.getPosition();
     if (this.#recordDelimiter !== undefined) return position < this.#splitEnd;
-    return position <= this.#splitEnd || this.#needsAdditionalRecord;
+    // The next split skips its first line, even when it starts at a line boundary.
+    return position <= this.#splitEnd;
   }
 
   private async readLine(maximumCapturedBytes: number): Promise<ReadLineResult> {
-    return this.#recordDelimiter === undefined
-      ? this.readDefaultLine(maximumCapturedBytes)
-      : this.readDelimitedLine(maximumCapturedBytes, this.#recordDelimiter, this.#delimiterPrefix!);
-  }
-
-  private async readDefaultLine(maximumCapturedBytes: number): Promise<ReadLineResult> {
     const source = this.#source!;
-    const value = new LineBuffer(maximumCapturedBytes);
-    let bytesConsumed = 0n;
+    const start = source.getPosition();
+    const delimiter = this.#recordDelimiter;
+    const chunks: Buffer[] = [];
+    let captured = 0;
+    let matched = 0;
+    let delimiterLength = 0;
 
     while (true) {
-      const byte = await source.readByte();
-      if (byte < 0) return { bytes: value.toBuffer(), bytesConsumed };
-      bytesConsumed += 1n;
-
-      if (byte === 0x0a) return { bytes: value.toBuffer(), bytesConsumed };
-      if (byte === 0x0d) {
-        const atSplitBoundary = !this.#compressed && source.getPosition() === this.#splitEnd;
-        const nextByte = await source.readByte();
-        if (nextByte === 0x0a) {
-          bytesConsumed += 1n;
-        } else if (nextByte >= 0) {
-          if (atSplitBoundary) this.#needsAdditionalRecord = true;
-          source.unreadByte(nextByte);
-        }
-        return { bytes: value.toBuffer(), bytesConsumed };
-      }
-
-      value.append(byte);
-    }
-  }
-
-  private async readDelimitedLine(
-    maximumCapturedBytes: number,
-    delimiter: Buffer,
-    prefixTable: readonly number[],
-  ): Promise<ReadLineResult> {
-    const source = this.#source!;
-    const value = new LineBuffer(maximumCapturedBytes);
-    let matchedBytes = 0;
-    let bytesConsumed = 0n;
-
-    while (true) {
-      const byte = await source.readByte();
-      if (byte < 0) {
-        for (let index = 0; index < matchedBytes; index += 1) value.append(delimiter[index]!);
-        return { bytes: value.toBuffer(), bytesConsumed };
-      }
-      bytesConsumed += 1n;
-
-      while (matchedBytes > 0 && byte !== delimiter[matchedBytes]) {
-        const fallbackLength = prefixTable[matchedBytes - 1]!;
-        const releasedLength = matchedBytes - fallbackLength;
-        for (let index = 0; index < releasedLength; index += 1) value.append(delimiter[index]!);
-        matchedBytes = fallbackLength;
-      }
-
-      if (byte === delimiter[matchedBytes]) {
-        matchedBytes += 1;
-        if (matchedBytes === delimiter.byteLength) {
-          return { bytes: value.toBuffer(), bytesConsumed, delimiterLength: matchedBytes };
+      const chunk = source.current() ?? await source.refill();
+      if (chunk === undefined) break;
+      let end = 0;
+      if (delimiter === undefined) {
+        while (end < chunk.length && chunk[end] !== 0x0a && chunk[end] !== 0x0d) end++;
+        if (end < chunk.length) {
+          end++;
+          delimiterLength = 1;
         }
       } else {
-        value.append(byte);
+        // Carry a partial match across buffers, including self-overlapping delimiters.
+        while (end < chunk.length) {
+          const byte = chunk[end++]!;
+          while (matched > 0 && byte !== delimiter[matched]) {
+            matched = this.#delimiterPrefix![matched - 1]!;
+          }
+          if (byte === delimiter[matched]) matched++;
+          if (matched === delimiter.length) {
+            delimiterLength = matched;
+            break;
+          }
+        }
       }
+
+      source.advance(end);
+      if (captured < maximumCapturedBytes) {
+        const length = Math.min(end, maximumCapturedBytes - captured);
+        chunks.push(chunk.subarray(0, length));
+        captured += length;
+      }
+      if (delimiterLength === 0) continue;
+
+      if (delimiter === undefined && chunk[end - 1] === 0x0d) {
+        const next = source.current() ?? await source.refill();
+        if (next?.[0] === 0x0a) {
+          source.advance(1);
+          delimiterLength++;
+        }
+      }
+      break;
     }
+
+    // Only a complete delimiter is excluded. A partial match at EOF is data.
+    const bytesConsumed = source.getPosition() - start;
+    const length = Math.min(captured, Number(bytesConsumed - BigInt(delimiterLength)));
+    const bytes = length === 0 ? emptyBuffer
+      : chunks.length === 1 ? chunks[0]!.subarray(0, length)
+      : Buffer.concat(chunks, length);
+    return { bytes, bytesConsumed };
   }
 
   private ensureInitialized(): void {
@@ -300,9 +273,7 @@ export class LineRecordReader {
 class ByteSource {
   readonly #iterator: AsyncIterator<Uint8Array>;
   #position: bigint;
-  #buffer: Uint8Array = new Uint8Array();
-  #bufferIndex = 0;
-  #pendingByte: number | undefined;
+  #buffer: Buffer = emptyBuffer;
   #finished = false;
 
   constructor(iterator: AsyncIterator<Uint8Array>, start: bigint) {
@@ -314,79 +285,31 @@ class ByteSource {
     return this.#position;
   }
 
-  async readByte(): Promise<number> {
-    if (this.#pendingByte !== undefined) {
-      const byte = this.#pendingByte;
-      this.#pendingByte = undefined;
-      this.#position += 1n;
-      return byte;
-    }
-    if (this.#finished) return -1;
+  current(): Buffer | undefined {
+    return this.#buffer.length === 0 ? undefined : this.#buffer;
+  }
 
-    while (this.#bufferIndex >= this.#buffer.byteLength) {
+  async refill(): Promise<Buffer | undefined> {
+    while (!this.#finished) {
       const next = await this.#iterator.next();
       if (next.done) {
         this.#finished = true;
-        return -1;
+        break;
       }
-      this.#buffer = next.value;
-      this.#bufferIndex = 0;
-      if (this.#buffer.byteLength === 0) continue;
+      if (next.value.byteLength === 0) continue;
+      this.#buffer = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value);
+      return this.#buffer;
     }
-
-    const byte = this.#buffer[this.#bufferIndex]!;
-    this.#bufferIndex += 1;
-    this.#position += 1n;
-    return byte;
+    return undefined;
   }
 
-  unreadByte(byte: number): void {
-    if (this.#pendingByte !== undefined || byte < 0 || this.#position === 0n) {
-      throw new HadoopIOException('Unable to return a byte to the input stream');
-    }
-    this.#pendingByte = byte;
-    this.#position -= 1n;
+  advance(length: number): void {
+    this.#buffer = this.#buffer.subarray(length);
+    this.#position += BigInt(length);
   }
 
   async close(): Promise<void> {
     await this.#iterator.return?.();
-  }
-}
-
-class LineBuffer {
-  readonly #limit: number;
-  readonly #chunks: Buffer[] = [];
-  #buffer: Buffer | undefined;
-  #bufferLength = 0;
-  #length = 0;
-
-  constructor(limit: number) {
-    this.#limit = Math.max(0, limit);
-  }
-
-  append(byte: number): void {
-    if (this.#length >= this.#limit) return;
-    if (this.#buffer === undefined || this.#bufferLength === this.#buffer.byteLength) {
-      if (this.#buffer !== undefined) this.#chunks.push(this.#buffer);
-      const remaining = this.#limit - this.#length;
-      this.#buffer = Buffer.allocUnsafe(Math.min(lineBufferChunkSize, remaining));
-      this.#bufferLength = 0;
-    }
-    this.#buffer[this.#bufferLength] = byte;
-    this.#bufferLength += 1;
-    this.#length += 1;
-  }
-
-  toBuffer(): Buffer {
-    if (this.#chunks.length === 0) {
-      return this.#buffer === undefined
-        ? Buffer.alloc(0)
-        : this.#buffer.subarray(0, this.#bufferLength);
-    }
-    const chunks = this.#buffer === undefined
-      ? this.#chunks
-      : [...this.#chunks, this.#buffer.subarray(0, this.#bufferLength)];
-    return Buffer.concat(chunks, this.#length);
   }
 }
 
@@ -395,7 +318,8 @@ async function* readInputChunks(input: FSDataInputStream): AsyncGenerator<Buffer
     const buffer = Buffer.allocUnsafe(inputBufferSize);
     const bytesRead = await input.read(buffer, 0, buffer.byteLength);
     if (bytesRead < 0) return;
-    yield Buffer.from(buffer.subarray(0, bytesRead));
+    // A record spanning many short reads must not retain a full buffer per read.
+    yield bytesRead === buffer.length ? buffer : Buffer.from(buffer.subarray(0, bytesRead));
   }
 }
 

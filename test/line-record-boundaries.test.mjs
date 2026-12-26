@@ -147,3 +147,45 @@ it('skips an over-long last record with a custom delimiter', async () => {
     expect((await readSplit(fs, path, split, 5, options)).map(([, value]) => value)).toEqual(['fine']);
   } finally { await fs.close(); await rm(root, { recursive: true, force: true }); }
 });
+
+it.each(['\n', '\r', '\r\n', '||', 'abab'])('never emits part of a rejected line across %j splits', async (separator) => {
+  const root = await mkdtemp(join(tmpdir(), 'mr-line-limit-'));
+  const configuration = new Configuration();
+  configuration.setInt(LINE_RECORD_READER_MAX_LINE_LENGTH, 8);
+  const fs = new RawLocalFileSystem(configuration);
+  const name = join(root, 'records');
+  const path = new Path(pathToFileURL(name));
+  const options = separator === '||' || separator === 'abab'
+    ? { recordDelimiter: Buffer.from(separator) } : {};
+  const data = Buffer.from(['ok', 'oversized', 'too long', 'end', 'oversized'].join(separator));
+  try {
+    await writeFile(name, data);
+    for (let boundary = 1; boundary < data.length; boundary++) {
+      const records = [
+        ...await readSplit(fs, path, 0, boundary, options),
+        ...await readSplit(fs, path, boundary, data.length - boundary, options),
+      ];
+      expect(records.map(([, value]) => value), 'split at ' + boundary).toEqual(['ok', 'end']);
+    }
+  } finally { await fs.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it.each(['\r\n', '\r', 'abab'])('handles %j across the 64 KiB input buffer boundary', async (separator) => {
+  const root = await mkdtemp(join(tmpdir(), 'mr-chunk-'));
+  const fs = new RawLocalFileSystem();
+  const name = join(root, 'records');
+  const path = new Path(pathToFileURL(name));
+  const options = separator === 'abab' ? { recordDelimiter: Buffer.from(separator) } : {};
+  const first = 'x'.repeat(65535);
+  const second = 'y'.repeat(131072) + 'aba';
+  const data = Buffer.from([first, second, 'tail'].join(separator));
+  try {
+    await writeFile(name, data);
+    const records = await readSplit(fs, path, 0, data.length, options);
+    expect(records).toEqual([
+      [0n, first],
+      [BigInt(first.length + separator.length), second],
+      [BigInt(data.length - 4), 'tail'],
+    ]);
+  } finally { await fs.close(); await rm(root, { recursive: true, force: true }); }
+});
