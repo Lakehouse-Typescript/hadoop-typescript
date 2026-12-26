@@ -1,11 +1,9 @@
-# hadoop-typescript
+# Hadoop TypeScript — HDFS, YARN, and MapReduce
+
+Access Hadoop filesystems and build MapReduce jobs in TypeScript with HDFS and YARN APIs. The implementation follows Apache Hadoop Common, the project documentation, and the Java reference code.
 
 Node.js 22.15+ · [`npm install hadoop-typescript`][lh-pkg] ·
 [Ecosystem][lh-hub]
-
-A TypeScript implementation of Hadoop Common, HDFS, YARN, and MapReduce
-foundations. Apache Hadoop documentation and Java source guide behavior and
-compatibility.
 
 [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/hadoop-typescript/blob/main/FEATURES.md) · [Guides](docs/index.md) · [Development](#development) · [License](LICENSE)
 

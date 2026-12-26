@@ -1,4 +1,6 @@
-# Hadoop features
+# Hadoop TypeScript features
+
+[Quick start](README.md#quick-start) · [hadoop-typescript](README.md)
 
 ## Access filesystems
 
