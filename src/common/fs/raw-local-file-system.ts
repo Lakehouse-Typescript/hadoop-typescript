@@ -31,6 +31,8 @@ const creatingOperations: ReadonlySet<string> = new Set(['create', 'mkdir', 'ren
 export class RawLocalFileSystem extends FileSystem {
   static readonly NAME = new HadoopUri('file', '', '/');
   readonly #names = new Map<string, Promise<string>>();
+  // Cache only the conversion of immutable Paths. Always read file metadata and links from disk.
+  #lastLocalPath?: { path: Path; directory: Path; qualified: Path; file: string };
 
   constructor(configuration = new Configuration()) {
     super(RawLocalFileSystem.NAME, configuration);
@@ -59,10 +61,19 @@ export class RawLocalFileSystem extends FileSystem {
   }
 
   pathToFile(path: Path): string {
+    return this.localPath(path).file;
+  }
+
+  private localPath(path: Path): { qualified: Path; file: string } {
+    const directory = this.getWorkingDirectory();
+    const cached = this.#lastLocalPath;
+    if (cached?.path === path && cached.directory === directory) return cached;
     const qualified = this.makeQualified(path);
     const uri = qualified.toUri();
     if (uri.scheme !== 'file') throw new HadoopIOException(`Unsupported local filesystem path: ${path}`);
-    return fileURLToPath(new URL(uri.toString()));
+    const result = { path, directory, qualified, file: fileURLToPath(uri.toString()) };
+    this.#lastLocalPath = result;
+    return result;
   }
 
   override async resolvePath(path: Path): Promise<Path> {
@@ -75,8 +86,7 @@ export class RawLocalFileSystem extends FileSystem {
   }
 
   async open(path: Path): Promise<FSDataInputStream> {
-    const qualified = this.makeQualified(path);
-    const file = this.pathToFile(qualified);
+    const { qualified, file } = this.localPath(path);
     try {
       const metadata = await stat(file, { bigint: true });
       if (!metadata.isFile()) throw new FileNotFoundException(`Cannot open non-file path: ${qualified}`);
@@ -88,8 +98,7 @@ export class RawLocalFileSystem extends FileSystem {
   }
 
   async create(path: Path, options: CreateOptions = {}): Promise<FSDataOutputStream> {
-    const qualified = this.makeQualified(path);
-    const file = this.pathToFile(qualified);
+    const { qualified, file } = this.localPath(path);
     if (qualified.isRoot() || file === parse(file).root) {
       throw new FileAlreadyExistsException(`Cannot create a file at the filesystem root: ${qualified}`);
     }
@@ -113,8 +122,7 @@ export class RawLocalFileSystem extends FileSystem {
   }
 
   async append(path: Path): Promise<FSDataOutputStream> {
-    const qualified = this.makeQualified(path);
-    const file = this.pathToFile(qualified);
+    const { qualified, file } = this.localPath(path);
     let metadata;
     try {
       metadata = await stat(file, { bigint: true });
@@ -131,8 +139,7 @@ export class RawLocalFileSystem extends FileSystem {
   }
 
   override async truncate(path: Path, newLength: number | bigint): Promise<boolean> {
-    const qualified = this.makeQualified(path);
-    const file = this.pathToFile(qualified);
+    const { qualified, file } = this.localPath(path);
     const length = toSignedFileLength(newLength);
     const status = await this.getFileStatus(qualified);
     if (status.isDirectory()) throw new HadoopIOException(`Cannot truncate a directory (=${qualified})`);
@@ -314,8 +321,7 @@ export class RawLocalFileSystem extends FileSystem {
   }
 
   async delete(path: Path, recursive = false): Promise<boolean> {
-    const qualified = this.makeQualified(path);
-    const file = this.pathToFile(qualified);
+    const { qualified, file } = this.localPath(path);
     let metadata;
     try {
       metadata = await lstat(file, { bigint: true });
@@ -338,8 +344,7 @@ export class RawLocalFileSystem extends FileSystem {
   }
 
   async listStatus(path: Path): Promise<FileStatus[]> {
-    const qualified = this.makeQualified(path);
-    const file = this.pathToFile(qualified);
+    const { qualified, file } = this.localPath(path);
     const status = await this.getFileStatus(qualified);
     if (!status.isDirectory()) return [status];
     let names;
@@ -361,8 +366,7 @@ export class RawLocalFileSystem extends FileSystem {
   }
 
   async mkdirs(path: Path, permission = FsPermission.getDirDefault()): Promise<boolean> {
-    const qualified = this.makeQualified(path);
-    const target = this.pathToFile(qualified);
+    const { qualified, file: target } = this.localPath(path);
     const targetMode = this.getUfsPermission(permission).toShort();
     const parentMode = this.getUfsPermission(FsPermission.getDirDefault()).toShort();
     const root = parse(target).root;
@@ -401,8 +405,7 @@ export class RawLocalFileSystem extends FileSystem {
   }
 
   async getFileStatus(path: Path): Promise<FileStatus> {
-    const qualified = this.makeQualified(path);
-    const file = this.pathToFile(qualified);
+    const { qualified, file } = this.localPath(path);
     try {
       const metadata = await stat(file, { bigint: true });
       return await this.toFileStatus(metadata, qualified);
@@ -412,8 +415,7 @@ export class RawLocalFileSystem extends FileSystem {
   }
 
   override async setPermission(path: Path, permission: FsPermission): Promise<void> {
-    const qualified = this.makeQualified(path);
-    const file = this.pathToFile(qualified);
+    const { qualified, file } = this.localPath(path);
     try {
       await chmod(file, permission.toShort());
     } catch (error) {
@@ -454,8 +456,7 @@ export class RawLocalFileSystem extends FileSystem {
     modificationTime: number | bigint,
     accessTime: number | bigint,
   ): Promise<void> {
-    const qualified = this.makeQualified(path);
-    const file = this.pathToFile(qualified);
+    const { qualified, file } = this.localPath(path);
     const requestedModificationTime = toOptionalDate(modificationTime, 'modification time');
     const requestedAccessTime = toOptionalDate(accessTime, 'access time');
     try {
@@ -471,8 +472,7 @@ export class RawLocalFileSystem extends FileSystem {
   }
 
   override async getFileLinkStatus(path: Path): Promise<FileStatus> {
-    const qualified = this.makeQualified(path);
-    const file = this.pathToFile(qualified);
+    const { qualified, file } = this.localPath(path);
     try {
       const metadata = await lstat(file, { bigint: true });
       const symlink = metadata.isSymbolicLink() ? new Path(await readlink(file)) : undefined;

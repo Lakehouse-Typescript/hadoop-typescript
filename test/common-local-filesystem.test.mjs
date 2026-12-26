@@ -104,3 +104,20 @@ it('keeps the source and leaves nothing behind when moving to another device fai
   expect(await readdir(root)).toEqual(['source']);
   expect(await readFile(join(root, 'source/file'), 'utf8')).toBe('content');
 });
+
+it('resolves reused paths in the current working directory and reads fresh file metadata', async () => {
+  const { root, fs, path } = await fixture();
+  const name = new Path('a #1%');
+  await mkdir(join(root, 'nested'));
+  fs.setWorkingDirectory(path());
+  await writeFile(join(root, 'a #1%'), 'one');
+  expect(fs.pathToFile(name)).toBe(join(root, 'a #1%'));
+  expect((await fs.getFileStatus(name)).getLen()).toBe(3n);
+  await writeFile(join(root, 'a #1%'), 'longer');
+  expect((await fs.getFileStatus(name)).getLen()).toBe(6n);
+  fs.setWorkingDirectory(path('nested'));
+  expect(fs.pathToFile(name)).toBe(join(root, 'nested', 'a #1%'));
+  await expect(fs.getFileStatus(name)).rejects.toThrow(FileNotFoundException);
+  await writeFile(join(root, 'nested', 'a #1%'), 'nested file');
+  expect((await fs.getFileStatus(name)).getLen()).toBe(11n);
+});
