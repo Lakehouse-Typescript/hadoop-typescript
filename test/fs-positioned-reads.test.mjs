@@ -37,6 +37,7 @@ it('fills exact positioned reads across short reads with bigint offsets and a de
   expect(stats.snapshot().bytesRead).toBe(6n);
   await expect(input.readFullyAt(target, start, 8, 2)).rejects.toThrow(RangeError);
   await expect(input.readFullyAt(target, -1n)).rejects.toThrow(EOFException);
+  await expect(input.readAt(target, -1n, 0, 0)).rejects.toThrow(EOFException);
   await input.close();
   await expect(input.readFullyAt(target, start)).rejects.toThrow(HadoopIOException);
   await expect(input.readVectored([])).rejects.toThrow(HadoopIOException);
@@ -108,6 +109,30 @@ it('finishes outstanding I/O and stops scheduling work after a failed range', as
   await expect(input.readVectored(ranges, { maxReadSize: 0, concurrency: 2 })).rejects.toBe(failure);
   expect(started).toEqual([0n, 1n]);
   expect(finished).toEqual([1n]);
+});
+
+it('cancels partial and queued ranges, then drains the other active reads', async () => {
+  const controller = new AbortController();
+  const reason = new Error('preview finished');
+  const started = [], finished = [];
+  const input = new FSDataInputStream({
+    async readAt(_buffer, position) {
+      started.push(position);
+      await new Promise(resolve => setImmediate(resolve));
+      finished.push(position);
+      if (position === 0n) controller.abort(reason);
+      return 1;
+    },
+    async close() {},
+  }, 6n);
+  const ranges = [0, 2, 4].map(offset => ({ offset, length: 2 }));
+  const options = { signal: controller.signal, maxReadSize: 0, concurrency: 2 };
+  await expect(input.readVectored(ranges, options)).rejects.toBe(reason);
+  expect(finished).toEqual([0n, 2n]);
+  await expect(input.readVectored(ranges, options)).rejects.toBe(reason);
+  expect(started).toEqual([0n, 2n]);
+  expect(input.getPos()).toBe(0);
+  await input.close();
 });
 
 it('reports early EOF and invalid read counts from custom filesystems', async () => {

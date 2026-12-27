@@ -1524,35 +1524,39 @@ function parseWebHdfsEndpoint(address: string, protocol: 'http' | 'https', defau
 
 function addReadTimeout(response: Response, controller: AbortController, timeoutMs: number, host: string): Response {
   if (timeoutMs === 0 || response.body === null) return response;
-  let timer: NodeJS.Timeout | undefined;
-  const clearTimer = (): void => {
-    if (timer !== undefined) clearTimeout(timer);
-    timer = undefined;
-  };
-  const armTimer = (): void => {
-    timer = setTimeout(() => {
-      controller.abort(new IOException(`WebHDFS read from ${host} timed out after ${timeoutMs} ms`));
-    }, timeoutMs);
-  };
   const reader = response.body.getReader();
+  let timer: NodeJS.Timeout | undefined;
+  let canceled = false;
   const body = new ReadableStream<Uint8Array>({
     async pull(streamController) {
-      armTimer();
+      timer = setTimeout(() => {
+        const error = new IOException(`WebHDFS read from ${host} timed out after ${timeoutMs} ms`);
+        controller.abort(error);
+        // A custom transport can return a body that ignores the request signal.
+        void reader.cancel(error).catch(() => {});
+      }, timeoutMs);
       try {
         const result = await reader.read();
-        clearTimer();
-        if (result.done) streamController.close();
-        else streamController.enqueue(result.value);
+        if (canceled) return;
+        controller.signal.throwIfAborted();
+        if (!result.done) return streamController.enqueue(result.value);
+        streamController.close();
       } catch (error) {
-        clearTimer();
-        streamController.error(error);
+        if (canceled) return;
+        streamController.error(controller.signal.aborted ? controller.signal.reason : error);
+      } finally {
+        clearTimeout(timer);
       }
+      reader.releaseLock();
     },
-    async cancel(reason) {
-      clearTimer();
-      await reader.cancel(reason);
+    cancel(reason) {
+      canceled = true;
+      clearTimeout(timer);
+      const cleanup = reader.cancel(reason);
+      reader.releaseLock();
+      return cleanup;
     },
-  });
+  }, { highWaterMark: 0 });
   return new Response(body, {
     status: response.status,
     statusText: response.statusText,
@@ -1858,7 +1862,7 @@ async function readRangeBody(response: Response, length: number): Promise<Buffer
         const { done, value } = await reader.read();
         if (done) break;
         if (value.byteLength > length - offset) {
-          await reader.cancel().catch(() => {});
+          void reader.cancel().catch(() => {});
           throw new IOException(`WebHDFS OPEN response exceeded the requested ${length} bytes`);
         }
         bytes.set(value, offset);

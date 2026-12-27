@@ -5,7 +5,7 @@ Access Hadoop filesystems and build MapReduce jobs in TypeScript with HDFS and Y
 Node.js 22.15+ · [`npm install hadoop-typescript`][lh-pkg] ·
 [Ecosystem][lh-hub]
 
-[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/hadoop-typescript/blob/main/FEATURES.md) · [Guides](docs/index.md) · [Development](#development) · [License](LICENSE)
+[Quick start](#quick-start) · [Read a file](#read-a-local-file-from-typescript) · [Features](https://github.com/Lakehouse-Typescript/hadoop-typescript/blob/main/FEATURES.md) · [Guides](docs/index.md) · [Development](#development) · [License](LICENSE)
 
 ## Read a local file from TypeScript
 
@@ -41,6 +41,25 @@ buffer and preserves the sequential cursor. Keep the stream open while the
 reader runs and close it afterwards. Use `readFullyAt` with bigint offsets
 for files larger than `Number.MAX_SAFE_INTEGER` bytes.
 
+For a local example, replace the two lines inside `try` above with this
+snippet. It reads the first byte of `package.json` and prints `0` for the
+unchanged cursor position.
+
+```js
+const input = await fs.open(new Path('package.json'));
+try {
+  const source = input.asRangeSource();
+  const first = await source.readRange(0, 1);
+  console.log(String.fromCharCode(first[0]), input.getPos());
+} finally {
+  await input.close();
+}
+```
+
+Pass this source to Arrow IPC, Avro or Parquet readers. For several known
+ranges, use [`readVectored`](docs/guide.md#read-selected-byte-ranges) with an
+optional `signal` to cancel the batch.
+
 Use `isIOException(error)` from `hadoop-typescript` or
 `hadoop-typescript/errors` to catch file and stream exceptions together.
 
@@ -56,7 +75,7 @@ npx hadoop-fs -ls package.json
 ```
 
 The output shows the permissions, size, and path of `package.json`.
-This example uses the local filesystem and runs without a cluster.
+This example runs entirely on your local filesystem.
 
 See the [command-line examples](docs/guide.md#submit-from-the-command-line) to
 submit HDFS and YARN jobs.

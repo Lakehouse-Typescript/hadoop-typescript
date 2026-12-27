@@ -83,6 +83,11 @@ it('fetches each selected interval once and leaves unselected intervals on disk'
   const { readAt, close } = fs.opened.get('data');
   expect(readAt.mock.calls.map(([, pos, , length]) => [pos, length])).toEqual([[0n, positions[0][1]]]);
   readAt.mockClear();
+  const reason = new Error('preview finished');
+  const signal = AbortSignal.abort(reason);
+  await expect(reader.getMany([key(14)], { signal })).rejects.toBe(reason);
+  await expect(reader.getMany([], { signal })).rejects.toBe(reason);
+  expect(readAt).not.toHaveBeenCalled();
   const values = await reader.getMany([14, 4, 6, 4].map(key), { maxReadSize: 0 });
   expect(values.map(String)).toEqual([row(14), row(4), row(6), row(4)]);
   expect(readAt.mock.calls.map(([, pos, , length]) => [pos, length])).toEqual([

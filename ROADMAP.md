@@ -341,7 +341,7 @@ its compatibility reference.
   Writable split payloads through a custom class factory, and retain task
   locality metadata.
 - Run custom Writable input splits on YARN through the registered class
-  factories, including input formats that do not use file paths.
+  factories, including input formats with path-independent splits.
 - Generate `TextInputFormat` input splits with Hadoop-compatible block
   boundaries, split sizing, directory discovery, hidden-path filtering, and
   codec splittability.

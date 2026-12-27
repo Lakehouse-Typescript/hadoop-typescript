@@ -105,6 +105,7 @@ export class MapFileReader<K extends WritableComparable<K>, V extends Writable> 
   /** Read each selected index interval once, preserving input order and repeated keys. */
   async getMany(keys: readonly K[], options: VectoredReadOptions = {}): Promise<(V | null)[]> {
     if (this.#closed) throw new IOException('MapFile reader is closed');
+    options.signal?.throwIfAborted();
     const result = new Array<V | null>(keys.length).fill(null);
     let requests = new Map<number, number[]>();
     for (let i = 0; i < keys.length; i++) {
@@ -124,6 +125,7 @@ export class MapFileReader<K extends WritableComparable<K>, V extends Writable> 
         const extra = new Map<number, number[]>();
         const slots = [...requests.keys()].sort((a, b) => a - b);
         for await (const { slot, segment } of this.readIntervals(slots, options)) {
+          options.signal?.throwIfAborted();
           reader.resetRecords(segment);
           const pending = this.lookup(reader, slot, requests.get(slot)!, keys, result);
           if (pending.length === 0 || slot + 1 === this.index.length) continue;

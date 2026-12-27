@@ -133,3 +133,18 @@ it('preserves non-I/O errors while reading trash roots', async () => {
     vi.unstubAllGlobals();
   }
 });
+
+it('cancels a stalled response even when its transport ignores the read deadline', async () => {
+  const fs = filesystem({ 'dfs.webhdfs.socket.read-timeout': '30ms' });
+  const cancel = vi.fn(() => new Promise(() => {}));
+  const body = new ReadableStream({ cancel });
+  vi.stubGlobal('fetch', async () => new Response(body, { headers: { 'content-type': 'application/json' } }));
+  try {
+    await expect(fs.getFileStatus(new Path('/file'))).rejects.toThrow(/read .* timed out/);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(body.locked).toBe(false);
+  } finally {
+    await fs.close();
+    vi.unstubAllGlobals();
+  }
+});

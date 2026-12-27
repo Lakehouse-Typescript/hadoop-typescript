@@ -68,8 +68,8 @@ See [command-line usage](#submit-from-the-command-line) for HDFS and YARN exampl
   comparators, resolve ordered serializers from `io.serializations`, and compose
   values with Hadoop-compatible array, map, sorted-map, and generic Writables.
   Encode `ObjectWritable` primitives, strings, arrays, Writables, enums, and
-  delimited protobuf messages with Java class names; provide explicit type
-  descriptors where TypeScript values do not identify a Java wire type. Register
+  delimited protobuf messages with Java class names. Provide explicit type
+  descriptors for values with several possible Java wire types. Register
   custom Writable classes by their Java class names for map class-table
   interoperability, resolve compression codecs by filename, Java class name,
   or alias, and stream Hadoop BZip2Codec, DefaultCodec, DeflateCodec, GzipCodec,
@@ -363,17 +363,16 @@ See [command-line usage](#submit-from-the-command-line) for HDFS and YARN exampl
   time, and ACL metadata; save checkpoints through the HDFS client API while
   safe mode is active, with `timeWindow` in seconds and `txGap` in transactions.
 
-An HDFS NameNode can start with a configured `blockPoolId` and no in-process
-DataNode. Independently started DataNodes connect with `nameNode: { host, port }`
-and the same `blockPoolId`; the NameNode persists the namespace identity and
+Start an HDFS NameNode on its own with a configured `blockPoolId`.
+Independent DataNodes connect with `nameNode: { host, port }` and the same
+`blockPoolId`. The NameNode persists the namespace identity and
 uses the version handshake, heartbeats, block reports, and transfer commands to
 coordinate placement, reads, and replica maintenance. The NameNode accepts
 incremental received and deleted block reports as well as full reports in both
 Hadoop block-list formats, including reports for multiple storage volumes.
 DataNode lifelines can use a separate endpoint configured with
 `dfs.namenode.lifeline.rpc-address` and the optional
-`dfs.namenode.lifeline.rpc-bind-host`. Without a separate address, the NameNode
-accepts lifelines on its main RPC endpoint. `getLifelineAddress()` returns the
+`dfs.namenode.lifeline.rpc-bind-host`. By default, the NameNode accepts lifelines on its main RPC endpoint. `getLifelineAddress()` returns the
 bound address of a configured lifeline endpoint.
 The NameNode handles DataNode disk error reports and requests re-registration
 after a fatal disk failure or heartbeat expiry.
@@ -443,7 +442,7 @@ is captured.
 Paths, permissions, quotas and errors follow Hadoop's NameNode:
 
 - Files that are being written can be deleted, renamed and overwritten. A writer
-  goes on after a rename and fails after a delete or overwrite.
+  continues after a rename and reports an error after a delete or overwrite.
 - A reader keeps reading the file it opened, even after a rename or overwrite.
   Open the file again to see data that a writer added later.
 - Another client can take over a file 60 seconds after its writer last renewed
@@ -451,7 +450,7 @@ Paths, permissions, quotas and errors follow Hadoop's NameNode:
   `dfs.namenode.lease-hard-limit-sec`, 1,200 seconds by default.
 - Space quotas count every replica, and the parity blocks of erasure-coded files.
   Storage-type quotas count only files with a storage policy.
-- A directory with snapshots can't be renamed or deleted.
+- Remove a directory’s snapshots before renaming or deleting it.
 - With `dfs.permissions.enabled` set to `false`, every user can run the operations
   that otherwise need a superuser.
 
@@ -459,8 +458,8 @@ It differs from Hadoop in these points:
 
 - Overwriting a file by renaming needs the same rights in a sticky directory as
   deleting that file.
-- When a DataNode fails during a write, the writer goes on with the remaining
-  DataNodes. The NameNode restores the missing replicas afterwards.
+- The writer continues on the remaining DataNodes during an outage.
+  The NameNode restores the replication level afterwards.
 
 The NameNode saves a checkpoint after as many edits as the namespace has entries,
 at least 1,000 and at most `dfs.namenode.checkpoint.txns`.
@@ -613,10 +612,14 @@ with gaps below 16 KiB into reads of up to 1 MiB. Set `concurrency`,
 `getMany`. Set `maxReadSize: 0` to issue separate reads. Filesystem statistics
 include bytes fetched across merged gaps.
 
+Pass `{ signal: controller.signal }` to `readVectored` or `getMany` to cancel
+queued work and follow-up reads. Both wait for active reads to settle and
+preserve the reason supplied to `controller.abort(reason)`.
+
 ### Use with Hadoop services
 
 Java and TypeScript NameNodes, DataNodes and clients can work together. The
-following combinations were tested with Hadoop 3.3.6, without Kerberos:
+following combinations were tested with Hadoop 3.3.6 in simple authentication mode.
 
 - TypeScript DataNodes with a Java NameNode.
 - Java DataNodes with a TypeScript NameNode, also next to TypeScript DataNodes.
@@ -624,9 +627,9 @@ following combinations were tested with Hadoop 3.3.6, without Kerberos:
   TypeScript NameNode.
 
 The TypeScript NameNode answers `dfsadmin -report`, `-listOpenFiles`, `-safemode`,
-`-saveNamespace` and `-printTopology`. It has no `-refreshNodes`, `-rollEdits`,
-`-metasave`, `-restoreFailedStorage`, `-setBalancerBandwidth` or
-`-rollingUpgrade`. `hdfs fsck` needs a web service that it doesn't offer.
+`-saveNamespace` and `-printTopology`. Use a Java NameNode for `-refreshNodes`,
+`-rollEdits`, `-metasave`, `-restoreFailedStorage`, `-setBalancerBandwidth`,
+`-rollingUpgrade` and the web service required by `hdfs fsck`.
 
 Use `getFileChecksum(path)` for HDFS and WebHDFS file checksums. The HDFS
 client also accepts a byte length for prefix checksums and supports both
@@ -687,7 +690,7 @@ conf.set('fs.viewfs.mounttable.analytics.linkRegex.replaceresolveddstpath:_:-#.^
 Regex mounts take precedence over static links. Targets accept `$name`,
 `$1`, and braced group references. The optional `replaceresolveddstpath`
 interceptor rewrites the expanded destination with a pattern and replacement.
-Absolute paths without a scheme use `fs.defaultFS`.
+Absolute paths inherit `fs.defaultFS` when you omit the scheme.
 
 For a shared RPC endpoint, create a static federation router:
 
@@ -903,8 +906,8 @@ To use upgrade-domain placement, configure
 `upgradeDomain`, and an optional transfer `port`, and set
 `dfs.block.replicator.classname` to
 `org.apache.hadoop.hdfs.server.blockmanagement.BlockPlacementPolicyWithUpgradeDomain`.
-The domain factor defaults to the file replication factor. DataNodes without a
-configured domain use their transfer address as their placement domain.
+The domain factor defaults to the file replication factor. Each DataNode uses
+its transfer address as the default placement domain.
 
 To use node-group placement, set `dfs.use.dfs.network.topology` to `false`,
 `net.topology.impl` to
@@ -1222,8 +1225,8 @@ listener addresses with `yarn.resourcemanager.webapp.address` and
 `yarn.resourcemanager.webapp.https.address`. Use `getWebappAddresses()` to
 read the bound addresses, including ports assigned dynamically.
 
-An application whose master unregisters ends in the `FINISHED` state, even when
-its work failed. Read `finalStatus` for the outcome. The ResourceManager keeps
+When the application master unregisters, the application enters the `FINISHED`
+state. Read `finalStatus` to distinguish successful and failed runs. The ResourceManager keeps
 the latest 1,000 completed applications; set
 `yarn.resourcemanager.max-completed-applications` to change this limit.
 Containers that nobody starts are released after
@@ -1281,9 +1284,9 @@ as the reducer advances through the values. Copy a key to keep it for later.
 
 The runner supports `FileSplit` and registered Writable input splits. Register
 each custom split under the `writable` role on the submitting job and in the
-worker module. Its no argument constructor creates the instance used to read
-its fields. Custom input formats can supply splits without file input paths;
-their record readers receive the default filesystem and can open other
+worker module. Its zero-argument constructor creates the instance used to read
+its fields. Custom input formats can supply path-independent splits. Their
+record readers receive the default filesystem and can open other
 filesystems as needed. File splits are qualified on submission.
 
 Shuffle segments use a shared filesystem.
@@ -1327,7 +1330,7 @@ hadoop-mapreduce history hdfs://analytics/mr-history/tmp/user/job_....jhist
 ~~~
 
 History includes attempt times, container locations, diagnostics, and counters.
-If publication fails, the job handle retains the staging files and exposes
+On a publication error, the job handle retains the staging files and exposes
 the cleanup error for inspection.
 
 ## Submit from the command line

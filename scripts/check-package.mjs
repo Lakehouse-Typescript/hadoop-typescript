@@ -31,7 +31,8 @@ for (const [name, target] of entries) {
   if (!files.has(target)) throw new Error(`The packed archive does not include ${name} target ${target}`);
 }
 for (const [name, conditions] of Object.entries(manifest.exports)) {
-  for (const target of Object.values(conditions)) {
+  const targets = typeof conditions === 'string' ? [conditions] : Object.values(conditions);
+  for (const target of targets) {
     if (!target.startsWith('./') || !files.has(target.slice(2))) {
       throw new Error(`Missing package export ${name} target ${target}`);
     }

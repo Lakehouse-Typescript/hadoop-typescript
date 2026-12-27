@@ -22,6 +22,8 @@ export interface VectoredReadOptions {
   readonly maxReadSize?: number;
   /** Maximum simultaneous reads in this batch. Defaults to four. */
   readonly concurrency?: number;
+  /** Stop scheduling ranges and retries, then drain active reads. */
+  readonly signal?: AbortSignal;
 }
 
 export interface FSDataInputBackend {
@@ -126,8 +128,9 @@ export class FSDataInputStream {
   ): Promise<number> {
     this.ensureOpen();
     validateBufferRange(buffer, offset, length);
+    const start = toPosition(position);
     if (length === 0) return 0;
-    return this.readBuffer(buffer, offset, length, toPosition(position));
+    return this.readBuffer(buffer, offset, length, start);
   }
 
   async readFully(buffer: Uint8Array, offset = 0, length = buffer.byteLength - offset): Promise<void> {
@@ -174,7 +177,8 @@ export class FSDataInputStream {
   /** Read disjoint file ranges in one batch and return independent buffers in request order. */
   async readVectored(ranges: readonly FileRange[], options: VectoredReadOptions = {}): Promise<Buffer[]> {
     this.ensureOpen();
-    const { concurrency = 4, minSeekSize = 16 * 1024, maxReadSize = 1024 * 1024 } = options;
+    const { concurrency = 4, minSeekSize = 16 * 1024, maxReadSize = 1024 * 1024, signal } = options;
+    signal?.throwIfAborted();
     if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
       throw new IllegalArgumentException(`Invalid vectored read concurrency: ${concurrency}`);
     }
@@ -183,11 +187,11 @@ export class FSDataInputStream {
     const failures: unknown[] = [];
     let next = 0;
     const worker = async (): Promise<void> => {
-      while (next < groups.length && failures.length === 0) {
+      while (next < groups.length && failures.length === 0 && !signal?.aborted) {
         const group = groups[next++]!;
         try {
           const data = Buffer.allocUnsafe(Number(group.end - group.start));
-          await this.readFullyAt(data, group.start);
+          await this.fill(data, 0, data.length, group.start, signal);
           for (const range of group.ranges) {
             const start = Number(range.offset - group.start);
             results[range.index] = group.ranges.length === 1
@@ -200,6 +204,7 @@ export class FSDataInputStream {
     };
     // Drain in-flight reads before callers can close the stream on a failed batch.
     await Promise.all(Array.from({ length: Math.min(concurrency, groups.length) }, worker));
+    signal?.throwIfAborted();
     if (failures.length > 0) throw failures[0];
     return results;
   }
