@@ -9,6 +9,10 @@ Node.js 22.15+ · [`npm install hadoop-typescript`][lh-pkg] ·
 
 ## Read a local file from TypeScript
 
+After the [quick start](#quick-start), save this as `size.mjs` beside
+`package.json` and run `node size.mjs`. The byte count matches the length
+column in `hadoop-fs -ls`. Both commands read file metadata.
+
 Start with `hadoop-typescript/common/fs` for paths and filesystems. Use
 `hadoop-typescript/hdfs` for `HdfsNameNodeClient` and its injectable
 `HdfsNameNodeTransport`. A custom filesystem can implement `FileSystem` and

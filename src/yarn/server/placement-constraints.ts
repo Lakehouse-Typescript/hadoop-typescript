@@ -304,12 +304,12 @@ function allocationTagConstraintMatches(
     applicationIds,
     target.targetValues,
   );
-  const minimum = counts.length === 0 ? 0 : Math.min(...counts);
-  const maximum = counts.length === 0 ? 0 : Math.max(...counts);
   const minimumRequired = constraint.minCardinality ?? 0;
   const maximumAllowed = constraint.maxCardinality ?? maximumCardinality;
-  return (minimumRequired < 0 || minimum >= minimumRequired)
-    && (maximumAllowed < 0 || maximum <= maximumAllowed);
+  const allowed = (count: number): boolean =>
+    (minimumRequired < 0 || count >= minimumRequired)
+    && (maximumAllowed < 0 || count <= maximumAllowed);
+  return counts.length === 0 ? allowed(0) : counts.every(allowed);
 }
 
 function nodeAttributeConstraintMatches(
