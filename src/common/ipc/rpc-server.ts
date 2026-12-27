@@ -199,6 +199,11 @@ export class HadoopRpcServer {
     return address;
   }
 
+  /** Calls `close()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+
   close(): Promise<void> {
     if (this.#closing !== undefined) return this.#closing;
     this.#closed = true;

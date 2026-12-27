@@ -327,6 +327,11 @@ export class HadoopRpcClient {
     return { header: response.header, payload };
   }
 
+  /** Calls `close()` at the end of a `using` scope. */
+  [Symbol.dispose](): void {
+    this.close();
+  }
+
   close(): void {
     this.#fail(new IOException('Hadoop RPC client closed'));
   }

@@ -65,6 +65,15 @@ submit HDFS and YARN jobs.
 
 The [full guide](docs/guide.md) includes command and API examples.
 
+## Resource cleanup
+
+Use `await using` with `FSDataInputStream`, `FSDataOutputStream` and `HadoopRpcServer`
+to call `close()` on scope exit. Use `using` with `HadoopRpcClient` to call `close()` on
+scope exit.
+
+Declare an RPC server before its client. The client closes first, then the server drains
+its connections.
+
 ## Development
 
 ```sh

@@ -185,6 +185,11 @@ export class FSDataInputStream {
     }
   }
 
+  /** Calls `close()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
@@ -303,6 +308,11 @@ export class FSDataOutputStream {
   hasCapability(capability: string): boolean {
     if (this.#backend !== undefined) return this.#backend.hasCapability?.(capability) ?? false;
     return capability.toLowerCase() === 'hflush' || capability.toLowerCase() === 'hsync';
+  }
+
+  /** Calls `close()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   async close(): Promise<void> {
