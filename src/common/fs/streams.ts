@@ -10,6 +10,11 @@ export interface FileRange {
   readonly length: number;
 }
 
+export interface RangeSource {
+  readonly size: number;
+  readRange(offset: number, length: number, signal?: AbortSignal): Promise<Uint8Array>;
+}
+
 export interface VectoredReadOptions {
   /** Merge ranges separated by fewer than this many bytes. Defaults to 16 KiB. */
   readonly minSeekSize?: number;
@@ -139,6 +144,33 @@ export class FSDataInputStream {
     return this.fill(buffer, offset, length, toPosition(position));
   }
 
+  /** Borrow this stream for positioned reads. The caller keeps ownership. */
+  asRangeSource(): RangeSource {
+    this.ensureOpen();
+    if (this.#length > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new IllegalArgumentException('Use readFullyAt with bigint offsets for this file length');
+    }
+    const size = Number(this.#length);
+    return {
+      size,
+      readRange: async (offset, length, signal) => {
+        signal?.throwIfAborted();
+        this.ensureOpen();
+        if (!Number.isSafeInteger(offset) || offset < 0 ||
+            !Number.isSafeInteger(length) || length < 0 || length > size - offset) {
+          throw new IllegalArgumentException('Invalid byte range');
+        }
+        const bytes = Buffer.allocUnsafe(length);
+        try {
+          await this.fill(bytes, 0, length, BigInt(offset), signal);
+          return bytes;
+        } finally {
+          signal?.throwIfAborted();
+        }
+      },
+    };
+  }
+
   /** Read disjoint file ranges in one batch and return independent buffers in request order. */
   async readVectored(ranges: readonly FileRange[], options: VectoredReadOptions = {}): Promise<Buffer[]> {
     this.ensureOpen();
@@ -172,7 +204,9 @@ export class FSDataInputStream {
     return results;
   }
 
-  private async fill(buffer: Uint8Array, offset: number, length: number, position?: bigint): Promise<void> {
+  private async fill(
+    buffer: Uint8Array, offset: number, length: number, position?: bigint, signal?: AbortSignal,
+  ): Promise<void> {
     this.ensureOpen();
     validateBufferRange(buffer, offset, length);
     let done = 0;
@@ -180,6 +214,7 @@ export class FSDataInputStream {
       const count = position === undefined
         ? await this.read(buffer, offset + done, length - done)
         : await this.readAt(buffer, position + BigInt(done), offset + done, length - done);
+      signal?.throwIfAborted();
       if (count < 0) throw new EOFException(`Reached end of file after ${done} of ${length} bytes`);
       done += count;
     }

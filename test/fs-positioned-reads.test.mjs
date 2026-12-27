@@ -5,7 +5,8 @@ import { expect, it, vi } from 'vitest';
 import {
   FileSystemStatistics, FSDataInputStream, HadoopIOException, IllegalArgumentException, Path, RawLocalFileSystem,
 } from '../src/common/fs/index.js';
-import { EOFException } from '../src/common/io/index.js';
+import { EOFException, isIOException } from '../src/common/io/index.js';
+import { isIOException as fromCatalog } from '../src/error-catalog.js';
 
 function memoryStream(bytes, { chunkSize = bytes.length, start = 0n, length = start + BigInt(bytes.length) } = {}) {
   const readAt = vi.fn(async (buffer, position, offset, requested) => {
@@ -141,4 +142,53 @@ it('keeps simultaneous local batches and sequential reads independent', async ()
     await fs.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+it('borrows a cursor-independent range source and fills short reads', async () => {
+  const { input, readAt } = memoryStream(Buffer.from('abcdef'), { chunkSize: 1 });
+  input.seek(4);
+  const source = input.asRangeSource();
+  expect(source.size).toBe(6);
+  expect((await source.readRange(1, 3)).toString()).toBe('bcd');
+  expect(input.getPosBigInt()).toBe(4n);
+  expect(await source.readRange(6, 0)).toHaveLength(0);
+  await expect(source.readRange(5, 2)).rejects.toBeInstanceOf(IllegalArgumentException);
+  await expect(source.readRange(0.5, 1)).rejects.toBeInstanceOf(IllegalArgumentException);
+  expect(readAt).toHaveBeenCalledTimes(3);
+  await input.close();
+  await expect(source.readRange(0, 0)).rejects.toBeInstanceOf(HadoopIOException);
+});
+
+it('stops between partial reads and preserves exact bigint access on large streams', async () => {
+  const large = memoryStream(Buffer.of(1), { length: 2n ** 53n }).input;
+  expect(() => large.asRangeSource()).toThrow(IllegalArgumentException);
+  await large.close();
+  const controller = new AbortController();
+  const { input, readAt } = memoryStream(Buffer.of(1, 2));
+  const source = input.asRangeSource();
+  const reason = new Error('stop');
+  readAt.mockImplementationOnce(async () => { controller.abort(reason); return 1; });
+  await expect(source.readRange(0, 2, controller.signal)).rejects.toBe(reason);
+  await expect(source.readRange(0, 1, controller.signal)).rejects.toBe(reason);
+  expect(readAt).toHaveBeenCalledTimes(1);
+  await input.close();
+});
+
+it('matches both file and stream exceptions through the public I/O guard', () => {
+  expect(isIOException).toBe(fromCatalog);
+  expect(isIOException(new EOFException('short read'))).toBe(true);
+  expect(isIOException(new HadoopIOException('closed'))).toBe(true);
+  expect(isIOException(new IllegalArgumentException('invalid offset'))).toBe(false);
+});
+
+it('preserves cancellation when the positioned read itself fails', async () => {
+  const controller = new AbortController();
+  const reason = new Error('stop');
+  const { input, readAt } = memoryStream(Buffer.of(1));
+  readAt.mockImplementationOnce(async () => {
+    controller.abort(reason);
+    throw new Error('transport stopped');
+  });
+  await expect(input.asRangeSource().readRange(0, 1, controller.signal)).rejects.toBe(reason);
+  await input.close();
 });

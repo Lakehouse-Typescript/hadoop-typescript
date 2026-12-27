@@ -33,6 +33,17 @@ try {
 }
 ```
 
+### Use a file with a range reader
+
+An open `FSDataInputStream` exposes `input.asRangeSource()` for readers that
+use `size` and `readRange(offset, length, signal?)`. Each read fills its own
+buffer and preserves the sequential cursor. Keep the stream open while the
+reader runs and close it afterwards. Use `readFullyAt` with bigint offsets
+for files larger than `Number.MAX_SAFE_INTEGER` bytes.
+
+Use `isIOException(error)` from `hadoop-typescript` or
+`hadoop-typescript/errors` to catch file and stream exceptions together.
+
 ## Quick start
 
 Use Node.js 22.15 or newer in a new project directory. List a local file

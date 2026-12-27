@@ -38,6 +38,7 @@ export {
   CapacitySchedulerQueueError,
   ConfigurationError,
   IOException,
+  isIOException,
   IllegalArgumentException,
   ShellUsageError,
   YarnApplicationTimeoutError,

@@ -49,3 +49,8 @@ export class YarnWebRequestError extends Error {
     super(message);
   }
 }
+
+/** Match filesystem, stream and other Hadoop I/O failures. */
+export function isIOException(error: unknown): error is IOException {
+  return error instanceof IOException;
+}

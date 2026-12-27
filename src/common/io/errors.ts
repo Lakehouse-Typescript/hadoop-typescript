@@ -1,5 +1,5 @@
 import { IOException } from '../../error-definitions.js';
-export { IOException } from '../../error-definitions.js';
+export { IOException, isIOException } from '../../error-definitions.js';
 
 export class EOFException extends IOException {}
 
