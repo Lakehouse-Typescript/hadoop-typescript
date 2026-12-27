@@ -11,7 +11,7 @@ describe('protobuf wire format', () => {
       ['UInt64', (1n << 64n) - 1n], ['SInt32', -2147483648], ['SInt64', -(1n << 63n)],
       ['Enum', -3], ['Bool', true], ['Fixed32', 0xffffffff], ['SFixed32', -123],
       ['Fixed64', (1n << 64n) - 1n], ['SFixed64', -42n], ['Float', 1.5], ['Double', Math.PI],
-      ['String', 'héllo 😀'], ['Bytes', Buffer.from([0, 255])],
+      ['String', '\uFEFFhéllo 😀'], ['Bytes', Buffer.from([0, 255])],
     ];
     const writer = new ProtobufWriter();
     fields.forEach(([type, value], index) => writer['write' + type](index + 1, value));

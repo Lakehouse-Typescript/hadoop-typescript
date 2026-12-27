@@ -20,7 +20,7 @@ const maximumUInt32 = 0xffffffffn;
 const maximumUInt64 = (1n << 64n) - 1n;
 const minimumInt64 = -(1n << 63n);
 const maximumInt64 = (1n << 63n) - 1n;
-const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 /** Writes protobuf wire-format fields and length-delimited messages. */
 export class ProtobufWriter {

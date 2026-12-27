@@ -13,6 +13,9 @@ After the [quick start](#quick-start), save this as `size.mjs` beside
 `package.json` and run `node size.mjs`. The byte count matches the length
 column in `hadoop-fs -ls`. Both commands read file metadata.
 
+The length is a `bigint`. Keep it in that form for byte arithmetic and use
+`.toString()` when sending the exact count to a log or JSON response.
+
 Start with `hadoop-typescript/common/fs` for paths and filesystems. Use
 `hadoop-typescript/hdfs` for `HdfsNameNodeClient` and its injectable
 `HdfsNameNodeTransport`. A custom filesystem can implement `FileSystem` and
@@ -23,7 +26,8 @@ import { Path, RawLocalFileSystem } from 'hadoop-typescript/common/fs';
 
 const fs = new RawLocalFileSystem();
 try {
-  console.log((await fs.getFileStatus(new Path('package.json'))).getLen());
+  const status = await fs.getFileStatus(new Path('package.json'));
+  console.log(status.getLen().toString());
 } finally {
   await fs.close();
 }

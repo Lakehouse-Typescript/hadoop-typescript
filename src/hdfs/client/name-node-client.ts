@@ -3079,9 +3079,11 @@ function encodeFsPermission(permission: FsPermission): Buffer {
   return new ProtobufWriter().writeUInt32(1, permission.toShort()).toBuffer();
 }
 
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
 function decodeUtf8(bytes: Uint8Array, fieldName: string): string {
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return utf8Decoder.decode(bytes);
   } catch (error) {
     throw new IOException(`Invalid UTF-8 in ${fieldName}`, { cause: error });
   }
