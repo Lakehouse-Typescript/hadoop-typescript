@@ -84,6 +84,16 @@ npm test
 
 HDFS interoperability checks are described in the [development guide](docs/guide.md#development).
 
+### Follow a cache directive
+
+The HDFS tests trace block replicas through DataNode heartbeats, including
+placement under a capacity limit and retries for pending cache commands.
+
+```sh
+npm run build
+npx --no-install vitest run test/hdfs-cache.test.mjs
+```
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE), and

@@ -59,9 +59,11 @@ export function routerBytes(field: RouterWireField | undefined): Buffer {
   return field.bytes;
 }
 
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
 export function routerText(field: RouterWireField | undefined): string {
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(routerBytes(field));
+    return utf8Decoder.decode(routerBytes(field));
   } catch (error) {
     throw new IOException('Invalid UTF-8 in router request', { cause: error });
   }

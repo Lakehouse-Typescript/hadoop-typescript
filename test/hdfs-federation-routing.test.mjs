@@ -172,3 +172,10 @@ it('translates encryption zones and enclosing roots through router mounts', asyn
     expect(await client.getDataTransferEncryptionKey()).toBeDefined();
   } finally { client?.close(); await router?.close(); await nn?.close(); await rm(root, { recursive: true, force: true }); }
 }, 60_000);
+
+it('keeps leading U+FEFF in length-delimited router fields', () => {
+  const bytes = new ProtobufWriter().writeString(1, '\ufeffname').writeString(2, 'name').toBuffer();
+  const fields = readRouterFields(bytes);
+  expect(routerText(routerField(fields, 1))).toBe('\ufeffname');
+  expect(routerText(routerField(fields, 2))).toBe('name');
+});
