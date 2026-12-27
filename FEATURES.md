@@ -5,6 +5,7 @@
 ## Access filesystems
 
 - Use a common path and filesystem API to work with local files and HDFS.
+- [Look up rows in a Java MapFile](docs/guide.md#read-indexed-rows-from-a-java-mapfile) and batch selected byte ranges on local storage, HDFS and WebHDFS.
 - Configure router mounts, centralized caching and HDFS RPC retries.
 
 ## Submit distributed work

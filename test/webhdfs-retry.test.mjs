@@ -75,9 +75,13 @@ it('fails over from a standby WebHDFS endpoint and preserves large file lengths'
   } finally { await fs.close(); await active.close(); await standby.close(); }
 });
 
-it('retries a failed DataNode read using the excluded-node list', async () => {
+it.each(['disconnect', 'short body', 'oversized body'])('retries a DataNode %s using the excluded-node list', async failure => {
   const data = Buffer.from('hello world!');
-  const failed = await endpoint((request, _response) => request.socket.destroy());
+  const failed = await endpoint((request, response) => {
+    if (failure === 'disconnect') return request.socket.destroy();
+    response.writeHead(200);
+    response.end(failure === 'short body' ? data.subarray(0, 3) : Buffer.concat([data, Buffer.from('extra')]));
+  });
   const healthy = await endpoint((_request, response) => { response.writeHead(200); response.end(data); });
   const requests = [];
   const namenode = await endpoint((request, response) => {

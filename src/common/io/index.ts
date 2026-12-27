@@ -15,6 +15,7 @@ export {
 export type { ProtobufFieldTag } from './protobuf.js';
 export { BytesWritable, Text } from './bytes-writable.js';
 export { NullWritable } from './null-writable.js';
+export { MapFileReader, type MapFileReaderOptions } from './map-file.js';
 export {
   BooleanWritable,
   ByteWritable,

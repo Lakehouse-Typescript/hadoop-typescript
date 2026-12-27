@@ -37,6 +37,28 @@ describe('Hadoop configuration', () => {
     expect(new HadoopConfiguration().has('dfs.replication')).toBe(true);
   });
 
+  it('isolates site files, substitutions, overrides and property sources when reusing defaults', () => {
+    const confDir = directory();
+    const site = join(confDir, 'yarn-site.xml');
+    const host = 'yarn.resourcemanager.hostname';
+    const address = 'yarn.resourcemanager.address';
+    writeFileSync(site, xml(property(host, 'first')));
+    const first = new YarnConfiguration({ confDir, systemProperties: { 'user.name': 'alice' } });
+    first.set('fs.defaultFS', 'hdfs://first');
+    writeFileSync(site, xml(property(host, 'second')));
+    const second = new YarnConfiguration({ confDir, systemProperties: { 'user.name': 'bob' } });
+    expect(first.get(address)).toBe('first:8032');
+    expect(second.get(address)).toBe('second:8032');
+    expect(first.get('hadoop.tmp.dir')).toBe('/tmp/hadoop-alice');
+    expect(second.get('hadoop.tmp.dir')).toBe('/tmp/hadoop-bob');
+    expect(second.get('fs.defaultFS')).toBe('file:///');
+    expect(first.getPropertySources(address)).not.toBe(second.getPropertySources(address));
+    const reloaded = first.reloaded();
+    expect(reloaded.get(address)).toBe('second:8032');
+    expect(reloaded.get('fs.defaultFS')).toBe('hdfs://first');
+    expect(reloaded.get('hadoop.tmp.dir')).toBe('/tmp/hadoop-alice');
+  });
+
   it('merges resources, respects final values and tracks sources', () => {
     const dir = directory();
     writeFileSync(join(dir, 'core-site.xml'), xml(property('locked', 'first', '<final>true</final><source>site</source>') + property('mutable', 'one')));

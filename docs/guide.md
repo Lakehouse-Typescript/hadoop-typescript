@@ -23,6 +23,8 @@ See [command-line usage](#submit-from-the-command-line) for HDFS and YARN exampl
 
 - [Quick start](#quick-start)
 - [Current capabilities](#current-capabilities)
+- [Read indexed rows from a Java MapFile](#read-indexed-rows-from-a-java-mapfile)
+- [Read selected byte ranges](#read-selected-byte-ranges)
 - [HDFS centralized caching](#hdfs-centralized-caching)
 - [HDFS RPC retries](#hdfs-rpc-retries)
 - [Development](#development)
@@ -38,7 +40,8 @@ See [command-line usage](#submit-from-the-command-line) for HDFS and YARN exampl
 ## Current capabilities
 
 - Load the Hadoop 3.5.0 core, HDFS, YARN, and MapReduce default configuration
-  resources.
+  resources. Configurations reuse parsed bundled defaults and load site
+  settings independently. Call `reloaded()` to reread files and retain overrides.
 - Apply Hadoop XML configuration resources in order, including final-property
   protection and variable expansion.
 - Read typed configuration values and record their source resources. Read
@@ -520,6 +523,96 @@ as `bigint` values. Local filesystems report the volume containing the supplied
 path; HDFS reports cluster storage. The bundled NameNode also advertises its
 TypeScript erasure coding implementations through codec discovery.
 
+### Read indexed rows from a Java MapFile
+
+Hadoop's [MapFile](https://hadoop.apache.org/docs/r3.5.0/api/org/apache/hadoop/io/MapFile.html)
+stores a sorted table in a directory with two SequenceFiles, `index` and
+`data`. Open that directory with the key and value
+classes used by the writer. This example reads integer keys and text values
+from the table used by the [Java interoperability check](#development).
+
+```ts
+import { HdfsConfiguration } from 'hadoop-typescript/common/config';
+import { HadoopUri, Path } from 'hadoop-typescript/common/fs';
+import { IntWritable, MapFileReader, Text } from 'hadoop-typescript/common/io';
+import { HdfsFileSystem } from 'hadoop-typescript/hdfs';
+
+const fs = new HdfsFileSystem(new HdfsConfiguration(), new HadoopUri('hdfs', 'nn1.example:8020', '/'));
+try {
+  const table = await MapFileReader.open(fs, new Path('/java/table'), {
+    keyClass: IntWritable, valueClass: Text,
+  });
+  try {
+    const keys = [42, 5, 4, 42].map(id => new IntWritable(id));
+    const rows = await table.getMany(keys);
+    console.log(rows.map(row => row?.toString().split(':')[0] ?? null));
+    // ['row-21', null, 'row-2', 'row-21']
+  } finally {
+    await table.close();
+  }
+} finally {
+  await fs.close();
+}
+```
+
+`get(key)` returns one Writable value or `null` for an absent key.
+`getMany(keys)` preserves request order and gives repeated keys independent
+values. The reader holds the index in memory, finds the selected intervals
+by binary search and reads each interval once per batch. It supports plain,
+record-compressed and block-compressed data. For custom sort orders, supply
+the writer's comparator through the `comparator` option.
+
+For large tables, choose an index interval that fits your memory budget.
+The reader groups selected intervals into 8 MiB batches and reads a larger
+interval on its own. The size limit for the index or a single interval
+is 2,147,483,647 bytes.
+
+An open HDFS reader keeps its file identity and original visible length as
+block locations refresh. It can switch replicas during a read. Reopen the
+table to see a newly published version.
+
+### Read selected byte ranges
+
+Use `readVectored` for disjoint byte ranges and `readFullyAt` to fill an
+existing buffer at a file offset. Both preserve the sequential cursor.
+For example, the first four bytes and final eight bytes of a
+[Parquet file](https://parquet.apache.org/docs/file-format/)
+identify its format and the size of its footer metadata.
+
+```ts
+import type { FileSystem, Path } from 'hadoop-typescript/common/fs';
+
+async function readParquetMetadata(fs: FileSystem, path: Path) {
+  const input = await fs.open(path);
+  try {
+    const size = input.getLength();
+    if (size < 12n) throw new Error('Expected a Parquet header and footer');
+    const [header, trailer] = await input.readVectored([
+      { offset: 0, length: 4 },
+      { offset: size - 8n, length: 8 },
+    ]);
+    if (header?.toString('latin1') !== 'PAR1' || trailer?.toString('latin1', 4) !== 'PAR1') {
+      throw new Error('Expected a Parquet file with a plaintext footer');
+    }
+    const length = trailer.readUInt32LE(0);
+    const offset = size - 8n - BigInt(length);
+    if (offset < 4n) throw new Error('Invalid Parquet metadata length');
+    const metadata = Buffer.alloc(length);
+    await input.readFullyAt(metadata, offset);
+    return metadata;
+  } finally {
+    await input.close();
+  }
+}
+```
+
+Offsets accept `bigint` or safe integers. Results follow request order.
+By default, each batch runs up to four reads concurrently and merges ranges
+with gaps below 16 KiB into reads of up to 1 MiB. Set `concurrency`,
+`minSeekSize` and `maxReadSize` in the second argument to `readVectored` or
+`getMany`. Set `maxReadSize: 0` to issue separate reads. Filesystem statistics
+include bytes fetched across merged gaps.
+
 ### Use with Hadoop services
 
 Java and TypeScript NameNodes, DataNodes and clients can work together. The
@@ -889,9 +982,19 @@ npm run build
 npm test
 ```
 
-To check HDFS interoperability with Hadoop 3.5, set
-`HADOOP_JAVA_CLASSPATH` to the Java client and its dependencies, then run
-`npm run test:java`. The check requires `java` and `javac` on the path.
+To check HDFS interoperability locally, use a JDK with `java` and `javac` on
+the path. Set `HADOOP_JAVA_CLASSPATH` to the Hadoop 3.5 client API, runtime
+and logging jars. With a Hadoop installation, run
+
+```sh
+HADOOP_JAVA_CLASSPATH="$(hadoop classpath --glob)" npm run test:java
+```
+
+The check starts a temporary NameNode and two DataNodes. Java writes a
+replicated file and three indexed MapFiles using plain, record-compressed
+and block-compressed data. TypeScript opens the plain table, stops one
+DataNode and reads selected rows through the same reader. The check reports
+how many bytes those lookups used and verifies rows from both compressed tables.
 
 ## Kerberos and delegation tokens
 

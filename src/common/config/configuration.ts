@@ -24,6 +24,8 @@ interface LoadedResource {
   readonly source?: ConfigurationResource;
 }
 
+// Only bundled defaults are shared. Site resources and variable expansion belong to each configuration.
+const bundledDefaults = new Map<string, readonly ParsedConfigurationProperty[]>();
 const maximumSubstitutions = 20;
 const minimumLong = -(1n << 63n);
 const maximumLong = (1n << 63n) - 1n;
@@ -114,7 +116,7 @@ export class Configuration implements Iterable<ConfigurationEntry> {
       systemProperties: this.systemProperties,
       ...(this.configurationDirectory === undefined ? {} : { confDir: this.configurationDirectory }),
     });
-    configuration.loadDefaults(this.configurationDirectory, [...this.defaultLayers]);
+    configuration.loadDefaults(this.configurationDirectory, [...this.defaultLayers], true);
     for (const resource of this.loadedResources) {
       if (resource.layer !== undefined || resource.source === undefined) continue;
       const source = resource.source;
@@ -355,20 +357,20 @@ export class Configuration implements Iterable<ConfigurationEntry> {
   private loadDefaults(
     confDir: string | undefined,
     layers: readonly ConfigurationLayer[] = this.layers,
+    refreshBundled = false,
   ): void {
     const directory = confDir === undefined ? undefined : resolve(confDir);
     for (const layer of layers) {
       this.defaultLayers.add(layer);
       for (const resourceName of DEFAULT_RESOURCES[layer]) {
         if (resourceName.endsWith('-default.xml')) {
-          const url = new URL(`./resources/${resourceName}`, import.meta.url);
-          const path = fileURLToPath(url);
-          const xml = readFileSync(path, 'utf8');
-          this.loadedResources.push({
-            name: resourceName,
-            layer,
-            properties: this.parseResource(xml, resourceName, path),
-          });
+          let properties = bundledDefaults.get(resourceName);
+          if (properties === undefined || refreshBundled) {
+            const path = fileURLToPath(new URL(`./resources/${resourceName}`, import.meta.url));
+            properties = this.parseResource(readFileSync(path, 'utf8'), resourceName, path);
+            bundledDefaults.set(resourceName, properties);
+          }
+          this.loadedResources.push({ name: resourceName, layer, properties });
         } else if (directory !== undefined) {
           const path = join(directory, resourceName);
           if (existsSync(path)) {
@@ -433,7 +435,7 @@ export class Configuration implements Iterable<ConfigurationEntry> {
             name: property.name,
             value: property.value,
             final: property.final,
-            sources: property.sources,
+            sources: [...property.sources],
           });
         }
         if (property.final) finals.add(property.name);

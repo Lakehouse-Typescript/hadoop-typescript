@@ -44,6 +44,8 @@ submit HDFS and YARN jobs.
 
 ## Guides
 
+- [Read indexed rows from a Java MapFile](docs/guide.md#read-indexed-rows-from-a-java-mapfile)
+- [Read selected byte ranges](docs/guide.md#read-selected-byte-ranges)
 - [Current capabilities](docs/guide.md#current-capabilities)
 - [Router mount administration](docs/guide.md#router-mount-administration)
 - [HDFS centralized caching](docs/guide.md#hdfs-centralized-caching)

@@ -88,6 +88,15 @@ it('encrypts files, reads ranges, and re-encrypts zone keys through a local KMS'
     };
     expect(await read(fs)).toEqual(data.subarray(19, 796));
     expect(await read(web)).toEqual(data.subarray(19, 796));
+    for (const filesystem of [fs, web]) {
+      const input = await filesystem.open(file);
+      const ranges = [{ offset: 6035, length: 215 }, { offset: 2029, length: 64 }, { offset: 17, length: 15 }];
+      try {
+        expect(await input.readVectored(ranges, { maxReadSize: 0 }))
+          .toEqual(ranges.map(({ offset, length }) => data.subarray(offset, offset + length)));
+        expect(input.getPos()).toBe(0);
+      } finally { await input.close(); }
+    }
     const localKmsConfig = new HdfsConfiguration();
     localKmsConfig.set('user.name', userInfo().username);
     localKmsConfig.set('dfs.client.ignore.namenode.default.kms.uri', 'true');

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { FileNotFoundException, HadoopIOException } from '../common/fs/errors.js';
+import { FileNotFoundException, HadoopIOException, UnsupportedOperationException } from '../common/fs/errors.js';
 import type { FileSystem } from '../common/fs/file-system.js';
 import { Path } from '../common/fs/path.js';
 import type { YarnApplicationTaskStatus } from '../yarn/application-master-task-runner.js';
@@ -213,18 +213,30 @@ export function restoreTaskStatus(checkpoint: YarnTaskCheckpoint, recover: boole
 export async function writeAtomicJobArtifact(
   fs: FileSystem, path: Path, bytes: Uint8Array, temporaryDirectory = path.getParent(),
 ): Promise<void> {
+  if (await publishJobArtifact(fs, path, bytes, temporaryDirectory)) return;
+  const existing = await readJobArtifact(fs, path);
+  if (!existing.equals(bytes)) throw new HadoopIOException('Conflicting MapReduce artifact: ' + path);
+}
+
+/** Return false when another attempt has already published this artifact. */
+export async function publishJobArtifact(
+  fs: FileSystem, path: Path, bytes: Uint8Array, temporaryDirectory = path.getParent(),
+): Promise<boolean> {
   if (temporaryDirectory === undefined) throw new HadoopIOException('Job artifact must have a parent: ' + path);
   const temporary = new Path(temporaryDirectory, '.' + path.getName() + '.' + randomUUID() + '.tmp');
   let published = false;
   try {
     await writeJobArtifact(fs, temporary, bytes);
-    if (await fs.exists(path)) {
-      const existing = await readJobArtifact(fs, path);
-      if (!existing.equals(bytes)) throw new HadoopIOException('Conflicting MapReduce artifact: ' + path);
-      return;
+    try {
+      published = await fs.renameFile(temporary, path);
+    } catch (error) {
+      if (!(error instanceof UnsupportedOperationException)) throw error;
+      // Preserve support for custom filesystems with only the original rename API.
+      if (await fs.exists(path)) return false;
+      published = await fs.rename(temporary, path);
+      if (!published && !await fs.exists(path)) throw new HadoopIOException('Could not publish MapReduce artifact: ' + path);
     }
-    if (!await fs.rename(temporary, path)) throw new HadoopIOException('Could not publish MapReduce artifact: ' + path);
-    published = true;
+    return published;
   } finally {
     if (!published) await fs.delete(temporary).catch(() => false);
   }

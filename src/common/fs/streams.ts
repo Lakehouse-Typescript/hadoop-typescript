@@ -1,9 +1,23 @@
 import type { FileHandle } from 'node:fs/promises';
 import { EOFException } from '../io/errors.js';
-import { HadoopIOException } from './errors.js';
+import { HadoopIOException, IllegalArgumentException, UnsupportedOperationException } from './errors.js';
 import type { FileSystemStatistics } from './file-system-statistics.js';
 import { HdfsSyncFlag, hdfsSyncFlags } from '../../hdfs/protocol/sync-flag.js';
-import { UnsupportedOperationException } from './errors.js';
+
+/** A byte range in an open file. */
+export interface FileRange {
+  readonly offset: number | bigint;
+  readonly length: number;
+}
+
+export interface VectoredReadOptions {
+  /** Merge ranges separated by fewer than this many bytes. Defaults to 16 KiB. */
+  readonly minSeekSize?: number;
+  /** Maximum merged size in bytes. Defaults to 1 MiB. Use zero for individual reads. */
+  readonly maxReadSize?: number;
+  /** Maximum simultaneous reads in this batch. Defaults to four. */
+  readonly concurrency?: number;
+}
 
 export interface FSDataInputBackend {
   readAt(buffer: Uint8Array, position: bigint, offset: number, length: number): Promise<number>;
@@ -47,6 +61,14 @@ export class FSDataInputStream {
 
   getPosBigInt(): bigint {
     return this.#position;
+  }
+
+  getLength(): bigint {
+    return this.#length;
+  }
+
+  hasCapability(capability: string): boolean {
+    return capability.toLowerCase() === 'in:readvectored';
   }
 
   seek(position: number | bigint): void {
@@ -104,13 +126,62 @@ export class FSDataInputStream {
   }
 
   async readFully(buffer: Uint8Array, offset = 0, length = buffer.byteLength - offset): Promise<void> {
+    return this.fill(buffer, offset, length);
+  }
+
+  /** Fill a buffer from an absolute file position, preserving the sequential cursor. */
+  async readFullyAt(
+    buffer: Uint8Array,
+    position: number | bigint,
+    offset = 0,
+    length = buffer.byteLength - offset,
+  ): Promise<void> {
+    return this.fill(buffer, offset, length, toPosition(position));
+  }
+
+  /** Read disjoint file ranges in one batch and return independent buffers in request order. */
+  async readVectored(ranges: readonly FileRange[], options: VectoredReadOptions = {}): Promise<Buffer[]> {
+    this.ensureOpen();
+    const { concurrency = 4, minSeekSize = 16 * 1024, maxReadSize = 1024 * 1024 } = options;
+    if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
+      throw new IllegalArgumentException(`Invalid vectored read concurrency: ${concurrency}`);
+    }
+    const groups = groupRanges(ranges, this.#length, minSeekSize, maxReadSize);
+    const results = new Array<Buffer>(ranges.length).fill(Buffer.alloc(0));
+    const failures: unknown[] = [];
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < groups.length && failures.length === 0) {
+        const group = groups[next++]!;
+        try {
+          const data = Buffer.allocUnsafe(Number(group.end - group.start));
+          await this.readFullyAt(data, group.start);
+          for (const range of group.ranges) {
+            const start = Number(range.offset - group.start);
+            results[range.index] = group.ranges.length === 1
+              ? data : Buffer.from(data.subarray(start, start + range.length));
+          }
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+    };
+    // Drain in-flight reads before callers can close the stream on a failed batch.
+    await Promise.all(Array.from({ length: Math.min(concurrency, groups.length) }, worker));
+    if (failures.length > 0) throw failures[0];
+    return results;
+  }
+
+  private async fill(buffer: Uint8Array, offset: number, length: number, position?: bigint): Promise<void> {
     this.ensureOpen();
     validateBufferRange(buffer, offset, length);
-    let remaining = length;
-    while (remaining > 0) {
-      const count = await this.read(buffer, offset + length - remaining, remaining);
-      if (count < 0) throw new EOFException(`Reached end of file after ${length - remaining} of ${length} bytes`);
-      remaining -= count;
+    let done = 0;
+    while (done < length) {
+      const count = position === undefined
+        ? await this.read(buffer, offset + done, length - done)
+        : await this.readAt(buffer, position + BigInt(done), offset + done, length - done);
+      if (count < 0) throw new EOFException(`Reached end of file after ${done} of ${length} bytes`);
+      done += count;
     }
   }
 
@@ -129,6 +200,9 @@ export class FSDataInputStream {
   ): Promise<number> {
     if (this.#backend !== undefined) {
       const result = await this.#backend.readAt(buffer, position, offset, length);
+      if (!Number.isSafeInteger(result) || result < -1 || result > length) {
+        throw new HadoopIOException(`Invalid read result: ${result} for ${length} requested bytes`);
+      }
       if (result > 0) this.statistics?.incrementBytesRead(result);
       return result === 0 ? -1 : result;
     }
@@ -250,6 +324,51 @@ export class FSDataOutputStream {
   private ensureOpen(): void {
     if (this.#closed) throw new HadoopIOException('Output stream is closed');
   }
+}
+
+interface IndexedRange {
+  readonly index: number;
+  readonly offset: bigint;
+  readonly length: number;
+}
+
+interface ReadGroup {
+  readonly start: bigint;
+  end: bigint;
+  readonly ranges: IndexedRange[];
+}
+
+function groupRanges(ranges: readonly FileRange[], fileLength: bigint, minSeek: number, maxSize: number): ReadGroup[] {
+  if (!Number.isSafeInteger(minSeek) || minSeek < 0 || !Number.isSafeInteger(maxSize) || maxSize < 0 || maxSize > 0x7fff_ffff) {
+    throw new IllegalArgumentException(`Invalid vectored read limits: minSeekSize=${minSeek}, maxReadSize=${maxSize}`);
+  }
+  const sorted = Array.from(ranges, (range, index) => {
+    if (range == null || !Number.isSafeInteger(range.length) || range.length < 0 || range.length > 0x7fff_ffff) {
+      throw new IllegalArgumentException(`Invalid file range at index ${index}`);
+    }
+    const offset = toPosition(range.offset);
+    if (offset + BigInt(range.length) > fileLength) {
+      throw new EOFException(`Range at index ${index} extends beyond file length ${fileLength}`);
+    }
+    return { index, offset, length: range.length };
+  }).sort((a, b) => a.offset < b.offset ? -1 : a.offset > b.offset ? 1 : 0);
+
+  const groups: ReadGroup[] = [];
+  for (const range of sorted) {
+    if (range.length === 0) continue;
+    const group = groups.at(-1);
+    const end = range.offset + BigInt(range.length);
+    if (group !== undefined && range.offset < group.end) {
+      throw new IllegalArgumentException(`Overlapping file ranges at offset ${range.offset}`);
+    }
+    if (group !== undefined && range.offset - group.end < BigInt(minSeek) && end - group.start <= BigInt(maxSize)) {
+      group.end = end;
+      group.ranges.push(range);
+    } else {
+      groups.push({ start: range.offset, end, ranges: [range] });
+    }
+  }
+  return groups;
 }
 
 function isInputBackend(source: FileHandle | FSDataInputBackend): source is FSDataInputBackend {

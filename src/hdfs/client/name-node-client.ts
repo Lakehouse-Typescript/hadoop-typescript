@@ -196,6 +196,7 @@ export interface HdfsReadRangeOptions {
 
 interface HdfsReadSourceState {
   readonly readEncryptedDataAsIs?: boolean;
+  readonly status?: FileStatus;
   file?: Promise<HdfsOpenedFile>;
   currentDataNodeUuid?: string;
   readonly preferredDataNodeByBlock: Map<string, string>;
@@ -213,10 +214,10 @@ interface HdfsOpenedFile {
   readonly encryptionInfo?: HdfsFileEncryptionInfo;
   readonly erasureCodingPolicy?: HdfsErasureCodingPolicy;
   path: Path;
-  length: bigint;
+  readonly length: bigint;
   lastBlock?: HdfsLocatedBlock;
-  /** Located blocks by file offset, collected as reads reach them. */
-  readonly blocks: Map<bigint, HdfsLocatedBlock>;
+  /** Sparse, ordered by file offset as ranges are fetched. */
+  readonly blocks: HdfsLocatedBlock[];
 }
 
 interface HdfsReadSession {
@@ -1106,12 +1107,13 @@ export class HdfsNameNodeClient {
   ): HdfsReadSession {
     const sourcePath = this.#resolvePath(path);
     const sourceState: HdfsReadSourceState = {
+      ...(options.status === undefined ? {} : { status: options.status }),
       ...(options.readEncryptedDataAsIs === undefined ? {} : { readEncryptedDataAsIs: options.readEncryptedDataAsIs }),
       preferredDataNodeByBlock: new Map(),
       recentBlockKeys: [],
     };
     return {
-      getLength: async () => (await this.openForRead(sourcePath, 0n, 0n, {}, sourceState, options.status)).length,
+      getLength: async () => (await this.openForRead(sourcePath, 0n, 0n, {}, sourceState)).length,
       readAt: (offset, length) => this.readRangeInternal(sourcePath, offset, length, {}, sourceState),
       seekToNewSource: (position) => this.seekToNewSourceInternal(sourcePath, position, sourceState),
       close: async () => {
@@ -1200,10 +1202,9 @@ export class HdfsNameNodeClient {
   /** Returns the file that a read session is pinned to, and opens it on first use. */
   private openForRead(
     path: Path, start: bigint, length: bigint, options: HdfsReadRangeOptions, sourceState: HdfsReadSourceState,
-    knownStatus?: FileStatus,
   ): Promise<HdfsOpenedFile> {
     if (sourceState.file === undefined) {
-      const opening = this.openForReadInternal(path, start, length, options, knownStatus);
+      const opening = this.openForReadInternal(path, start, length, options, sourceState.status);
       sourceState.file = opening;
       opening.catch(() => { if (sourceState.file === opening) delete sourceState.file; });
     }
@@ -1214,23 +1215,22 @@ export class HdfsNameNodeClient {
     path: Path, start: bigint, length: bigint, options: HdfsReadRangeOptions, knownStatus?: FileStatus,
   ): Promise<HdfsOpenedFile> {
     const status = knownStatus ?? await this.getReadableFileStatus(path, options.rpcCall);
-    const located = await this.getBlockLocations(path, start, this.getLocationWindow(length), options.rpcCall);
-    if (located === undefined) throw new IOException(`NameNode returned no block locations for ${path}`);
+    const identity = { fileId: status.getFileId(), path };
+    const located = await this.locateOpenedFile(identity, start, length, options);
     const erasureCodingPolicy = located.erasureCodingPolicy
-      ?? (status.isErasureCoded() ? await this.getErasureCodingPolicy(path, options.rpcCall) : undefined);
+      ?? (status.isErasureCoded() ? await this.getErasureCodingPolicy(identity.path, options.rpcCall) : undefined);
     if (status.isErasureCoded() && erasureCodingPolicy === undefined) {
       throw new IOException(`NameNode returned no erasure coding policy for ${path}`);
     }
     const visible = await this.resolveVisibleBlocks(located, options);
     const file: HdfsOpenedFile = {
-      fileId: status.getFileId(),
+      ...identity,
       encrypted: status.isEncrypted(),
       ...(located.fileEncryptionInfo === undefined ? {} : { encryptionInfo: located.fileEncryptionInfo }),
       ...(erasureCodingPolicy === undefined ? {} : { erasureCodingPolicy }),
-      path,
       length: visible.fileLength,
       ...(visible.lastBlock === undefined ? {} : { lastBlock: visible.lastBlock }),
-      blocks: new Map(),
+      blocks: [],
     };
     addLocatedBlocks(file, located.blocks, visible.lastBlock);
     return file;
@@ -1258,8 +1258,9 @@ export class HdfsNameNodeClient {
     const visible = await this.resolveVisibleBlocks(located, options);
     const { lastBlock } = visible;
     for (const block of lastBlock === undefined ? located.blocks : [...located.blocks, lastBlock]) {
-      const known = file.blocks.get(block.fileOffset);
-      if (known !== undefined && known.blockId !== block.blockId) {
+      const known = file.blocks[blockIndexAtOrBefore(file.blocks, block.fileOffset)];
+      if (known?.fileOffset === block.fileOffset
+        && (known.blockId !== block.blockId || known.blockPoolId !== block.blockPoolId)) {
         throw new IOException(`The blocks of HDFS file ${file.path} changed while it was being read`);
       }
     }
@@ -1271,24 +1272,25 @@ export class HdfsNameNodeClient {
       addLocatedBlocks(file, located.blocks, file.lastBlock);
       return;
     }
-    file.length = visible.fileLength;
     if (lastBlock !== undefined) file.lastBlock = lastBlock;
     addLocatedBlocks(file, located.blocks, lastBlock);
   }
 
   private async locateOpenedFile(
-    file: HdfsOpenedFile, start: bigint, length: bigint, options: HdfsReadRangeOptions,
+    file: Pick<HdfsOpenedFile, 'path' | 'fileId'>, start: bigint, length: bigint, options: HdfsReadRangeOptions,
   ): Promise<HdfsLocatedBlocks> {
     const paths = [file.path];
     if (file.fileId !== 0n && !isRawHdfsPath(file.path) && !isSnapshotHdfsPath(file.path)) {
-      paths.push(this.#resolvePath(`/.reserved/.inodes/${file.fileId}`));
+      const inode = this.#resolvePath(`/.reserved/.inodes/${file.fileId}`);
+      if (!inode.equals(file.path)) paths.push(inode);
     }
     for (const path of paths) {
       try {
         // The status comes second, so that a file which was replaced before its blocks were listed is noticed.
         const located = await this.getBlockLocations(path, start, this.getLocationWindow(length), options.rpcCall);
         const status = await this.getFileInfo(path, options.rpcCall);
-        if (located === undefined || status?.getFileId() !== file.fileId) continue;
+        if (status?.getFileId() !== file.fileId) continue;
+        if (located === undefined) throw new IOException(`NameNode returned no block locations for ${path}`);
         file.path = path;
         return located;
       } catch (error) {
@@ -1307,7 +1309,7 @@ export class HdfsNameNodeClient {
       block = findLocatedBlock(file, position);
     }
     if (block === undefined) {
-      const gap = [...file.blocks.values()].some((other) => other.fileOffset > position);
+      const gap = (file.blocks.at(-1)?.fileOffset ?? 0n) > position;
       throw new IOException(`HDFS block map ${gap ? 'has a gap' : 'ended'} at file offset ${position}`);
     }
     return block;
@@ -1347,12 +1349,14 @@ export class HdfsNameNodeClient {
     const end = start + readLength;
 
     const dataTransferProtection = await this.getDataTransferProtection(options.rpcCall);
+    const useDataNodeHostname = options.useDataNodeHostname
+      ?? this.#configuration.getBoolean('dfs.client.use.datanode.hostname', false);
     const blockReadOptions = {
       clientName: this.#clientName,
       ...(dataTransferProtection === undefined ? {} : { dataTransferProtection }),
       ...(options.verifyChecksum === undefined ? {} : { verifyChecksum: options.verifyChecksum }),
       ...(options.dataNodeConnectTimeoutMs === undefined ? {} : { connectTimeoutMs: options.dataNodeConnectTimeoutMs }),
-      ...(options.dataNodeSocketTimeoutMs === undefined ? {} : { socketTimeoutMs: options.dataNodeSocketTimeoutMs }),
+      socketTimeoutMs: options.dataNodeSocketTimeoutMs ?? this.#configuration.getInt('dfs.client.socket-timeout', 60_000),
       ...(options.maximumPacketSize === undefined ? {} : { maximumPacketSize: options.maximumPacketSize }),
     };
     const reportedCorruption = new Set<string>();
@@ -1370,10 +1374,10 @@ export class HdfsNameNodeClient {
       if (block.corrupt) throw new IOException(`NameNode marked block ${block.blockId} as corrupt`);
       return erasureCodingPolicy === undefined
         ? readContiguousBlockRange(
-          block, blockOffset, rangeLength, blockReadOptions, options.useDataNodeHostname === true, sourceState, reportCorruption,
+          block, blockOffset, rangeLength, blockReadOptions, useDataNodeHostname, sourceState, reportCorruption,
         )
         : readStripedBlockGroupRange(
-          block, erasureCodingPolicy, blockOffset, rangeLength, blockReadOptions, options.useDataNodeHostname === true,
+          block, erasureCodingPolicy, blockOffset, rangeLength, blockReadOptions, useDataNodeHostname,
           sourceState, reportCorruption,
         );
     };
@@ -1396,7 +1400,7 @@ export class HdfsNameNodeClient {
       }
       position += rangeLength;
     }
-    const bytes = Buffer.concat(output, Number(readLength));
+    const bytes = output.length === 1 ? output[0]! : Buffer.concat(output, Number(readLength));
     if (encryptionInfo === undefined) return bytes;
     if (sourceState.decryption === undefined) {
       const decryption = { info: encryptionInfo, key: this.getDataEncryptionKey(encryptionInfo, options.rpcCall) };
@@ -2430,16 +2434,29 @@ function isSnapshotHdfsPath(path: Path): boolean {
 }
 
 function addLocatedBlocks(file: HdfsOpenedFile, blocks: readonly HdfsLocatedBlock[], lastBlock?: HdfsLocatedBlock): void {
-  for (const block of blocks) file.blocks.set(block.fileOffset, block);
-  // The NameNode does not know how much of an open last block the DataNodes have stored.
-  if (lastBlock !== undefined) file.blocks.set(lastBlock.fileOffset, lastBlock);
+  const insert = (block: HdfsLocatedBlock): void => {
+    const index = blockIndexAtOrBefore(file.blocks, block.fileOffset);
+    if (file.blocks[index]?.fileOffset === block.fileOffset) file.blocks[index] = block;
+    else file.blocks.splice(index + 1, 0, block);
+  };
+  for (const block of blocks) insert(block);
+  // The DataNode's visible length takes precedence for the open last block.
+  if (lastBlock !== undefined) insert(lastBlock);
+}
+
+function blockIndexAtOrBefore(blocks: readonly HdfsLocatedBlock[], position: bigint): number {
+  let low = 0, high = blocks.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (blocks[middle]!.fileOffset <= position) low = middle + 1;
+    else high = middle;
+  }
+  return low - 1;
 }
 
 function findLocatedBlock(file: HdfsOpenedFile, position: bigint): HdfsLocatedBlock | undefined {
-  for (const block of file.blocks.values()) {
-    if (block.fileOffset <= position && position < block.fileOffset + block.numBytes) return block;
-  }
-  return undefined;
+  const block = file.blocks[blockIndexAtOrBefore(file.blocks, position)];
+  return block !== undefined && position < block.fileOffset + block.numBytes ? block : undefined;
 }
 
 function decodeGetFileInfoResponse(data: Uint8Array, path: Path): FileStatus | undefined {

@@ -30,8 +30,18 @@ const files = new Set((reports[0]?.files ?? []).map((file) => file.path));
 for (const [name, target] of entries) {
   if (!files.has(target)) throw new Error(`The packed archive does not include ${name} target ${target}`);
 }
+for (const [name, conditions] of Object.entries(manifest.exports)) {
+  for (const target of Object.values(conditions)) {
+    if (!target.startsWith('./') || !files.has(target.slice(2))) {
+      throw new Error(`Missing package export ${name} target ${target}`);
+    }
+  }
+}
+for (const guide of ['FEATURES.md', 'docs/index.md', 'docs/guide.md']) {
+  if (!files.has(guide)) throw new Error(`Missing packaged guide ${guide}`);
+}
 if ([...files].some((path) => /(^|\/)(?:tests?|benchmarks?|coverage)(?:\/|$)/u.test(path))) {
   throw new Error('The packed archive contains test or benchmark files.');
 }
 
-console.log(`${manifest.name} package includes its executable targets and excludes tests.`);
+console.log(`${manifest.name} package verified its executables, exports, types and guides.`);

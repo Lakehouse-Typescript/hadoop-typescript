@@ -17,7 +17,7 @@ import { MRJobConfig } from '../job-config.js';
 import {
   readJobArtifact, taskAttemptDirectory, type YarnJobManifest,
 } from '../yarn-job-artifacts.js';
-import { writeAtomicJobArtifact, type YarnTaskResult } from '../yarn-job-recovery.js';
+import { publishJobArtifact, writeAtomicJobArtifact, type YarnTaskResult } from '../yarn-job-recovery.js';
 import {
   historyUnion, writeHadoopJobHistory, type HadoopHistoryFormat, type HadoopJobHistoryEvent,
 } from './hadoop-history-format.js';
@@ -85,8 +85,15 @@ export class YarnJobHistory {
       host: process.env.NM_HOST ?? hostname(), port: port(process.env.NM_PORT),
       httpPort: port(process.env.NM_HTTP_PORT),
     };
-    await writeAtomicJobArtifact(this.fs, new Path(new Path(this.directory, 'history-apps'), 'app-' + this.#application + '.json'),
-      Buffer.from(JSON.stringify(entry)));
+    const path = new Path(new Path(this.directory, 'history-apps'), 'app-' + this.#application + '.json');
+    if (await publishJobArtifact(this.fs, path, Buffer.from(JSON.stringify(entry)))) return;
+    // A replay of this attempt keeps the start time recorded by the first writer.
+    const saved = JSON.parse((await readJobArtifact(this.fs, path)).toString('utf8')) as ApplicationStart | null;
+    if (saved?.id !== entry.id || saved.containerId !== entry.containerId || saved.host !== entry.host
+      || saved.port !== entry.port || saved.httpPort !== entry.httpPort
+      || !Number.isSafeInteger(saved.timeMs) || saved.timeMs < 0) {
+      throw new HadoopIOException('Conflicting MapReduce application start: ' + path);
+    }
   }
 
   async record(status: YarnApplicationTaskStatus): Promise<void> {

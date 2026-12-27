@@ -11,8 +11,9 @@ import { withWebHdfs } from './helpers/webhdfs-test-server.mjs';
 const user = userInfo().username;
 
 async function uploadLocation(port, path, params = '') {
+  // Keep the redirect socket separate from the interrupted upload and its retry.
   const response = await fetch(`http://127.0.0.1:${port}/webhdfs/v1${path}?op=CREATE&user.name=${user}${params}`,
-    { method: 'PUT', redirect: 'manual' });
+    { method: 'PUT', redirect: 'manual', headers: { connection: 'close' } });
   expect(response.status).toBe(307);
   return new URL(response.headers.get('location'));
 }
@@ -21,19 +22,20 @@ it('closes the partial file when a client drops its upload', () => withWebHdfs(a
   const data = Buffer.alloc(200_000, 7), location = await uploadLocation(port, '/partial');
   const socket = connect(port, '127.0.0.1');
   await once(socket, 'connect');
-  socket.write(`PUT ${location.pathname}${location.search} HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n`);
-  socket.write(data);
-  await waitFor(async () => await client.getFileInfo('/partial') !== undefined);
-  await sleep(100);
-  socket.destroy();
+  try {
+    socket.write(`PUT ${location.pathname}${location.search} HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n`);
+    socket.write(data);
+    await waitFor(async () => await client.getFileInfo('/partial') !== undefined);
+    await waitFor(async () => (await client.readRange('/partial', 0n, 1n)).length === 1);
+  } finally { socket.destroy(); }
   await waitFor(async () => !(await client.getBlockLocations('/partial', 0n, 1n)).underConstruction);
   const stored = await client.readRange('/partial');
   expect(stored.length).toBeGreaterThan(0);
-  expect(stored).toEqual(data.subarray(0, stored.length));
+  expect(stored.equals(data.subarray(0, stored.length))).toBe(true);
 
   const retry = await fetch(await uploadLocation(port, '/partial', '&overwrite=true'), { method: 'PUT', body: data });
   expect(retry.status).toBe(201);
-  expect(await client.readRange('/partial')).toEqual(data);
+  expect((await client.readRange('/partial')).equals(data)).toBe(true);
 }));
 
 it('does not limit how long an upload may take', async () => {

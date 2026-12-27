@@ -5,6 +5,8 @@ TypeScript APIs and command-line tools.
 
 ## HDFS
 
+- [Read indexed rows from a Java MapFile](guide.md#read-indexed-rows-from-a-java-mapfile)
+- [Read selected byte ranges](guide.md#read-selected-byte-ranges)
 - [Current capabilities](guide.md#current-capabilities)
 - [Router mount administration](guide.md#router-mount-administration)
 - [Centralized caching](guide.md#hdfs-centralized-caching)

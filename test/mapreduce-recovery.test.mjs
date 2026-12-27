@@ -1,16 +1,64 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import { YarnConfiguration } from '../src/common/config/index.js';
-import { FileNotFoundException, FileSystem, Path } from '../src/common/fs/index.js';
+import { FileNotFoundException, FileSystem, Path, UnsupportedOperationException } from '../src/common/fs/index.js';
+import { YarnJobHistory } from '../src/mapreduce/history/yarn-job-history.js';
 import { YarnJobRecovery, restoreTaskStatus, writeAtomicJobArtifact, markPublication,
   publicationMatches, removePublicationMarker } from '../src/mapreduce/yarn-job-recovery.js';
 import { taskAttemptDirectory, uploadSegment, downloadSegment } from '../src/mapreduce/yarn-job-artifacts.js';
 import { YarnMapReduceSpeculator } from '../src/mapreduce/yarn-speculator.js';
 import { YarnTaskProgressReporter, readYarnTaskProgress } from '../src/mapreduce/yarn-task-progress.js';
+
+it('publishes immutable checkpoints with one winner and cleans up simultaneous retries', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'mr-checkpoint-'));
+  const path = new Path(root, 'result'), fs = FileSystem.get(path, new YarnConfiguration());
+  try {
+    const publish = value => writeAtomicJobArtifact(fs, path, Buffer.from(value));
+    const rename = vi.spyOn(fs, 'renameFile');
+    const results = await Promise.allSettled(['a', 'b', 'b', 'a'].map(publish));
+    const winner = await readFile(join(root, 'result'), 'utf8');
+    expect(['a', 'b']).toContain(winner);
+    expect(rename).toHaveBeenCalledTimes(4);
+    expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(2);
+    for (const failure of results.filter(r => r.status === 'rejected')) expect(failure.reason.message).toMatch(/Conflicting/);
+    expect(await readdir(root)).toEqual(['result']);
+    rename.mockRejectedValue(new UnsupportedOperationException('legacy rename'));
+    await publish(winner);
+    await expect(publish('other')).rejects.toThrow(/Conflicting/);
+    await fs.delete(path);
+    await publish('other');
+    expect(await readFile(join(root, 'result'), 'utf8')).toBe('other');
+    rename.mockRejectedValue(new Error('permission denied'));
+    await expect(publish('other')).rejects.toThrow(/permission denied/);
+    expect(await readdir(root)).toEqual(['result']);
+  } finally { vi.restoreAllMocks(); await fs.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('retains the first YARN start time on replay and rejects a different attempt identity', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'mr-history-'));
+  const config = new YarnConfiguration(), directory = new Path(root), fs = FileSystem.get(directory, config);
+  const attempt = { applicationId: { clusterTimestamp: 123n, id: 1 }, attemptId: 2 };
+  const start = () => new YarnJobHistory(fs, directory, { jobId: 'job_123_0001' }, config, attempt).start();
+  try {
+    await Promise.all([start(), start()]);
+    const file = join(root, 'history-apps', 'app-2.json');
+    const saved = { ...JSON.parse(await readFile(file, 'utf8')), timeMs: 123 };
+    await writeFile(file, JSON.stringify(saved));
+    await start();
+    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual(saved);
+    for (const change of [{ id: 'another' }, { containerId: 'other' }, { host: 'other' }, { timeMs: -1 }]) {
+      const conflict = JSON.stringify({ ...saved, ...change });
+      await writeFile(file, conflict);
+      await expect(start()).rejects.toThrow(/Conflicting MapReduce application start/);
+      expect(await readFile(file, 'utf8')).toBe(conflict);
+    }
+    expect(await readdir(join(root, 'history-apps'))).toEqual(['app-2.json']);
+  } finally { await fs.close(); await rm(root, { recursive: true, force: true }); }
+});
 
 it('recovers task checkpoints and publishes shuffle segments atomically', async () => {
   const root = await mkdtemp(join(tmpdir(), 'mr-recovery-'));

@@ -30,6 +30,8 @@ it('reads aligned ranges, reuses cached bytes, and validates DataNode responses'
     const name = url.pathname.split('/').at(-1);
     if (op === 'GETFILESTATUS') return json({ FileStatus: status });
     if (op !== 'OPEN') return json({}, 400);
+    if (name === 'short') { response.writeHead(200); response.end(bytes.subarray(0, 2)); return; }
+    if (name === 'oversized') { response.writeHead(200); response.end(bytes); return; }
     if (name === 'bad-header') { response.writeHead(200, { 'x-hadoop-feinfo': 'invalid!' }); response.end(bytes); return; }
     if (name === 'scheme') { response.writeHead(307, { location: 'https://example.invalid/data' }); response.end(); return; }
     if (name === 'plain') {
@@ -53,8 +55,12 @@ it('reads aligned ranges, reuses cached bytes, and validates DataNode responses'
         expect(actual).toEqual(bytes.subarray(offset, offset + length));
       }
       expect(ranges).toEqual([[16, 11], [32, 11]]);
+      const parts = await stream.readVectored([{ offset: 90, length: 6 }, { offset: 3, length: 3 }], { maxReadSize: 0 });
+      expect(parts).toEqual([bytes.subarray(90), bytes.subarray(3, 6)]);
+      expect(stream.getPos()).toBe(39);
     } finally { await stream.close(); }
-    for (const [name, error] of [['forbidden', AccessControlException], ['missing', FileNotFoundException],
+    for (const [name, error] of [['short', /returned 2 of 8/], ['oversized', /exceeded.*8/],
+      ['forbidden', AccessControlException], ['missing', FileNotFoundException],
       ['redirect', /Unexpected WebHDFS DataNode redirect/], ['inconsistent', /inconsistent encryption metadata/],
       ['bad-header', /base64/], ['scheme', /transport scheme/]]) {
       const input = await fs.open(new Path('/' + name));

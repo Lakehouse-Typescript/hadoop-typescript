@@ -38,6 +38,8 @@
     "scripts/build-gssapi.mjs",
     "scripts/build-cache-lock.mjs",
     "README.md",
+    "FEATURES.md",
+    "docs",
     "ROADMAP.md",
     "LICENSE",
     "NOTICE",

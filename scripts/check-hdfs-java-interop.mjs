@@ -6,7 +6,9 @@ import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { HdfsConfiguration } from '../dist/common/config/index.js';
-import { HdfsDataNodeServer, HdfsNameNodeClient, HdfsNameNodeServer } from '../dist/hdfs/index.js';
+import { HadoopUri, Path } from '../dist/common/fs/index.js';
+import { IntWritable, MapFileReader, Text } from '../dist/common/io/index.js';
+import { HdfsDataNodeServer, HdfsFileSystem, HdfsNameNodeClient, HdfsNameNodeServer } from '../dist/hdfs/index.js';
 
 const classpath = process.env.HADOOP_JAVA_CLASSPATH;
 if (!classpath) {
@@ -41,7 +43,7 @@ for (const [key, value] of Object.entries({
 const blockPoolId = 'BP-java-interop';
 const nameNode = new HdfsNameNodeServer({ namespaceDirectory: join(root, 'nn'), blockPoolId, configuration, port: 0 });
 const nodes = [];
-let client;
+let client, fs, table;
 try {
   const source = fileURLToPath(new URL('../test/interop/HdfsClientInterop.java', import.meta.url));
   await run('javac', ['-cp', classpath, '-d', root, source]);
@@ -74,7 +76,38 @@ try {
   for (let i = 0; i < expected.length; i++) expected[i] = i % 251;
   assert.deepEqual(await client.readRange('/java/renamed'), expected);
   console.log('Hadoop Java and TypeScript HDFS round trip passed.');
+
+  fs = new HdfsFileSystem(configuration, new HadoopUri('hdfs', '127.0.0.1:' + port, '/'));
+  const locations = await client.getBlockLocations('/java/table/data', 0, 1);
+  const replicas = locations.blocks[0].locations;
+  assert.equal(replicas.length, 2);
+  table = await MapFileReader.open(fs, new Path('/java/table'), { keyClass: IntWritable, valueClass: Text });
+  const row = id => 'row-' + (id / 2) + ':' + 'x'.repeat(2048);
+  assert.equal((await table.get(new IntWritable(42))).toString(), row(42));
+  const first = nodes.find(node => node.getInfo().datanodeUuid === replicas[0].datanodeUuid);
+  assert.ok(first);
+  await first.close();
+  const keys = [252, 4, 8, 150, 5, 4];
+  const values = await table.getMany(keys.map(id => new IntWritable(id)));
+  assert.deepEqual(values.map(value => value?.toString() ?? null), keys.map(id => id % 2 ? null : row(id)));
+  const { bytesRead } = fs.getStatistics().snapshot();
+  assert.ok(bytesRead < locations.fileLength / 4n);
+  console.log(`MapFile recovery passed with one DataNode offline. Read ${bytesRead} bytes including the index for a ${locations.fileLength}-byte data file.`);
+  for (const type of ['RECORD', 'BLOCK']) {
+    const compressed = await MapFileReader.open(fs, new Path('/java/table-' + type), {
+      keyClass: IntWritable, valueClass: Text,
+    });
+    try {
+      assert.equal((await compressed.get(new IntWritable(6))).toString(), row(6));
+      const ids = [254, 8, 6, 21, 14, 22, 6, 0, 256];
+      const rows = await compressed.getMany(ids.map(id => new IntWritable(id)));
+      assert.deepEqual(rows.map(value => value?.toString() ?? null), ids.map(id => id % 2 || id >= 256 ? null : row(id)));
+      console.log(`${type} MapFile lookups passed.`);
+    } finally { await compressed.close(); }
+  }
 } finally {
+  await table?.close();
+  await fs?.close();
   client?.close();
   await Promise.allSettled(nodes.map((node) => node.close()));
   await nameNode.close();

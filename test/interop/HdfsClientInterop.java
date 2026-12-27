@@ -5,6 +5,10 @@ import org.apache.hadoop.fs.FSDataInputStream;
 import org.apache.hadoop.fs.FSDataOutputStream;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.io.IntWritable;
+import org.apache.hadoop.io.MapFile;
+import org.apache.hadoop.io.SequenceFile;
+import org.apache.hadoop.io.Text;
 
 public class HdfsClientInterop {
   public static void main(String[] args) throws Exception {
@@ -31,6 +35,28 @@ public class HdfsClientInterop {
       }
       if (!Arrays.equals(actual, expected)) throw new AssertionError("content");
       if (!fs.rename(path, new Path(directory, "renamed"))) throw new AssertionError("rename");
+
+      MapFile.Writer.setIndexInterval(config, 4);
+      // Three rows per compressed block puts some indexed keys in the middle of a block.
+      config.setInt("io.seqfile.compress.blocksize", 5000);
+      for (SequenceFile.CompressionType type : SequenceFile.CompressionType.values()) {
+        String name = type == SequenceFile.CompressionType.NONE ? "table" : "table-" + type;
+        Path table = fs.makeQualified(new Path(directory, name));
+        try (MapFile.Writer writer = new MapFile.Writer(config, table,
+            MapFile.Writer.keyClass(IntWritable.class), MapFile.Writer.valueClass(Text.class),
+            MapFile.Writer.compression(type))) {
+          for (int row = 0; row < 128; row++) {
+            writer.append(new IntWritable(2 * row), new Text("row-" + row + ":" + "x".repeat(2048)));
+          }
+        }
+        try (MapFile.Reader reader = new MapFile.Reader(table, config)) {
+          Text value = new Text();
+          if (reader.get(new IntWritable(42), value) == null || !value.toString().startsWith("row-21:")) {
+            throw new AssertionError("indexed lookup " + type);
+          }
+          if (reader.get(new IntWritable(5), value) != null) throw new AssertionError("missing key " + type);
+        }
+      }
     }
   }
 }

@@ -33,7 +33,7 @@ import {
   type HadoopKerberosHttpAuthenticator,
 } from '../../common/security/index.js';
 import { HadoopUri, Path } from '../../common/fs/path.js';
-import { ChecksumType, IOException } from '../../common/io/index.js';
+import { ChecksumType, EOFException, IOException } from '../../common/io/index.js';
 import { HdfsStorageType } from '../protocol/block-locations.js';
 import {
   decodeHdfsFileEncryptionInfo, sameHdfsFileEncryptionInfo, type HdfsFileEncryptionInfo,
@@ -1175,7 +1175,7 @@ export class WebHdfsFileSystem extends FileSystem {
   }
 
   async #readRange(path: Path, offset: bigint, length: number): Promise<WebHdfsReadRange> {
-    let excludedDataNodes: string[] = [];
+    const excludedDataNodes: string[] = [];
     let retries = 0;
     let failovers = 0;
     while (true) {
@@ -1185,36 +1185,30 @@ export class WebHdfsFileSystem extends FileSystem {
         length: String(length),
         ...(excludedDataNodes.length === 0 ? {} : { excludeDatanodes: excludedDataNodes.join(',') }),
       });
-      const fileEncryptionInfo = decodeFileEncryptionInfoHeader(response.headers.get('x-hadoop-feinfo'));
+      const fileEncryptionInfo = await readEncryptionHeader(response);
       const endpointIndex = this.#currentEndpointIndex;
       const generation = this.#failoverGeneration;
       const location = response.headers.get('location');
-      if (location === null) {
-        if (response.status >= 400) throw await decodeWebHdfsError(response);
-        return {
-          bytes: Buffer.from(await response.arrayBuffer()),
-          ...(fileEncryptionInfo === undefined ? {} : { fileEncryptionInfo }),
-        };
-      }
-
-      const target = new URL(location);
-      if (target.protocol !== `${this.#transportScheme}:`) {
+      const target = location === null ? undefined : new URL(location);
+      if (target !== undefined && target.protocol !== `${this.#transportScheme}:`) {
         throw new IOException(`WebHDFS OPEN redirect changed transport scheme to ${target.protocol}`);
       }
       try {
-        const dataResponse = await this.#fetch(target, { method: 'GET', redirect: 'manual' });
+        const dataResponse = target === undefined ? response : await this.#fetch(target, { method: 'GET', redirect: 'manual' });
         if (dataResponse.status >= 400) throw await decodeWebHdfsError(dataResponse);
         if (dataResponse.status >= 300 && dataResponse.status < 400) {
+          await discardResponse(dataResponse);
           throw new IOException(`Unexpected WebHDFS DataNode redirect: ${dataResponse.status}`);
         }
-        const dataNodeEncryption = decodeFileEncryptionInfoHeader(dataResponse.headers.get('x-hadoop-feinfo'));
+        const dataNodeEncryption = target === undefined ? undefined : await readEncryptionHeader(dataResponse);
         if (fileEncryptionInfo !== undefined && dataNodeEncryption !== undefined
           && !sameHdfsFileEncryptionInfo(fileEncryptionInfo, dataNodeEncryption)) {
+          await discardResponse(dataResponse);
           throw new IOException(`WebHDFS returned inconsistent encryption metadata for ${path}`);
         }
         const encryption = dataNodeEncryption ?? fileEncryptionInfo;
         return {
-          bytes: Buffer.from(await dataResponse.arrayBuffer()),
+          bytes: await readRangeBody(dataResponse, length),
           ...(encryption === undefined ? {} : { fileEncryptionInfo: encryption }),
         };
       } catch (error) {
@@ -1227,7 +1221,7 @@ export class WebHdfsFileSystem extends FileSystem {
         if ((disposition === 'failover' && !this.#isHa)
           || !this.#canRetry(retries, failovers, disposition)) throw error;
         retries += 1;
-        excludedDataNodes.push(target.host);
+        if (target !== undefined) excludedDataNodes.push(target.host);
         if (disposition === 'failover') {
           failovers += 1;
           await delay(calculateRetryDelay(this.#retrySleepBaseMs, failovers - 1, this.#retrySleepMaxMs));
@@ -1823,8 +1817,15 @@ function numberToSafeInteger(value: unknown, name: string): number {
   throw new IOException(`GETSERVERDEFAULTS ${name} is not a safe integer`);
 }
 
-function decodeFileEncryptionInfoHeader(header: string | null): HdfsFileEncryptionInfo | undefined {
-  return header === null ? undefined : decodeHdfsFileEncryptionInfo(decodeHdfsBase64(header, 'X-Hadoop-feInfo'));
+async function readEncryptionHeader(response: Response): Promise<HdfsFileEncryptionInfo | undefined> {
+  const header = response.headers.get('x-hadoop-feinfo');
+  if (header === null) return undefined;
+  try {
+    return decodeHdfsFileEncryptionInfo(decodeHdfsBase64(header, 'X-Hadoop-feInfo'));
+  } catch (error) {
+    await discardResponse(response);
+    throw error;
+  }
 }
 
 async function readJsonResponse(response: Response): Promise<Record<string, unknown>> {
@@ -1844,6 +1845,29 @@ async function readJsonResponseValue(response: Response): Promise<unknown> {
 
 async function discardResponse(response: Response): Promise<void> {
   await response.body?.cancel().catch(() => {});
+}
+
+/** A short OPEN body is a failed transfer, even when it ends on a valid HTTP chunk boundary. */
+async function readRangeBody(response: Response, length: number): Promise<Buffer> {
+  const bytes = Buffer.allocUnsafe(length);
+  let offset = 0;
+  if (response.body !== null) {
+    const reader = response.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value.byteLength > length - offset) {
+          await reader.cancel().catch(() => {});
+          throw new IOException(`WebHDFS OPEN response exceeded the requested ${length} bytes`);
+        }
+        bytes.set(value, offset);
+        offset += value.byteLength;
+      }
+    } finally { reader.releaseLock(); }
+  }
+  if (offset < length) throw new EOFException(`WebHDFS OPEN returned ${offset} of ${length} requested bytes`);
+  return bytes;
 }
 
 async function decodeWebHdfsError(response: Response): Promise<HadoopIOException> {

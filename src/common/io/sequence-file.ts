@@ -404,6 +404,15 @@ export class SequenceFileReader<K extends Writable = Writable, V extends Writabl
     return this.#syncSeen;
   }
 
+  /** @internal Decode a record-aligned section of this file using the same header and codec. */
+  resetRecords(data: Uint8Array): void {
+    this.ensureOpen();
+    this.#input.reset(data, data.byteLength);
+    this.#syncSeen = false;
+    this.#blockEntries = [];
+    this.#blockIndex = 0;
+  }
+
   next(): SequenceFileEntry<K, V> | null {
     this.ensureOpen();
     const raw = this.#compressionType === SequenceFileCompressionType.BLOCK

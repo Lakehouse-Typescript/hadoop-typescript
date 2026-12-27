@@ -184,6 +184,13 @@ it('writes multiple striped groups and reconstructs an unavailable data cell', a
     expect(degraded.get(4)).toBeGreaterThan(0n);
     expect(degraded.get(6)).toBe(0n);
     expect(await read(0, 3073)).toEqual(bytes.subarray(0, 3073));
+    const input = await fs.open(file);
+    try {
+      const ranges = [{ offset: 6100, length: 180 }, { offset: 9, length: 1500 }, { offset: 15000, length: 321 }];
+      expect(await input.readVectored(ranges, { maxReadSize: 0 }))
+        .toEqual(ranges.map(({ offset, length }) => bytes.subarray(offset, offset + length)));
+      expect(input.getPos()).toBe(0);
+    } finally { await input.close(); }
     expect((await fs.getFileChecksum(file)).getBytes().readUInt32BE()).toBe(new CRC32C().update(bytes).digest());
     config.set('dfs.checksum.combine.mode', 'MD5MD5CRC');
     expect((await fs.getFileChecksum(file)).equals(md5)).toBe(true);
