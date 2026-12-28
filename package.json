@@ -14,7 +14,7 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/hadoop-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/hadoop-typescript",
+  "homepage": "https://github.com/Lakehouse-Typescript/hadoop-typescript#readme",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/hadoop-typescript/issues"
   },
@@ -39,6 +39,7 @@
     "scripts/build-cache-lock.mjs",
     "README.md",
     "FEATURES.md",
+    "GUIDE.md",
     "docs",
     "ROADMAP.md",
     "LICENSE",
