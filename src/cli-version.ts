@@ -7,4 +7,13 @@ export function printVersion(args: readonly string[]): boolean {
   return true;
 }
 
-export const globalOptions = '\n  -h, --help  Show this help\n  --version   Print the package version\n';
+export function globalOptions(example: string): string {
+  return `
+Options:
+  -h, -help, --help  Show this help
+  --version          Print the package version
+
+Example:
+  ${example}
+`;
+}

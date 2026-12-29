@@ -32,7 +32,7 @@ export async function runYarnMapReduceCli(args: readonly string[]): Promise<void
   if (printVersion(args)) return;
   const [mode, directoryValue, kind, indexValue, attemptValue, applicationAttemptValue] = args;
   if (args.length === 1 && (mode === '-help' || mode === '--help' || mode === '-h')) {
-    process.stdout.write(usage + '\n' + globalOptions);
+    process.stdout.write(usage + '\n' + globalOptions('hadoop-mapreduce submit ./wordcount.mjs --wait'));
     return;
   }
   if (mode === 'submit' && directoryValue !== undefined && (args.length === 2 || (args.length === 3 && kind === '--wait'))) {
@@ -89,7 +89,7 @@ export async function runYarnMapReduceCli(args: readonly string[]): Promise<void
   }
   if (directoryValue === undefined || (mode !== 'master' && mode !== 'task')
     || (mode === 'master' && args.length !== 2) || (mode === 'task' && args.length !== 6)) {
-    throw new Error(usage);
+    throw new Error(usage + '\nRun hadoop-mapreduce --help for usage.');
   }
   const directory = new Path(directoryValue);
   const fs = FileSystem.get(directory, new HadoopConfiguration());

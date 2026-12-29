@@ -61,4 +61,6 @@ export {
 export { RawLocalFileSystem } from './raw-local-file-system.js';
 export { ViewFileSystem, type ViewFsMountStatus } from './view-file-system.js';
 export { FSDataInputStream, FSDataOutputStream } from './streams.js';
-export type { FileRange, FSDataInputBackend, FSDataOutputBackend, RangeSource, VectoredReadOptions } from './streams.js';
+export type {
+  FileRange, FSDataInputBackend, FSDataOutputBackend, RangeFile, RangeSource, RangeSourceOptions, VectoredReadOptions,
+} from './streams.js';

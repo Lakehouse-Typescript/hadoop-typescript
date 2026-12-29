@@ -14,10 +14,10 @@ async function main(args: readonly string[]): Promise<void> {
   const configuration = new HdfsConfiguration();
   const remaining = parseGenericOptions(args, configuration);
   if (remaining.length === 1 && isHelpOption(remaining[0])) {
-    process.stdout.write(usage + '\n' + globalOptions);
+    process.stdout.write(usage + '\n' + globalOptions('hadoop-sps -fs hdfs://localhost:8020'));
     return;
   }
-  if (remaining.length !== 0) throw new Error(usage);
+  if (remaining.length !== 0) throw new Error(`Unexpected argument ${remaining[0]}\n${usage}\nRun hadoop-sps --help for usage.`);
   const uri = FileSystem.getDefaultUri(configuration);
   if (uri.scheme?.toLowerCase() !== 'hdfs') throw new Error('Configure an HDFS default filesystem with -fs');
   const connection = resolveHdfsNameNodeConnection(uri, configuration);

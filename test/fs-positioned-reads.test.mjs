@@ -184,6 +184,71 @@ it('borrows a cursor-independent range source and fills short reads', async () =
   await expect(source.readRange(0, 0)).rejects.toBeInstanceOf(HadoopIOException);
 });
 
+it('shares immutable file metadata across readers while isolating their buffers and cursor', async () => {
+  const { input, readAt, stats } = memoryStream(Buffer.from('PAR1abcdefooter!'));
+  input.seek(5);
+  const source = input.asRangeFile({ cacheBytes: 12 });
+  expect(source.size).toBe(16);
+  const header = await source.read(0, 4);
+  const footer = await source.readRange(8, 8);
+  header.fill(0);
+  footer.fill(0);
+  expect((await source.readRange(0, 4)).toString()).toBe('PAR1');
+  const tail = await source.read(10, 6);
+  expect(tail.toString()).toBe('ooter!');
+  tail.fill(0);
+  expect((await source.readRange(8, 8)).toString()).toBe('efooter!');
+  expect(input.getPos()).toBe(5);
+  expect(readAt).toHaveBeenCalledTimes(2);
+  expect(stats.snapshot().bytesRead).toBe(12n);
+  const reason = new Error('cancel cached read');
+  await expect(source.read(0, 4, AbortSignal.abort(reason))).rejects.toBe(reason);
+  await expect(source.readRange(13, 4)).rejects.toBeInstanceOf(IllegalArgumentException);
+  await input.close();
+  await expect(source.readRange(0, 4)).rejects.toBeInstanceOf(HadoopIOException);
+});
+
+it('bounds per-source data and metadata and keeps the default live', async () => {
+  const bytes = Buffer.from('abcdefgh');
+  const { input, readAt } = memoryStream(bytes);
+  for (const cacheBytes of [-1, 0.5, 2 ** 53]) {
+    expect(() => input.asRangeSource({ cacheBytes })).toThrow(IllegalArgumentException);
+  }
+  const source = input.asRangeSource({ cacheBytes: 4 });
+  await source.readRange(0, 2);
+  await source.readRange(2, 2);
+  await source.readRange(0, 1); // Keep the first entry hot.
+  await source.readRange(4, 2);
+  await source.readRange(0, 8); // Larger than the budget, so it bypasses the cache.
+  await source.readRange(0, 2);
+  await source.readRange(2, 2);
+  expect(readAt.mock.calls.map(([, position]) => position)).toEqual([0n, 2n, 4n, 0n, 2n]);
+  const live = input.asRangeSource();
+  expect((await live.readRange(0, 2)).toString()).toBe('ab');
+  bytes[0] = 122;
+  expect((await live.readRange(0, 2)).toString()).toBe('zb');
+  await input.close();
+
+  const tiny = memoryStream(Buffer.alloc(65));
+  const many = tiny.input.asRangeSource({ cacheBytes: 128 });
+  for (let i = 0; i < 65; i++) await many.readRange(i, 1);
+  await many.readRange(64, 1);
+  await many.readRange(0, 1);
+  expect(tiny.readAt).toHaveBeenCalledTimes(66);
+  await tiny.input.close();
+});
+
+it('publishes cached ranges only after a complete, successful read', async () => {
+  const { input, readAt } = memoryStream(Buffer.from('abc'), { chunkSize: 1 });
+  const source = input.asRangeSource({ cacheBytes: 8 });
+  readAt.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
+  await expect(source.readRange(0, 3)).rejects.toThrow(EOFException);
+  expect((await source.readRange(0, 3)).toString()).toBe('abc');
+  expect((await source.readRange(1, 2)).toString()).toBe('bc');
+  expect(readAt).toHaveBeenCalledTimes(5);
+  await input.close();
+});
+
 it('stops between partial reads and preserves exact bigint access on large streams', async () => {
   const large = memoryStream(Buffer.of(1), { length: 2n ** 53n }).input;
   expect(() => large.asRangeSource()).toThrow(IllegalArgumentException);

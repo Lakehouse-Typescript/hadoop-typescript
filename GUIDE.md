@@ -56,9 +56,38 @@ try {
 }
 ```
 
-Pass this source to Arrow IPC, Avro or Parquet readers. For several known
-ranges, use [`readVectored`](docs/guide.md#read-selected-byte-ranges) with an
+Pass this source to Arrow IPC and Avro readers. Use `input.asRangeFile()`
+for Parquet and other readers that call `read(offset, length, signal?)`.
+Both `read` and `readRange` on the range file take a byte count as their
+second argument. For several known ranges, use
+[`readVectored`](docs/guide.md#read-selected-byte-ranges) with an
 optional `signal` to cancel the batch.
+
+When inspecting and scanning the same immutable Parquet file, reuse one
+source with a byte budget. The header and footer read during planning can
+also serve smaller requests during the scan.
+
+```js
+import { readParquet, readParquetMetadata } from 'parquet-typescript';
+
+const input = await fs.open(new Path(task.file.path));
+try {
+  const source = input.asRangeFile({ cacheBytes: 16 * 1024 });
+  const summary = await readParquetMetadata(source);
+  const rows = await readParquet(source, { columns: ['id', 'region'] });
+  console.log(summary.rowCount, rows.length);
+} finally {
+  await input.close();
+}
+```
+
+Here `task` is an Iceberg file scan task. Use `new Path(value)` for a
+Hadoop-style location such as `file:/lake/sales #1 %2F/data.parquet` to
+preserve literal characters. Use `Path.fromUri(value)` for an encoded URI.
+
+Each source keeps up to 64 recently used ranges within `cacheBytes` and
+returns an independent copy on every hit. Larger reads go straight to the
+stream. The default of zero suits files that change during a read.
 
 Use `isIOException(error)` from `hadoop-typescript` or
 `hadoop-typescript/errors` to catch file and stream exceptions together.

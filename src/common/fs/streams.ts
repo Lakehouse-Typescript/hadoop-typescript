@@ -15,6 +15,52 @@ export interface RangeSource {
   readRange(offset: number, length: number, signal?: AbortSignal): Promise<Uint8Array>;
 }
 
+/** File readers such as Parquet use read(offset, length) for the same operation. */
+export interface RangeFile extends RangeSource {
+  read(offset: number, length: number, signal?: AbortSignal): Promise<Uint8Array>;
+}
+
+export interface RangeSourceOptions {
+  /** Retain up to this many bytes of immutable ranges per source. Defaults to zero. */
+  readonly cacheBytes?: number;
+}
+
+// Parquet metadata, layout and data readers often request the same header
+// and subsets of the same footer. Keep only ranges we actually fetched.
+class RangeCache {
+  readonly #entries: { offset: number; data: Buffer }[] = [];
+  #bytes = 0;
+
+  constructor(private readonly limit: number) {}
+
+  get(offset: number, length: number): Buffer | undefined {
+    for (let i = this.#entries.length - 1; i >= 0; i--) {
+      const entry = this.#entries[i]!;
+      const start = offset - entry.offset;
+      if (start < 0 || start + length > entry.data.length) continue;
+      if (i !== this.#entries.length - 1) {
+        this.#entries.splice(i, 1);
+        this.#entries.push(entry);
+      }
+      return Buffer.from(entry.data.subarray(start, start + length));
+    }
+    return undefined;
+  }
+
+  put(offset: number, data: Buffer): void {
+    if (data.length === 0 || data.length > this.limit) return;
+    // Bound metadata and lookup work as well, even for one-byte reads.
+    while (this.#entries.length >= 64 || this.#bytes + data.length > this.limit) {
+      this.#bytes -= this.#entries.shift()!.data.length;
+    }
+    // Isolate cached bytes from writes or transfers of caller-owned buffers.
+    const copy = Buffer.allocUnsafeSlow(data.length);
+    copy.set(data);
+    this.#entries.push({ offset, data: copy });
+    this.#bytes += data.length;
+  }
+}
+
 export interface VectoredReadOptions {
   /** Merge ranges separated by fewer than this many bytes. Defaults to 16 KiB. */
   readonly minSeekSize?: number;
@@ -148,12 +194,16 @@ export class FSDataInputStream {
   }
 
   /** Borrow this stream for positioned reads. The caller keeps ownership. */
-  asRangeSource(): RangeSource {
+  asRangeSource({ cacheBytes = 0 }: RangeSourceOptions = {}): RangeSource {
     this.ensureOpen();
+    if (!Number.isSafeInteger(cacheBytes) || cacheBytes < 0) {
+      throw new IllegalArgumentException(`Invalid range cache size: ${cacheBytes}`);
+    }
     if (this.#length > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw new IllegalArgumentException('Use readFullyAt with bigint offsets for this file length');
     }
     const size = Number(this.#length);
+    const cache = cacheBytes > 0 ? new RangeCache(cacheBytes) : undefined;
     return {
       size,
       readRange: async (offset, length, signal) => {
@@ -163,15 +213,24 @@ export class FSDataInputStream {
             !Number.isSafeInteger(length) || length < 0 || length > size - offset) {
           throw new IllegalArgumentException('Invalid byte range');
         }
+        const cached = cache?.get(offset, length);
+        if (cached) return cached;
         const bytes = Buffer.allocUnsafe(length);
         try {
           await this.fill(bytes, 0, length, BigInt(offset), signal);
-          return bytes;
         } finally {
           signal?.throwIfAborted();
         }
+        cache?.put(offset, bytes);
+        return bytes;
       },
     };
+  }
+
+  /** Borrow one length-based reader and cache across both method names. */
+  asRangeFile(options?: RangeSourceOptions): RangeFile {
+    const source = this.asRangeSource(options);
+    return { ...source, read: source.readRange };
   }
 
   /** Read disjoint file ranges in one batch and return independent buffers in request order. */
