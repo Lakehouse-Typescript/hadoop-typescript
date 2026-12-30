@@ -2,7 +2,7 @@
 
 List files and read byte ranges on disk or in HDFS with the same TypeScript API. From Node.js or the CLI, you can also submit MapReduce jobs to YARN and track their progress.
 
-Node.js 22.15+ · [`hadoop-typescript` on npm](https://www.npmjs.com/package/hadoop-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/hadoop-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/hadoop-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
+Node.js 22.15+ · [`hadoop-typescript` on npm](https://www.npmjs.com/package/hadoop-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/hadoop-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/hadoop-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
 ## Quick start
 
@@ -15,6 +15,12 @@ npx hadoop-fs -ls package.json
 ```
 
 The listing shows the permissions, size in bytes and path of `package.json`. [Read the size in TypeScript](https://github.com/Lakehouse-Typescript/hadoop-typescript/blob/main/GUIDE.md#read-a-local-file-from-typescript) to check it against the CLI result.
+
+## Command line
+
+Use `npx hadoop-fs --help` for options and `npx hadoop-fs --version` to check the installed version.
+
+Compare the listing with `npx hadoop-fs -cat package.json` to see the file contents. Use `npx hadoop-mapreduce --help` for job submission and status commands.
 
 ## Guides
 
