@@ -101,7 +101,10 @@ See [command-line usage](#submit-from-the-command-line) for HDFS and YARN exampl
   recursive directory discovery, glob patterns, and codec capabilities. Read
   those splits with a Hadoop-compatible `LineRecordReader`, including byte
   offsets, split-edge ownership, CR/LF/CRLF and configured delimiters, UTF-8 BOM
-  removal, line-length limits, and streamed compression codecs. Parse text
+  removal, line-length limits, and streamed compression codecs. After skipping
+  oversized lines, the reader uses the returned record's starting byte offset
+  as its key, even when the file is split differently. Hadoop 3.5's Java reader
+  can retain the first skipped line's offset in this case. Parse text
   records into `Text` key/value pairs with `KeyValueTextInputFormat`, including
   Hadoop's configured first-byte separator and default tab separator. Identify
   jobs, tasks, and attempts with Hadoop-compatible IDs and Writable formats.

@@ -62,7 +62,8 @@ it('reads full gzip splits and skips records beyond the configured limit', async
       .toEqual(['short', 'very long record', 'last']);
     await expect(readSplit(fs, path, 1, data.length - 1)).rejects.toThrow(/full-file split/);
     configuration.setInt(LINE_RECORD_READER_MAX_LINE_LENGTH, 10);
-    expect((await readSplit(fs, path, 0, data.length)).map(([, value]) => value)).toEqual(['short', 'last']);
+    const lastOffset = BigInt(Buffer.byteLength('\ufeffshort\r\nvery long record\n'));
+    expect(await readSplit(fs, path, 0, data.length)).toEqual([[0n, 'short'], [lastOffset, 'last']]);
   } finally { await fs.close(); await rm(root, { recursive: true, force: true }); }
 });
 
@@ -130,8 +131,8 @@ it('skips an over-long last record with a custom delimiter', async () => {
   const fs = new RawLocalFileSystem(configuration), name = join(root, 'records.txt'), path = new Path(pathToFileURL(name));
   try {
     for (const [delimiter, text, expected] of [
-      ['|', 'ok|much too long|fine|also too long', [[0, 'ok'], [3, 'fine']]],
-      ['|', 'ok|much too long|fine|also too long|', [[0, 'ok'], [3, 'fine']]],
+      ['|', 'ok|much too long|fine|also too long', [[0, 'ok'], [17, 'fine']]],
+      ['|', 'ok|much too long|fine|also too long|', [[0, 'ok'], [17, 'fine']]],
       ['--', 'much too long', []],
       ['--', 'ok--much too long--', [[0, 'ok']]],
     ]) {
@@ -148,7 +149,7 @@ it('skips an over-long last record with a custom delimiter', async () => {
   } finally { await fs.close(); await rm(root, { recursive: true, force: true }); }
 });
 
-it.each(['\n', '\r', '\r\n', '||', 'abab'])('never emits part of a rejected line across %j splits', async (separator) => {
+it.each(['\n', '\r', '\r\n', '||', 'abab'])('preserves byte offsets after rejected lines across %j splits', async (separator) => {
   const root = await mkdtemp(join(tmpdir(), 'mr-line-limit-'));
   const configuration = new Configuration();
   configuration.setInt(LINE_RECORD_READER_MAX_LINE_LENGTH, 8);
@@ -157,15 +158,17 @@ it.each(['\n', '\r', '\r\n', '||', 'abab'])('never emits part of a rejected line
   const path = new Path(pathToFileURL(name));
   const options = separator === '||' || separator === 'abab'
     ? { recordDelimiter: Buffer.from(separator) } : {};
-  const data = Buffer.from(['ok', 'oversized', 'too long', 'end', 'oversized'].join(separator));
+  const data = Buffer.from(['ok', 'oversized', 'too long 🥝', 'end', 'oversized'].join(separator));
+  const expected = [[0n, 'ok'], [BigInt(data.indexOf('end')), 'end']];
   try {
     await writeFile(name, data);
+    expect(await readSplit(fs, path, 0, data.length, options)).toEqual(expected);
     for (let boundary = 1; boundary < data.length; boundary++) {
       const records = [
         ...await readSplit(fs, path, 0, boundary, options),
         ...await readSplit(fs, path, boundary, data.length - boundary, options),
       ];
-      expect(records.map(([, value]) => value), 'split at ' + boundary).toEqual(['ok', 'end']);
+      expect(records, 'split at ' + boundary).toEqual(expected);
     }
   } finally { await fs.close(); await rm(root, { recursive: true, force: true }); }
 });

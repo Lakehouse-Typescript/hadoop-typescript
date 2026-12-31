@@ -108,9 +108,9 @@ export class LineRecordReader {
     if (this.#finished) return false;
 
     const source = this.#source!;
-    const initialKey = source.getPosition();
     while (this.canReadRecord()) {
-      const firstLine = source.getPosition() === 0n;
+      const recordStart = source.getPosition();
+      const firstLine = recordStart === 0n;
       const captureLimit = getCaptureLimit(this.#maxLineLength, firstLine);
       let { bytes, bytesConsumed } = await this.readLine(captureLimit);
       if (firstLine && bytes.subarray(0, 3).equals(utf8ByteOrderMark)) {
@@ -121,7 +121,7 @@ export class LineRecordReader {
       if (bytesConsumed === 0n) break;
       if (bytesConsumed >= BigInt(this.#maxLineLength)) continue;
 
-      this.#key = new LongWritable(initialKey);
+      this.#key = new LongWritable(recordStart);
       this.#value ??= new Text();
       this.#value.set(bytes);
       return true;
