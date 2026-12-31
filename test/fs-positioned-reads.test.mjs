@@ -239,6 +239,36 @@ it('shares immutable file metadata across readers while isolating their buffers 
   await expect(source.readRange(0, 4)).rejects.toBeInstanceOf(HadoopIOException);
 });
 
+it('keeps the header when a larger footer covers previously cached ranges', async () => {
+  const { input, readAt } = memoryStream(Buffer.from('PAR1metadataPAR1'));
+  const source = input.asRangeFile({ cacheBytes: 16 });
+  await source.read(0, 4);
+  await source.read(8, 4);
+  await source.read(12, 4);
+  await source.read(4, 12);
+  expect((await source.readRange(0, 4)).toString()).toBe('PAR1');
+  expect((await source.readRange(8, 8)).toString()).toBe('dataPAR1');
+  expect(readAt).toHaveBeenCalledTimes(4);
+  await input.close();
+});
+
+it('does not evict other ranges when a smaller pending read finishes inside a cached range', async () => {
+  const { input, readAt } = memoryStream(Buffer.from('PAR1dataPAR1'));
+  const source = input.asRangeFile({ cacheBytes: 12 });
+  await source.read(0, 4);
+  readAt.mockImplementationOnce(async buffer => {
+    await new Promise(resolve => setImmediate(resolve));
+    return buffer.write('PAR1');
+  });
+  const trailer = source.read(8, 4);
+  expect((await source.readRange(4, 8)).toString()).toBe('dataPAR1');
+  expect((await trailer).toString()).toBe('PAR1');
+  expect((await source.read(0, 4)).toString()).toBe('PAR1');
+  expect((await source.read(4, 8)).toString()).toBe('dataPAR1');
+  expect(readAt).toHaveBeenCalledTimes(3);
+  await input.close();
+});
+
 it('bounds per-source data and metadata and keeps the default live', async () => {
   const bytes = Buffer.from('abcdefgh');
   const { input, readAt } = memoryStream(bytes);

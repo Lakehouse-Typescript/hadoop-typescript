@@ -49,6 +49,20 @@ class RangeCache {
 
   put(offset: number, data: Buffer): void {
     if (data.length === 0 || data.length > this.limit) return;
+    // Drop redundant ranges before evicting unrelated data. A concurrent read
+    // may also have cached the entire request while it was in flight.
+    const end = offset + data.length;
+    for (let i = this.#entries.length - 1; i >= 0; i--) {
+      const entry = this.#entries[i]!;
+      const entryEnd = entry.offset + entry.data.length;
+      if (entry.offset <= offset && entryEnd >= end) {
+        return;
+      }
+      if (offset <= entry.offset && end >= entryEnd) {
+        this.#entries.splice(i, 1);
+        this.#bytes -= entry.data.length;
+      }
+    }
     // Bound metadata and lookup work as well, even for one-byte reads.
     while (this.#entries.length >= 64 || this.#bytes + data.length > this.limit) {
       this.#bytes -= this.#entries.shift()!.data.length;
