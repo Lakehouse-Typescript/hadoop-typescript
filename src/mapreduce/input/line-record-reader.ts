@@ -14,6 +14,7 @@ export const TEXT_INPUT_FORMAT_RECORD_DELIMITER = 'textinputformat.record.delimi
 
 const defaultMaximumLineLength = 0x7fff_ffff;
 const inputBufferSize = 64 * 1024;
+const splitReadAhead = 1024;
 const emptyBuffer = Buffer.alloc(0);
 const utf8ByteOrderMark = Buffer.from([0xef, 0xbb, 0xbf]);
 
@@ -85,16 +86,8 @@ export class LineRecordReader {
     try {
       if (codec !== undefined) {
         this.initializeCompressedInput(codec, split, fileLength);
-      } else if (this.#splitStart !== 0n && delimiter !== undefined) {
-        await this.initializeDelimitedInput(delimiter, fileLength);
       } else {
-        this.#stream.seek(this.#splitStart);
-        this.#source = new ByteSource(readInputChunks(this.#stream)[Symbol.asyncIterator](), this.#splitStart);
-      }
-
-      if (!this.#compressed && this.#splitStart !== 0n && delimiter === undefined) {
-        // The preceding split owns a record that reaches this split boundary.
-        await this.readLine(0);
+        await this.initializeUncompressedInput(delimiter, fileLength);
       }
       this.#initialized = true;
     } catch (error) {
@@ -112,7 +105,11 @@ export class LineRecordReader {
       const recordStart = source.getPosition();
       const firstLine = recordStart === 0n;
       const captureLimit = getCaptureLimit(this.#maxLineLength, firstLine);
-      let { bytes, bytesConsumed } = await this.readLine(captureLimit);
+      const line = await this.readLine(captureLimit);
+      if (line === undefined) {
+        break;
+      }
+      let { bytes, bytesConsumed } = line;
       if (firstLine && bytes.subarray(0, 3).equals(utf8ByteOrderMark)) {
         bytes = bytes.subarray(3);
         bytesConsumed -= 3n;
@@ -179,19 +176,29 @@ export class LineRecordReader {
     this.#source = new ByteSource(this.#decodedReadable[Symbol.asyncIterator](), 0n);
   }
 
-  private async initializeDelimitedInput(delimiter: Buffer, fileLength: bigint): Promise<void> {
+  private async initializeUncompressedInput(delimiter: Buffer | undefined, fileLength: bigint): Promise<void> {
     const stream = this.#stream!;
-    const lookBehind = BigInt(delimiter.length) * 2n;
-    const start = this.#delimiterPrefix![delimiter.length - 1]! > 0
-      ? await findDelimiterAlignmentStart(stream, this.#splitStart, fileLength, delimiter)
-      : this.#splitStart > lookBehind ? this.#splitStart - lookBehind : 0n;
+    let start = this.#splitStart;
+    if (start !== 0n && delimiter !== undefined) {
+      const lookBehind = BigInt(delimiter.length) * 2n;
+      if (this.#delimiterPrefix![delimiter.length - 1]! > 0) {
+        start = await findDelimiterAlignmentStart(stream, start, fileLength, delimiter);
+      } else {
+        start = start > lookBehind ? start - lookBehind : 0n;
+      }
+    }
     stream.seek(start);
-    this.#source = new ByteSource(readInputChunks(stream)[Symbol.asyncIterator](), start);
-    const source = this.#source;
+    this.#source = new ByteSource(readInputChunks(stream, this.#splitEnd), start);
+    if (this.#splitStart === 0n) {
+      return;
+    }
+    // Skip the preceding split's record, including any delimiter lookbehind.
     do {
-      const line = await this.readLine(0);
-      if (line.bytesConsumed === 0n) break;
-    } while (source.getPosition() < this.#splitStart);
+      if (await this.readLine(0) === undefined) {
+        this.#finished = true;
+        break;
+      }
+    } while (this.#source.getPosition() < this.#splitStart);
   }
 
   private canReadRecord(): boolean {
@@ -202,7 +209,7 @@ export class LineRecordReader {
     return position <= this.#splitEnd;
   }
 
-  private async readLine(maximumCapturedBytes: number): Promise<ReadLineResult> {
+  private async readLine(maximumCapturedBytes: number): Promise<ReadLineResult | undefined> {
     const source = this.#source!;
     const start = source.getPosition();
     const delimiter = this.#recordDelimiter;
@@ -242,7 +249,14 @@ export class LineRecordReader {
         chunks.push(chunk.subarray(0, length));
         captured += length;
       }
-      if (delimiterLength === 0) continue;
+      if (delimiterLength === 0) {
+        // A skipped or oversized record still in progress at the split end
+        // cannot be followed by another record owned by this split.
+        if (!this.#compressed && captured === maximumCapturedBytes && source.getPosition() >= this.#splitEnd) {
+          return undefined;
+        }
+        continue;
+      }
 
       if (delimiter === undefined && chunk[end - 1] === 0x0d) {
         const next = source.current() ?? await source.refill();
@@ -256,11 +270,11 @@ export class LineRecordReader {
 
     // Only a complete delimiter is excluded. A partial match at EOF is data.
     const bytesConsumed = source.getPosition() - start;
+    if (bytesConsumed === 0n) {
+      return undefined;
+    }
     const length = Math.min(captured, Number(bytesConsumed - BigInt(delimiterLength)));
-    const bytes = length === 0 ? emptyBuffer
-      : chunks.length === 1 ? chunks[0]!.subarray(0, length)
-      : Buffer.concat(chunks, length);
-    return { bytes, bytesConsumed };
+    return { bytes: capturedBytes(chunks, length), bytesConsumed };
   }
 
   private ensureInitialized(): void {
@@ -313,9 +327,13 @@ class ByteSource {
   }
 }
 
-async function* readInputChunks(input: FSDataInputStream): AsyncGenerator<Buffer> {
+async function* readInputChunks(input: FSDataInputStream, splitEnd?: bigint): AsyncGenerator<Buffer> {
   while (true) {
-    const buffer = Buffer.allocUnsafe(inputBufferSize);
+    // Let short records cross the boundary without a second full-size read.
+    // A longer valid record can still request as many more buffers as it needs.
+    const remaining = splitEnd === undefined ? 0n : splitEnd - input.getPosBigInt();
+    const size = remaining > 0n ? Math.min(inputBufferSize, Number(remaining) + splitReadAhead) : inputBufferSize;
+    const buffer = Buffer.allocUnsafe(size);
     const bytesRead = await input.read(buffer, 0, buffer.byteLength);
     if (bytesRead < 0) return;
     // A record spanning many short reads must not retain a full buffer per read.
@@ -358,7 +376,15 @@ function buildPrefixTable(delimiter: Buffer): number[] {
   return prefixTable;
 }
 
+function capturedBytes(chunks: Buffer[], length: number): Buffer {
+  if (length === 0) {
+    return emptyBuffer;
+  }
+  return chunks.length === 1 ? chunks[0]!.subarray(0, length) : Buffer.concat(chunks, length);
+}
+
 function getCaptureLimit(maximumLineLength: number, hasByteOrderMarkAllowance: boolean): number {
+  // Reaching this limit must imply the line is too long even after stripping a BOM.
   const extra = hasByteOrderMarkAllowance ? 3 : 0;
-  return Math.max(0, Math.min(defaultMaximumLineLength, maximumLineLength + extra));
+  return Math.max(0, maximumLineLength + extra);
 }

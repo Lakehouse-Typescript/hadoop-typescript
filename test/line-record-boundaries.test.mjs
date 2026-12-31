@@ -64,6 +64,11 @@ it('reads full gzip splits and skips records beyond the configured limit', async
     configuration.setInt(LINE_RECORD_READER_MAX_LINE_LENGTH, 10);
     const lastOffset = BigInt(Buffer.byteLength('\ufeffshort\r\nvery long record\n'));
     expect(await readSplit(fs, path, 0, data.length)).toEqual([[0n, 'short'], [lastOffset, 'last']]);
+    // The compressed split size is not a boundary in the decoded byte stream.
+    const long = 'x'.repeat(128 * 1024);
+    const compressed = gzipSync(long + '\nlast');
+    await writeFile(name, compressed);
+    expect(await readSplit(fs, path, 0, compressed.length)).toEqual([[BigInt(long.length + 1), 'last']]);
   } finally { await fs.close(); await rm(root, { recursive: true, force: true }); }
 });
 
@@ -170,6 +175,54 @@ it.each(['\n', '\r', '\r\n', '||', 'abab'])('preserves byte offsets after reject
       ];
       expect(records, 'split at ' + boundary).toEqual(expected);
     }
+  } finally { await fs.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it.each(['\r\n', 'END', '||'])('bounds reads when a long record spans many %j splits', async (separator) => {
+  const root = await mkdtemp(join(tmpdir(), 'mr-long-record-'));
+  const configuration = new Configuration();
+  const fs = new RawLocalFileSystem(configuration);
+  const name = join(root, 'records');
+  const path = new Path(pathToFileURL(name));
+  const options = separator === '\r\n' ? {} : { recordDelimiter: Buffer.from(separator) };
+  const splitSize = 8192;
+  const long = 'x'.repeat(32 * splitSize);
+  const data = Buffer.from(long + separator + 'tail');
+  const tail = [BigInt(data.length - 4), 'tail'];
+  try {
+    await writeFile(name, data);
+    for (const skipLong of [false, true]) {
+      if (skipLong) {
+        configuration.setInt(LINE_RECORD_READER_MAX_LINE_LENGTH, 100);
+      }
+      const before = fs.getStatistics().snapshot().bytesRead;
+      const records = [];
+      for (let start = 0; start < data.length; start += splitSize) {
+        const length = Math.min(splitSize, data.length - start);
+        records.push(...await readSplit(fs, path, start, length, options));
+      }
+      expect(records).toEqual(skipLong ? [tail] : [[0n, long], tail]);
+      // Only the owner needs the full record. Allow limited read-ahead and
+      // lookbehind for delimiter alignment on the other splits.
+      const bytesRead = fs.getStatistics().snapshot().bytesRead - before;
+      const budget = (skipLong ? 1 : 2) * data.length + 2048 * Math.ceil(data.length / splitSize);
+      expect(bytesRead).toBeLessThanOrEqual(BigInt(budget));
+    }
+  } finally { await fs.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('avoids a full buffer read for short lines straddling a split', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'mr-short-lines-'));
+  const fs = new RawLocalFileSystem();
+  const name = join(root, 'records');
+  const path = new Path(pathToFileURL(name));
+  const line = 'x'.repeat(250) + '\r\n';
+  const splitSize = 8 * line.length;
+  try {
+    await writeFile(name, line.repeat(400));
+    const records = await readSplit(fs, path, 1, splitSize);
+    expect(records.map(([key]) => key)).toEqual(Array.from({ length: 8 }, (_, i) => BigInt((i + 1) * line.length)));
+    expect(fs.getStatistics().snapshot().bytesRead).toBeLessThan(BigInt(2 * splitSize));
   } finally { await fs.close(); await rm(root, { recursive: true, force: true }); }
 });
 
