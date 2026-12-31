@@ -244,13 +244,22 @@ export class FSDataInputStream {
     const groups = groupRanges(ranges, this.#length, minSeekSize, maxReadSize);
     const results = new Array<Buffer>(ranges.length).fill(Buffer.alloc(0));
     const failures: unknown[] = [];
+    const stopped = () => failures.length > 0 || signal?.aborted === true;
     let next = 0;
     const worker = async (): Promise<void> => {
-      while (next < groups.length && failures.length === 0 && !signal?.aborted) {
+      while (next < groups.length && !stopped()) {
         const group = groups[next++]!;
         try {
           const data = Buffer.allocUnsafe(Number(group.end - group.start));
-          await this.fill(data, 0, data.length, group.start, signal);
+          // Observe each read here so a failure stops sibling retries in the same turn.
+          let done = 0;
+          while (done < data.length) {
+            const count = await this.readAt(data, group.start + BigInt(done), done);
+            if (stopped()) {
+              return;
+            }
+            done = advanceRead(done, count, data.length);
+          }
           for (const range of group.ranges) {
             const start = Number(range.offset - group.start);
             results[range.index] = group.ranges.length === 1
@@ -264,7 +273,9 @@ export class FSDataInputStream {
     // Drain in-flight reads before callers can close the stream on a failed batch.
     await Promise.all(Array.from({ length: Math.min(concurrency, groups.length) }, worker));
     signal?.throwIfAborted();
-    if (failures.length > 0) throw failures[0];
+    if (failures.length > 0) {
+      throw failures[0];
+    }
     return results;
   }
 
@@ -279,8 +290,7 @@ export class FSDataInputStream {
         ? await this.read(buffer, offset + done, length - done)
         : await this.readAt(buffer, position + BigInt(done), offset + done, length - done);
       signal?.throwIfAborted();
-      if (count < 0) throw new EOFException(`Reached end of file after ${done} of ${length} bytes`);
-      done += count;
+      done = advanceRead(done, count, length);
     }
   }
 
@@ -478,6 +488,13 @@ function groupRanges(ranges: readonly FileRange[], fileLength: bigint, minSeek: 
     }
   }
   return groups;
+}
+
+function advanceRead(done: number, count: number, length: number): number {
+  if (count < 0) {
+    throw new EOFException(`Reached end of file after ${done} of ${length} bytes`);
+  }
+  return done + count;
 }
 
 function isInputBackend(source: FileHandle | FSDataInputBackend): source is FSDataInputBackend {

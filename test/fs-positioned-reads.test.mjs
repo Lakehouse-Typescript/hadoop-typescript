@@ -92,23 +92,54 @@ it('validates every range and the execution options before starting I/O', async 
   expect(readAt).not.toHaveBeenCalled();
 });
 
-it('finishes outstanding I/O and stops scheduling work after a failed range', async () => {
+it('finishes merged ranges across short reads and omits the gap from the results', async () => {
+  const { input, readAt } = memoryStream(Buffer.from('abcdefghij'), { chunkSize: 2 });
+  const ranges = [{ offset: 5, length: 3 }, { offset: 1, length: 2 }];
+  const data = await input.readVectored(ranges);
+  expect(data.map(String)).toEqual(['fgh', 'bc']);
+  expect(readAt.mock.calls.map(([, position]) => position)).toEqual([1n, 3n, 5n, 7n]);
+  expect(input.getPos()).toBe(0);
+  await input.close();
+});
+
+it.each([[1, true], [18, true], [18, false]])('stops retries on failure (length %i, delayed %s)', async (length, delayed) => {
   const failure = new Error('replica unavailable');
   const started = [], finished = [];
   const input = new FSDataInputStream({
     async readAt(_buffer, position) {
       started.push(position);
-      if (position === 0n) throw failure;
-      await new Promise(resolve => setImmediate(resolve));
+      if (position === 0n) {
+        throw failure;
+      }
+      if (delayed) {
+        await new Promise(resolve => setImmediate(resolve));
+      }
       finished.push(position);
       return 1;
     },
     async close() {},
-  }, 10n);
-  const ranges = Array.from({ length: 10 }, (_, offset) => ({ offset, length: 1 }));
+  }, BigInt(length + 2));
+  const ranges = [{ offset: 0, length: 1 }, { offset: 1, length }, { offset: length + 1, length: 1 }];
   await expect(input.readVectored(ranges, { maxReadSize: 0, concurrency: 2 })).rejects.toBe(failure);
   expect(started).toEqual([0n, 1n]);
   expect(finished).toEqual([1n]);
+  await input.close();
+});
+
+it('preserves caller cancellation while draining a failed vectored batch', async () => {
+  const controller = new AbortController();
+  const reason = new Error('cancel scan');
+  const { input, readAt } = memoryStream(Buffer.from('abcdef'));
+  readAt.mockRejectedValueOnce(new Error('replica unavailable')).mockImplementationOnce(async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    controller.abort(reason);
+    return 1;
+  });
+  const ranges = [0, 2, 4].map(offset => ({ offset, length: 2 }));
+  const options = { signal: controller.signal, maxReadSize: 0, concurrency: 2 };
+  await expect(input.readVectored(ranges, options)).rejects.toBe(reason);
+  expect(readAt).toHaveBeenCalledTimes(2);
+  await input.close();
 });
 
 it('cancels partial and queued ranges, then drains the other active reads', async () => {
