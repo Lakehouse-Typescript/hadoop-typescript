@@ -1,7 +1,6 @@
 import { once } from 'node:events';
 import { Server } from 'node:http';
 import { connect } from 'node:net';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { userInfo } from 'node:os';
 import { expect, it, vi } from 'vitest';
 import { DirectoryNotEmptyException, ParentNotDirectoryException, Path, QuotaExceededException } from '../src/common/fs/index.js';
@@ -51,12 +50,19 @@ it('does not limit how long an upload may take', async () => {
 });
 
 it('lets a writer pause between writes for longer than the read timeout', () => withWebHdfs(async ({ client, web }) => {
-  const output = await web.create(new Path('/slow'));
-  for (const part of ['one ', 'two ', 'three']) {
-    await output.write(part);
-    await sleep(350);
+  // Advance the clock only during writer pauses. The real DataNode can take
+  // longer than 250 ms to finish the upload on a busy runner.
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    const output = await web.create(new Path('/slow'));
+    for (const part of ['one ', 'two ', 'three']) {
+      await output.write(part);
+      await vi.advanceTimersByTimeAsync(350);
+    }
+    await output.close();
+  } finally {
+    vi.useRealTimers();
   }
-  await output.close();
   expect((await client.readRange('/slow')).toString()).toBe('one two three');
 }, { 'dfs.webhdfs.socket.read-timeout': '250ms' }));
 
