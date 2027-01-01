@@ -59,7 +59,8 @@
     },
     "./common/config": {
       "types": "./dist/common/config/index.d.ts",
-      "import": "./dist/common/config/index.js"
+      "import": "./dist/common/config/index.js",
+      "module-sync": "./dist/common/config/index.js"
     },
     "./common/security": {
       "types": "./dist/common/security/index.d.ts",
@@ -67,7 +68,8 @@
     },
     "./common/fs": {
       "types": "./dist/common/fs/index.d.ts",
-      "import": "./dist/common/fs/index.js"
+      "import": "./dist/common/fs/index.js",
+      "module-sync": "./dist/common/fs/index.js"
     },
     "./common/io": {
       "types": "./dist/common/io/index.d.ts",
