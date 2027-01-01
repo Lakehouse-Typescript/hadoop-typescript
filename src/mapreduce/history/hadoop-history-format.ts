@@ -160,57 +160,76 @@ function decodeEvent(value: unknown): HadoopJobHistoryEvent {
 /** Reads JSON or binary Hadoop history without loading the entire file into memory. */
 export async function* readHadoopJobHistory(fs: FileSystem, path: Path): AsyncGenerator<HadoopJobHistoryEvent> {
   const input = await fs.open(path);
-  const chunk = Buffer.allocUnsafe(64 * 1024);
-  let pending = Buffer.alloc(0);
+  const chunkSize = 64 * 1024;
+  let storage = Buffer.allocUnsafe(chunkSize);
+  let start = 0;
+  let end = 0;
+  const pending = (): Buffer => storage.subarray(start, end);
   let eof = false;
   const fill = async (): Promise<void> => {
-    const count = await input.read(chunk);
+    if (end === storage.length || (start === end && storage.length > chunkSize)) {
+      // A decoded event may still reference the old storage.
+      const remaining = end - start;
+      const capacity = Math.min(maximumRecordBytes + chunkSize, Math.max(chunkSize, remaining * 2));
+      const next = Buffer.allocUnsafe(capacity);
+      storage.copy(next, 0, start, end);
+      storage = next;
+      start = 0;
+      end = remaining;
+    }
+    const count = await input.read(storage.subarray(end, end + chunkSize));
     if (count < 0) { eof = true; return; }
-    if (count === 0) throw new HadoopIOException('History stream made no progress');
-    pending = Buffer.concat([pending, chunk.subarray(0, count)]);
+    if (count === 0) { throw new HadoopIOException('History stream made no progress'); }
+    end += count;
   };
   const line = async (limit: number): Promise<Buffer | undefined> => {
-    let end = pending.indexOf(10);
-    while (end < 0 && !eof) {
-      if (pending.length > limit) throw new HadoopIOException('History line exceeds the size limit');
+    let scanned = 0;
+    for (;;) {
+      const newline = pending().indexOf(10, scanned);
+      if (newline >= 0) {
+        if (newline > limit) { throw new HadoopIOException('History line exceeds the size limit'); }
+        const result = storage.subarray(start, start + newline);
+        start += newline + 1;
+        return result;
+      }
+      scanned = end - start;
+      if (scanned > limit) { throw new HadoopIOException('History line exceeds the size limit'); }
+      if (eof) {
+        if (scanned === 0) { return undefined; }
+        throw new HadoopIOException('Truncated history line');
+      }
       await fill();
-      end = pending.indexOf(10);
     }
-    if (end < 0) {
-      if (pending.length === 0) return undefined;
-      throw new HadoopIOException('Truncated history line');
-    }
-    if (end > limit) throw new HadoopIOException('History line exceeds the size limit');
-    const result = pending.subarray(0, end);
-    pending = pending.subarray(end + 1);
-    return result;
   };
   try {
     const version = (await line(maximumHeaderBytes))?.toString('utf8');
-    if (version !== 'Avro-Json' && version !== 'Avro-Binary') throw new HadoopIOException('Unsupported history format');
+    if (version !== 'Avro-Json' && version !== 'Avro-Binary') { throw new HadoopIOException('Unsupported history format'); }
     const header = await line(maximumHeaderBytes);
-    if (header === undefined) throw new HadoopIOException('Missing history schema');
+    if (header === undefined) { throw new HadoopIOException('Missing history schema'); }
     const type = compileSchema(JSON.parse(header.toString('utf8')));
     if (version === 'Avro-Json') {
       for (;;) {
         const bytes = await line(maximumRecordBytes);
-        if (bytes === undefined) break;
-        if (bytes.length === 0) continue;
+        if (bytes === undefined) { break; }
+        if (bytes.length === 0) { continue; }
         const value = type.clone(parseLossless(bytes.toString('utf8')), { qualifyNames: true });
         yield decodeEvent(value);
       }
     } else {
       for (;;) {
-        if (pending.length === 0 && !eof) await fill();
-        if (pending.length === 0 && eof) break;
-        const decoded = type.decode(pending, 0);
+        if (start === end && !eof) { await fill(); }
+        if (start === end && eof) { break; }
+        const decoded = type.decode(pending(), 0);
+        if (decoded.offset > maximumRecordBytes) {
+          throw new HadoopIOException('History event exceeds the size limit');
+        }
         if (decoded.offset > 0) {
           yield decodeEvent(decoded.value);
-          pending = pending.subarray(decoded.offset);
+          start += decoded.offset;
           continue;
         }
-        if (eof) throw new HadoopIOException('Truncated binary history event');
-        if (pending.length > maximumRecordBytes) throw new HadoopIOException('History event exceeds the size limit');
+        if (eof) { throw new HadoopIOException('Truncated binary history event'); }
+        if (end - start > maximumRecordBytes) { throw new HadoopIOException('History event exceeds the size limit'); }
         await fill();
       }
     }
