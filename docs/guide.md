@@ -257,7 +257,7 @@ See [command-line usage](#submit-from-the-command-line) for HDFS and YARN exampl
   containers across application attempts, persist the STARTED updates from
   `onTaskStatus` and supply them as `retainedTaskAttempts` with the restored
   task statuses. The runner reattaches known containers, retries missing
-  attempts, and releases containers without a saved task.
+  attempts, and releases containers with zero saved tasks.
 - Manage file and directory metadata through the HDFS client protocol, including
   file creation, block allocation and completion, permissions, owner/group
   changes, timestamps, paged listings, regular-file close-state queries, and
