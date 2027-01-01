@@ -1,6 +1,6 @@
 {
   "name": "hadoop-typescript",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Access Hadoop filesystems and build MapReduce jobs in TypeScript with HDFS and YARN APIs.",
   "keywords": [
     "hadoop",
