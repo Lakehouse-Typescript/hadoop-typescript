@@ -6,7 +6,7 @@ Node.js 22.15+ · [`hadoop-typescript` on npm](https://www.npmjs.com/package/had
 
 ## Quick start
 
-Try the Hadoop filesystem CLI on a local file. Start in an empty directory so `npm init` creates a new `package.json`.
+List the permissions, size and path of a local file with the Hadoop filesystem CLI. Start in an empty directory so `npm init` creates a new `package.json`.
 
 ```sh
 npm init -y
@@ -18,13 +18,26 @@ The listing shows the permissions, size in bytes and path of `package.json`. [Re
 
 ## Command line
 
-Use `npx hadoop-fs --help` for options and `npx hadoop-fs --version` to check the installed version.
+Run `npx hadoop-fs --help` to see available options. Run `npx hadoop-fs --version` to check the installed version.
 
 Compare the listing with `npx hadoop-fs -cat package.json` to see the file contents. Use `npx hadoop-mapreduce --help` for job submission and status commands.
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `hadoop-fs` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `hadoop-fs`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+Run `npm run` to list the other tools. For example, `npm run --silent cli:hadoop-ec -- --help` shows the options for `hadoop-ec`.
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `hadoop-fs` from that project.
 
 ```sh
 npm install

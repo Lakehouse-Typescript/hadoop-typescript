@@ -11,7 +11,7 @@ export function globalOptions(example: string): string {
   return `
 Options:
   -h, -help, --help  Show this help
-  --version          Print the package version
+  --version          Print the installed version
 
 Example:
   ${example}
