@@ -13,7 +13,7 @@ import {
   type YarnApplicationId,
   type YarnResource,
 } from './application-client-protocol.js';
-import { decodeNodeId, encodeNodeId, type YarnNodeId } from './resource-tracker-protocol.js';
+import { decodeNodeId, encodeNodeId, type YarnNodeId } from './node-id.js';
 
 export interface YarnResourceRequest {
   readonly priority: number;

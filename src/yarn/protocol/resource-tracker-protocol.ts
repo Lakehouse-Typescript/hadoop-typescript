@@ -11,6 +11,8 @@ import {
   type YarnNodeLabel,
 } from './node-label-record.js';
 import { decodeYarnNodeAttributes, encodeYarnNodeAttributes, type YarnNodeAttribute } from './node-attribute-record.js';
+import { type YarnNodeId, encodeNodeId, decodeNodeId, validatePort } from './node-id.js';
+export { type YarnNodeId, encodeNodeId, decodeNodeId } from './node-id.js';
 
 export const RESOURCE_TRACKER_PROTOCOL_NAME = 'org.apache.hadoop.yarn.server.api.ResourceTrackerPB';
 export const RESOURCE_TRACKER_PROTOCOL_VERSION = 1n;
@@ -31,11 +33,6 @@ export enum YarnNodeState {
   REBOOTED = 6,
   DECOMMISSIONING = 7,
   SHUTDOWN = 8,
-}
-
-export interface YarnNodeId {
-  readonly host: string;
-  readonly port: number;
 }
 
 export interface YarnMasterKey {
@@ -106,10 +103,6 @@ export interface YarnNodeHeartbeatResponse {
   readonly areNodeAttributesAcceptedByRM?: boolean;
 }
 
-export function encodeNodeId(nodeId: YarnNodeId): Buffer {
-  return new ProtobufWriter().writeString(1, nodeId.host).writeInt32(2, nodeId.port).toBuffer();
-}
-
 export function encodeYarnResourceUtilization(utilization: YarnResourceUtilization): Buffer {
   const value = validateYarnResourceUtilization(utilization);
   const writer = new ProtobufWriter()
@@ -176,20 +169,6 @@ export function validateYarnResourceUtilization(utilization: YarnResourceUtiliza
     cpu: utilization.cpu,
     ...(customResources.size === 0 ? {} : { customResources }),
   };
-}
-
-export function decodeNodeId(bytes: Uint8Array): YarnNodeId {
-  const reader = new ProtobufReader(bytes);
-  let host: string | undefined;
-  let port: number | undefined;
-  for (let field = reader.nextField(); field !== null; field = reader.nextField()) {
-    if (field.fieldNumber === 1) host = reader.readString(field);
-    else if (field.fieldNumber === 2) port = reader.readInt32(field);
-    else reader.skipField(field);
-  }
-  if (host === undefined || port === undefined) throw new IOException('NodeIdProto is missing host or port');
-  validateNodeId({ host, port });
-  return { host, port };
 }
 
 export function encodeNodeRegistration(registration: YarnNodeRegistration): Buffer {
@@ -498,15 +477,6 @@ function encodeNodeStatus(status: YarnNodeStatus): Buffer {
     nodeStatus.writeMessage(7, encodeYarnResourceUtilization(status.nodeUtilization));
   }
   return nodeStatus.toBuffer();
-}
-
-function validateNodeId(nodeId: YarnNodeId): void {
-  if (nodeId.host.length === 0) throw new IOException('NodeManager host must not be empty');
-  validatePort(nodeId.port, 'NodeManager port');
-}
-
-function validatePort(port: number, label: string): void {
-  if (!Number.isInteger(port) || port < 0 || port > 0xffff) throw new IOException(`Invalid ${label}: ${port}`);
 }
 
 function validateMasterKey(key: YarnMasterKey): void {

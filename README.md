@@ -1,4 +1,4 @@
-# Hadoop TypeScript
+# Hadoop TypeScript - Read HDFS files and run MapReduce jobs on YARN
 
 List files and read byte ranges on disk or in HDFS with the same TypeScript API. From Node.js or the CLI, you can also submit MapReduce jobs to YARN and track their progress.
 
